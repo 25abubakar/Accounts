@@ -192,7 +192,41 @@ public sealed class BillingPaymentRow
     [MaxLength(1000)] public string? Remark { get; set; }
     public bool? IsClosed { get; set; }
     public bool? IsReProcess { get; set; }
+    public DateTime? WProcessDate { get; set; }
     public DateTime? CreatedDate { get; set; }
+}
+
+[Table("tblClaimCodeStatusLog")]
+public sealed class BillingClaimCodeStatusLog
+{
+    [Key] public int Id { get; set; }
+    public int? TenantId { get; set; }
+    [Column("CodeId")] public int? ApptCodeId { get; set; }
+    public int? CodeAmtId { get; set; }
+    public int? StatusId { get; set; }
+    [MaxLength(1000)] public string? Remarks { get; set; }
+    public DateTime? Remind_Date { get; set; }
+    [MaxLength(450)] public string? CreatedBy { get; set; }
+    public DateTime? CreatedDate { get; set; }
+}
+
+[Table("tblProcessCode")]
+public sealed class BillingProcessCode
+{
+    [Key] public int Id { get; set; }
+    public int? ProcessId { get; set; }
+    [Column("Code_Val"), MaxLength(50)] public string? CodeValue { get; set; }
+    [MaxLength(200)] public string? Description { get; set; }
+    public bool? IsActive { get; set; }
+}
+
+[Table("tblBillingARRules")]
+public sealed class BillingArRule
+{
+    [Key] public int Id { get; set; }
+    [Column("NoOfDay")] public int? DayLimit { get; set; }
+    public int? StatusId { get; set; }
+    [Column("isActive")] public bool? IsActive { get; set; }
 }
 
 [Table("tblClaimGrpCodeDetails")]

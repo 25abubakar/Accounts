@@ -58,16 +58,16 @@ public sealed class BillingServicesService : IBillingServicesService
         CancellationToken ct = default)
     {
         const string sql = @"
-            SELECT 
+            SELECT
                 r.Id,
                 r.RuleGroup AS RuleKey,
                 r.StatusId,
-                COALESCE(s.StatusName, '') AS StatusName,
+                COALESCE(st.Name, '') AS StatusName,
                 r.MixedDefaultStatusId,
                 r.SortOrder,
                 r.IsActive
             FROM dbo.tblEobStatusNeglectRule r WITH (NOLOCK)
-            LEFT JOIN dbo.tblStatus s WITH (NOLOCK) ON r.StatusId = s.Id
+            LEFT JOIN PlatformSettings.Statuses st WITH (NOLOCK) ON r.StatusId = st.Id
             ORDER BY r.RuleGroup, r.SortOrder, r.StatusId;";
 
         return await _db.Database.SqlQueryRaw<BillingStatusRuleDto>(sql).ToListAsync(ct);
@@ -82,12 +82,12 @@ public sealed class BillingServicesService : IBillingServicesService
                 r.Id,
                 r.RuleGroup AS RuleKey,
                 r.StatusId,
-                COALESCE(s.StatusName, '') AS StatusName,
+                COALESCE(st.Name, '') AS StatusName,
                 r.MixedDefaultStatusId,
                 r.SortOrder,
                 r.IsActive
             FROM dbo.tblEobStatusNeglectRule r WITH (NOLOCK)
-            LEFT JOIN dbo.tblStatus s WITH (NOLOCK) ON r.StatusId = s.Id
+            LEFT JOIN PlatformSettings.Statuses st WITH (NOLOCK) ON r.StatusId = st.Id
             WHERE r.Id = {0};";
 
         return await _db.Database.SqlQueryRaw<BillingStatusRuleDto>(sql, id).FirstOrDefaultAsync(ct);
@@ -205,14 +205,18 @@ public sealed class BillingServicesService : IBillingServicesService
     public async Task<IReadOnlyList<BillingStatusOptionDto>> ListStatusOptionsAsync(
         CancellationToken ct = default)
     {
+        // Use PlatformSettings (canonical) — includes ColorCode/FontColor for badge rendering.
         const string sql = @"
-            SELECT DISTINCT 
-                ps.StatusId AS Id, 
-                COALESCE(s.StatusName, '') AS Text
-            FROM dbo.tblProcessStatus ps WITH (NOLOCK)
-            INNER JOIN dbo.tblStatus s WITH (NOLOCK) ON ps.StatusId = s.Id
-            WHERE ps.ProcessId = 20 AND ps.StatusId IS NOT NULL
-            ORDER BY Text ASC;";
+            SELECT
+                ps.StatusId AS Id,
+                COALESCE(st.Name, '') AS Text,
+                c.ColorCode,
+                c.FontColor
+            FROM PlatformSettings.ProcessStatuses ps
+            INNER JOIN PlatformSettings.Statuses st ON st.Id = ps.StatusId
+            LEFT JOIN PlatformSettings.Colors c ON c.Id = ps.ColorId
+            WHERE ps.ProcessId = 20
+            ORDER BY st.Name ASC;";
 
         return await _db.Database.SqlQueryRaw<BillingStatusOptionDto>(sql).ToListAsync(ct);
     }

@@ -250,6 +250,9 @@ namespace Accounts.Data
         public DbSet<BillingOffice>         BillingOffices        => Set<BillingOffice>();
         public DbSet<BillingPatientType>    BillingPatientTypes   => Set<BillingPatientType>();
         public DbSet<BillingEobStatusRule>  BillingEobStatusRules => Set<BillingEobStatusRule>();
+        public DbSet<BillingClaimCodeStatusLog> BillingClaimCodeStatusLogs => Set<BillingClaimCodeStatusLog>();
+        public DbSet<BillingProcessCode> BillingProcessCodes => Set<BillingProcessCode>();
+        public DbSet<BillingArRule> BillingArRules => Set<BillingArRule>();
 
         // ── Copay Module ───────────────────────────────────────────────────────
         public DbSet<CopayStatement> CopayStatements => Set<CopayStatement>();
@@ -320,6 +323,9 @@ namespace Accounts.Data
             builder.Entity<BillingOffice>().ToTable("tblOffices").HasKey(x => x.OfficeId);
             builder.Entity<BillingPatientType>().ToTable("tblPatientType").HasKey(x => x.PtTypeId);
             builder.Entity<BillingEobStatusRule>().ToTable("tblEobStatusNeglectRule").HasKey(x => x.Id);
+            builder.Entity<BillingClaimCodeStatusLog>().ToTable("tblClaimCodeStatusLog").HasKey(x => x.Id);
+            builder.Entity<BillingProcessCode>().ToTable("tblProcessCode").HasKey(x => x.Id);
+            builder.Entity<BillingArRule>().ToTable("tblBillingARRules").HasKey(x => x.Id);
             builder.Entity<FaxRecipient>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<FaxTransmission>().HasQueryFilter(row =>

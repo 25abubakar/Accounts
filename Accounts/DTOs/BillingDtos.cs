@@ -473,6 +473,8 @@ public sealed class BillingStatusOptionDto
 {
     public int Id { get; set; }
     public string Text { get; set; } = string.Empty;
+    public string? ColorCode { get; set; }
+    public string? FontColor { get; set; }
 }
 
 public sealed class BillingServiceActionResultDto
@@ -480,6 +482,7 @@ public sealed class BillingServiceActionResultDto
     public bool Success { get; set; }
     public string Message { get; set; } = string.Empty;
     public int? Id { get; set; }
+    public int AffectedCount { get; set; }
 }
 
 
@@ -701,4 +704,59 @@ public sealed class BillingCodeUsageRowDto
     public bool IsClosed { get; set; }
     public decimal? RemovedAmount { get; set; }
     public int? InactiveDays { get; set; }
+}
+
+// ── Billing Services workflow (legacy ClaimController parity) ─────────────────
+
+public class BillingCodeWorkflowRequest
+{
+    public int ApptCodeId { get; set; }
+    public int PaymentId { get; set; }
+    public int? StatusId { get; set; }
+    public string? Remarks { get; set; }
+    public DateTime? RemindDate { get; set; }
+    /// <summary>Legacy AppCodeId / tblProcessCode Code_Val when StatusId = 1085.</summary>
+    public string? VerificationCode { get; set; }
+    public decimal? AmountPaid { get; set; }
+    public decimal? PatientResponsibilityAmount { get; set; }
+}
+
+public sealed class BillingClearedWorkflowRequest : BillingCodeWorkflowRequest
+{
+    public string? PaidCheckNo { get; set; }
+    public int? InactiveDayId { get; set; }
+}
+
+public sealed class BillingManualPaymentRequest
+{
+    public int ApptCodeId { get; set; }
+    public decimal? PaidAmount { get; set; }
+    public decimal? PatientResponsibilityAmount { get; set; }
+    public decimal? CoinsuranceAmount { get; set; }
+    public decimal? DeductibleAmount { get; set; }
+    public int? StatusId { get; set; }
+    public string? Remarks { get; set; }
+    public string? EobCheckNo { get; set; }
+    public DateTime? PaymentDate { get; set; }
+}
+
+public sealed class BillingCodeStatusLogRowDto
+{
+    public int Id { get; set; }
+    public int ApptCodeId { get; set; }
+    public int PaymentId { get; set; }
+    public int? StatusId { get; set; }
+    public string StatusName { get; set; } = string.Empty;
+    public string? Remarks { get; set; }
+    public DateTime? RemindDate { get; set; }
+    public string? CreatedBy { get; set; }
+    public DateTime? CreatedDate { get; set; }
+    public string? StatusColorCode { get; set; }
+    public string? StatusFontColor { get; set; }
+}
+
+public sealed class BillingMarkArRequest
+{
+    public IReadOnlyList<int> ClaimIds { get; set; } = Array.Empty<int>();
+    public bool IsAr { get; set; }
 }

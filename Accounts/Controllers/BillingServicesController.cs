@@ -30,19 +30,22 @@ public sealed class BillingServicesController : ControllerBase
     private readonly TenantPermissionService _tenantPermissions;
     private readonly RbacService _rbac;
     private readonly IBillingServicesService _billingServices;
+    private readonly IBillingServicesWorkflowService _workflow;
 
     public BillingServicesController(
         ApplicationDbContext db,
         ITenantService tenant,
         TenantPermissionService tenantPermissions,
         RbacService rbac,
-        IBillingServicesService billingServices)
+        IBillingServicesService billingServices,
+        IBillingServicesWorkflowService workflow)
     {
         _db = db;
         _tenant = tenant;
         _tenantPermissions = tenantPermissions;
         _rbac = rbac;
         _billingServices = billingServices;
+        _workflow = workflow;
     }
 
     private string? UserId() => User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -212,5 +215,67 @@ public sealed class BillingServicesController : ControllerBase
         var tenantId = _tenant.TenantId ?? 0;
         var data = await _billingServices.ListCodeUsageAsync(tenantId, code.Trim(), dateFrom, dateTo, ct);
         return Ok(data);
+    }
+
+    // ── Legacy workflow (ClaimController parity) ───────────────────────────────
+
+    [HttpGet("code-status-logs")]
+    public async Task<IActionResult> GetCodeStatusLogs(
+        [FromQuery] int apptCodeId,
+        [FromQuery] int? paymentId,
+        CancellationToken ct)
+    {
+        if (!await HasActionAsync(ReProcessMenuRoute, "VIEW", ct)) return Forbid();
+        var tenantId = _tenant.TenantId ?? 0;
+        var data = await _workflow.ListCodeStatusLogsAsync(tenantId, apptCodeId, paymentId, ct);
+        return Ok(data);
+    }
+
+    [HttpPost("re-process/log")]
+    public async Task<IActionResult> AddReProcessLog([FromBody] BillingCodeWorkflowRequest request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ReProcessMenuRoute, "EDIT", ct)) return Forbid();
+        var result = await _workflow.AddReProcessCodeLogAsync(_tenant.TenantId ?? 0, request, User.Identity?.Name, ct);
+        return result.Success ? Ok(result) : BadRequest(result);
+    }
+
+    [HttpPost("call-list/log")]
+    public async Task<IActionResult> AddCallListLog([FromBody] BillingCodeWorkflowRequest request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(CallListMenuRoute, "EDIT", ct)) return Forbid();
+        var result = await _workflow.AddCallProcessCodeLogAsync(_tenant.TenantId ?? 0, request, User.Identity?.Name, ct);
+        return result.Success ? Ok(result) : BadRequest(result);
+    }
+
+    [HttpPost("closed-list/log")]
+    public async Task<IActionResult> AddClosedListLog([FromBody] BillingCodeWorkflowRequest request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ClosedListMenuRoute, "EDIT", ct)) return Forbid();
+        var result = await _workflow.AddClosedCodeLogAsync(_tenant.TenantId ?? 0, request, User.Identity?.Name, ct);
+        return result.Success ? Ok(result) : BadRequest(result);
+    }
+
+    [HttpPost("cpts-processed/log")]
+    public async Task<IActionResult> AddClearedLog([FromBody] BillingClearedWorkflowRequest request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(CptsProcessedMenuRoute, "EDIT", ct)) return Forbid();
+        var result = await _workflow.AddClearedCodeLogAsync(_tenant.TenantId ?? 0, request, User.Identity?.Name, ct);
+        return result.Success ? Ok(result) : BadRequest(result);
+    }
+
+    [HttpPost("manual-payment")]
+    public async Task<IActionResult> AddManualPayment([FromBody] BillingManualPaymentRequest request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(CptsProcessedMenuRoute, "ADD", ct)) return Forbid();
+        var result = await _workflow.AddManualPaymentAsync(_tenant.TenantId ?? 0, request, User.Identity?.Name, ct);
+        return result.Success ? Ok(result) : BadRequest(result);
+    }
+
+    [HttpPost("mark-ar")]
+    public async Task<IActionResult> MarkAr([FromBody] BillingMarkArRequest request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ArReportMenuRoute, "EDIT", ct)) return Forbid();
+        var result = await _workflow.MarkClaimArAsync(_tenant.TenantId ?? 0, request.ClaimIds, request.IsAr, ct);
+        return result.Success ? Ok(result) : BadRequest(result);
     }
 }
