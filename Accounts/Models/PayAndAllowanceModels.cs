@@ -225,11 +225,69 @@ public sealed class PayrollBonusLine : ITenantEntity
     public PayrollBonusRun? BonusRun { get; set; }
 }
 
+/// <summary>Legacy tblPrdAdjustment — recurring payroll deduction/credit by date range.</summary>
+[Table("PayrollPeriodAdjustments")]
+public sealed class PayrollPeriodAdjustment : ITenantEntity
+{
+    [Key] public long Id { get; set; }
+    public int TenantId { get; set; }
+    public int? OrganizationId { get; set; }
+    public Guid PersonId { get; set; }
+    public Guid? StaffId { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal Amount { get; set; }
+    public DateOnly StartDate { get; set; }
+    public DateOnly? EndDate { get; set; }
+    [MaxLength(1000)] public string? Remarks { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? UpdatedOnUtc { get; set; }
+}
+
+/// <summary>Legacy tblStaffHourlyPay — contract hourly workers per payroll month.</summary>
+[Table("PayrollHourlyPays")]
+public sealed class PayrollHourlyPay : ITenantEntity
+{
+    [Key] public long Id { get; set; }
+    public int TenantId { get; set; }
+    public int? OrganizationId { get; set; }
+    public Guid PersonId { get; set; }
+    public Guid? StaffId { get; set; }
+    public int Year { get; set; }
+    public int Month { get; set; }
+    public int WorkMinutes { get; set; }
+    [Column(TypeName = "decimal(18,4)")] public decimal RatePerMinute { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal TotalPay { get; set; }
+    [MaxLength(500)] public string? Remarks { get; set; }
+    public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? UpdatedOnUtc { get; set; }
+}
+
+/// <summary>Legacy tblStaffManualDed — one-off monthly payroll adjustments.</summary>
+[Table("PayrollMonthlyAdjustments")]
+public sealed class PayrollMonthlyAdjustment : ITenantEntity
+{
+    [Key] public long Id { get; set; }
+    public int TenantId { get; set; }
+    public int? OrganizationId { get; set; }
+    public Guid PersonId { get; set; }
+    public Guid? StaffId { get; set; }
+    public int Year { get; set; }
+    public int Month { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal AdjustmentAmount { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal LoanAmount { get; set; }
+    [MaxLength(500)] public string? Remarks { get; set; }
+    public bool IsApproved { get; set; }
+    public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? UpdatedOnUtc { get; set; }
+}
+
 [Table("PayrollRuns")]
 public sealed class PayrollRun : ITenantEntity
 {
     [Key] public long Id { get; set; }
     public int TenantId { get; set; }
+    /// <summary>Optional company/org scope for this run (legacy @OrganizationId filter).</summary>
+    public int? OrganizationId { get; set; }
     public int Year { get; set; }
     public int Month { get; set; }
     [Required, MaxLength(40)] public string RunNumber { get; set; } = string.Empty;
@@ -247,6 +305,8 @@ public sealed class PayrollRun : ITenantEntity
     [MaxLength(450)] public string? PaidByUserId { get; set; }
     [MaxLength(150)] public string? PaidByName { get; set; }
     public DateTime? PaidOnUtc { get; set; }
+    [MaxLength(40)] public string? RoznamchaBatchReference { get; set; }
+    public DateTime? RoznamchaPostedOnUtc { get; set; }
     public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedOnUtc { get; set; }
     public ICollection<PayrollLine> Lines { get; set; } = new List<PayrollLine>();
@@ -261,6 +321,7 @@ public sealed class PayrollLine : ITenantEntity
     public bool UseSourceSnapshot { get; set; }
     [Key] public long Id { get; set; }
     public int TenantId { get; set; }
+    public int? OrganizationId { get; set; }
     public long PayrollRunId { get; set; }
     public Guid PersonId { get; set; }
     public Guid? StaffId { get; set; }
@@ -280,8 +341,14 @@ public sealed class PayrollLine : ITenantEntity
     [Column(TypeName = "decimal(18,2)")] public decimal IncrementSalary { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal MaxSalary { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal CurrentPay { get; set; }
+    /// <summary>Legacy Total_Increment snapshot (completed increment steps).</summary>
+    public int ScaleIncrementCount { get; set; }
     /// <summary>Payroll pay basis (CurrentPay → Basic → Scale Current → Scale Basic).</summary>
     [Column(TypeName = "decimal(18,2)")] public decimal BasicSalary { get; set; }
+    /// <summary>Legacy Adjust_Amt from PayrollMonthlyAdjustments (approved).</summary>
+    [Column(TypeName = "decimal(18,2)")] public decimal MonthlyAdjustmentAmount { get; set; }
+    /// <summary>Legacy LoanAmt snapshot for the month.</summary>
+    [Column(TypeName = "decimal(18,2)")] public decimal LoanAmount { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal GeneralAllowanceAmount { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal ApptAllowanceAmount { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal ShiftAllowanceAmount { get; set; }

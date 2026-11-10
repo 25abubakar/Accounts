@@ -50,7 +50,7 @@ ON [dbo].[Features]([FeatureKey]);
 IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'[dbo].[Features]') AND name = 'CreatedDate')
 BEGIN
     ALTER TABLE [dbo].[Features]
-    ADD [CreatedDate] DATETIME NOT NULL DEFAULT GETDATE();
+    ADD [CreatedDate] DATETIME NOT NULL DEFAULT SYSUTCDATETIME();
 END;
 
 PRINT '✓ Features table refactored successfully';

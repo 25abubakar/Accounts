@@ -18,6 +18,7 @@ public sealed class PayAndAllowancesController(
     RbacService rbac,
     TenantPermissionService tenantPermissions,
     PayrollCalculationService payroll,
+    PayrollDisbursementService payrollDisbursement,
     StaffMonthlyEobiService staffMonthlyEobi,
     StaffTaxService staffTax) : ControllerBase
 {
@@ -606,9 +607,158 @@ public sealed class PayAndAllowancesController(
         });
     }
 
+    [HttpGet("payroll-period-adjustments")]
+    public async Task<IActionResult> ListPayrollPeriodAdjustments([FromQuery] Guid? personId, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
+        var query = db.PayrollPeriodAdjustments.AsNoTracking().Where(x => x.IsActive);
+        if (personId.HasValue) query = query.Where(x => x.PersonId == personId.Value);
+        var rows = await query.OrderByDescending(x => x.StartDate).Take(500).ToListAsync(ct);
+        return Ok(rows);
+    }
+
+    [HttpPost("payroll-period-adjustments")]
+    [Idempotent]
+    public async Task<IActionResult> SavePayrollPeriodAdjustment(PayrollPeriodAdjustmentSave dto, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var tenantId = tenant.RequiredTenantId;
+        var row = new PayrollPeriodAdjustment
+        {
+            TenantId = tenantId,
+            OrganizationId = dto.OrganizationId,
+            PersonId = dto.PersonId,
+            StaffId = dto.StaffId,
+            Amount = dto.Amount,
+            StartDate = dto.StartDate,
+            EndDate = dto.EndDate,
+            Remarks = Clean(dto.Remarks),
+            IsActive = dto.IsActive,
+            CreatedOnUtc = DateTime.UtcNow
+        };
+        db.PayrollPeriodAdjustments.Add(row);
+        await db.SaveChangesAsync(ct);
+        return Ok(row);
+    }
+
+    [HttpPut("payroll-period-adjustments/{id:long}")]
+    public async Task<IActionResult> UpdatePayrollPeriodAdjustment(long id, PayrollPeriodAdjustmentSave dto, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var row = await db.PayrollPeriodAdjustments.SingleOrDefaultAsync(x => x.Id == id, ct);
+        if (row == null) return NotFound();
+        row.Amount = dto.Amount;
+        row.StartDate = dto.StartDate;
+        row.EndDate = dto.EndDate;
+        row.Remarks = Clean(dto.Remarks);
+        row.IsActive = dto.IsActive;
+        row.OrganizationId = dto.OrganizationId;
+        row.UpdatedOnUtc = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+        return Ok(row);
+    }
+
+    [HttpGet("payroll-hourly-pays")]
+    public async Task<IActionResult> ListPayrollHourlyPays([FromQuery] int year, [FromQuery] int month, [FromQuery] Guid? personId, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
+        var query = db.PayrollHourlyPays.AsNoTracking().Where(x => x.Year == year && x.Month == month);
+        if (personId.HasValue) query = query.Where(x => x.PersonId == personId.Value);
+        return Ok(await query.OrderBy(x => x.PersonId).ToListAsync(ct));
+    }
+
+    [HttpPost("payroll-hourly-pays")]
+    [Idempotent]
+    public async Task<IActionResult> SavePayrollHourlyPay(PayrollHourlyPaySave dto, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var tenantId = tenant.RequiredTenantId;
+        var existing = await db.PayrollHourlyPays
+            .SingleOrDefaultAsync(x => x.PersonId == dto.PersonId && x.Year == dto.Year && x.Month == dto.Month, ct);
+        if (existing != null)
+        {
+            existing.WorkMinutes = dto.WorkMinutes;
+            existing.RatePerMinute = dto.RatePerMinute;
+            existing.TotalPay = dto.TotalPay;
+            existing.Remarks = Clean(dto.Remarks);
+            existing.OrganizationId = dto.OrganizationId;
+            existing.StaffId = dto.StaffId;
+            existing.UpdatedOnUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            return Ok(existing);
+        }
+
+        var row = new PayrollHourlyPay
+        {
+            TenantId = tenantId,
+            OrganizationId = dto.OrganizationId,
+            PersonId = dto.PersonId,
+            StaffId = dto.StaffId,
+            Year = dto.Year,
+            Month = dto.Month,
+            WorkMinutes = dto.WorkMinutes,
+            RatePerMinute = dto.RatePerMinute,
+            TotalPay = dto.TotalPay,
+            Remarks = Clean(dto.Remarks),
+            CreatedOnUtc = DateTime.UtcNow
+        };
+        db.PayrollHourlyPays.Add(row);
+        await db.SaveChangesAsync(ct);
+        return Ok(row);
+    }
+
+    [HttpGet("payroll-monthly-adjustments")]
+    public async Task<IActionResult> ListPayrollMonthlyAdjustments([FromQuery] int year, [FromQuery] int month, [FromQuery] Guid? personId, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
+        var query = db.PayrollMonthlyAdjustments.AsNoTracking().Where(x => x.Year == year && x.Month == month);
+        if (personId.HasValue) query = query.Where(x => x.PersonId == personId.Value);
+        return Ok(await query.OrderBy(x => x.PersonId).ToListAsync(ct));
+    }
+
+    [HttpPost("payroll-monthly-adjustments")]
+    [Idempotent]
+    public async Task<IActionResult> SavePayrollMonthlyAdjustment(PayrollMonthlyAdjustmentSave dto, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var tenantId = tenant.RequiredTenantId;
+        var existing = await db.PayrollMonthlyAdjustments
+            .SingleOrDefaultAsync(x => x.PersonId == dto.PersonId && x.Year == dto.Year && x.Month == dto.Month, ct);
+        if (existing != null)
+        {
+            existing.AdjustmentAmount = dto.AdjustmentAmount;
+            existing.LoanAmount = dto.LoanAmount;
+            existing.Remarks = Clean(dto.Remarks);
+            existing.IsApproved = dto.IsApproved;
+            existing.OrganizationId = dto.OrganizationId;
+            existing.StaffId = dto.StaffId;
+            existing.UpdatedOnUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            return Ok(existing);
+        }
+
+        var row = new PayrollMonthlyAdjustment
+        {
+            TenantId = tenantId,
+            OrganizationId = dto.OrganizationId,
+            PersonId = dto.PersonId,
+            StaffId = dto.StaffId,
+            Year = dto.Year,
+            Month = dto.Month,
+            AdjustmentAmount = dto.AdjustmentAmount,
+            LoanAmount = dto.LoanAmount,
+            Remarks = Clean(dto.Remarks),
+            IsApproved = dto.IsApproved,
+            CreatedOnUtc = DateTime.UtcNow
+        };
+        db.PayrollMonthlyAdjustments.Add(row);
+        await db.SaveChangesAsync(ct);
+        return Ok(row);
+    }
+
     [HttpPost("payroll-runs/{id:long}/process")]
     [Idempotent]
-    public async Task<IActionResult> ProcessPayroll(long id, CancellationToken ct)
+    public async Task<IActionResult> ProcessPayroll(long id, [FromBody] PayrollApprovalPinDto? dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
         var authorityDenied = await GuardPayrollAuthority("VERIFY", ct); if (authorityDenied != null) return authorityDenied;
@@ -741,8 +891,18 @@ public sealed class PayAndAllowancesController(
                 bonus.PaidOnUtc = now;
             }
         }
+        PayrollRoznamchaPostResult? rozResult = null;
+        try
+        {
+            rozResult = await payrollDisbursement.PostPayrollSalariesAsync(run, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+
         await db.SaveChangesAsync(ct);
-        return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+        return Ok(await PayrollResponseAsync(run, run.Lines, ct, rozResult));
     }
 
     /// <summary>
@@ -1633,11 +1793,13 @@ public sealed class PayAndAllowancesController(
             dto.Year,
             dto.Month,
             dto.PayDate,
+            dto.OrganizationId,
             ct);
     }
 
     private async Task<IActionResult?> GuardPayrollPin(string actionCode, string? pinCode, CancellationToken ct)
     {
+        if (!ProcessWorkflowPinRules.PayrollRequiresPin(actionCode)) return null;
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (string.IsNullOrWhiteSpace(userId)) return Forbid();
         var staffId = await db.Persons.AsNoTracking()
@@ -2001,7 +2163,11 @@ public sealed class PayAndAllowancesController(
             ?? "User";
     }
 
-    private async Task<object> PayrollResponseAsync(PayrollRun? run, IEnumerable<PayrollLine> lines, CancellationToken ct)
+    private async Task<object> PayrollResponseAsync(
+        PayrollRun? run,
+        IEnumerable<PayrollLine> lines,
+        CancellationToken ct,
+        PayrollRoznamchaPostResult? roznamcha = null)
     {
         if (run != null)
         {
@@ -2029,10 +2195,13 @@ public sealed class PayAndAllowancesController(
             }
         }
 
-        return PayrollResponse(run, lines);
+        return PayrollResponse(run, lines, roznamcha);
     }
 
-    private static object PayrollResponse(PayrollRun? run, IEnumerable<PayrollLine> lines) => new
+    private static object PayrollResponse(
+        PayrollRun? run,
+        IEnumerable<PayrollLine> lines,
+        PayrollRoznamchaPostResult? roznamcha = null) => new
     {
         run = run == null ? null : new
         {
@@ -2055,8 +2224,12 @@ public sealed class PayAndAllowancesController(
             run.PaidByUserId,
             run.PaidByName,
             run.PaidOnUtc,
+            run.OrganizationId,
+            run.RoznamchaBatchReference,
+            run.RoznamchaPostedOnUtc,
             run.UpdatedOnUtc
         },
+        roznamcha,
         lines = lines.OrderBy(x => x.FullName).Select(x => new
         {
             x.SourceSnapshotJson,
@@ -2068,6 +2241,7 @@ public sealed class PayAndAllowancesController(
             x.FullName,
             x.Designation,
             x.Department,
+            x.OrganizationId,
             x.DateOfJoining,
             x.ScaleDate,
             x.Scale,
@@ -2080,7 +2254,10 @@ public sealed class PayAndAllowancesController(
             x.IncrementSalary,
             x.MaxSalary,
             x.CurrentPay,
+            x.ScaleIncrementCount,
             x.BasicSalary,
+            x.MonthlyAdjustmentAmount,
+            x.LoanAmount,
             x.GeneralAllowanceAmount,
             x.ApptAllowanceAmount,
             x.ShiftAllowanceAmount,
@@ -2122,7 +2299,47 @@ public sealed class PayAndAllowancesController(
 
 public sealed record PayBenefitSave(string Code, string Name, string CalculationType, decimal Amount, decimal Percentage, bool IsTaxable, bool IsEobiContributory, bool IsActive, string? Description);
 public sealed record PayBonusSave(string Code, string Name, string CalculationType, decimal Amount, decimal Percentage, string Frequency, bool IsTaxable, bool IsActive, string? Description);
-public sealed record PayrollRunSave(int Year, int Month, string? RunNumber, DateOnly PayDate, string Status, string? Notes);
+public sealed record PayrollRunSave(
+    int Year,
+    int Month,
+    string? RunNumber,
+    DateOnly PayDate,
+    string Status,
+    string? Notes,
+    int? OrganizationId = null,
+    string? PinCode = null);
+
+public sealed record PayrollPeriodAdjustmentSave(
+    Guid PersonId,
+    Guid? StaffId,
+    int? OrganizationId,
+    decimal Amount,
+    DateOnly StartDate,
+    DateOnly? EndDate,
+    string? Remarks,
+    bool IsActive = true);
+
+public sealed record PayrollHourlyPaySave(
+    Guid PersonId,
+    Guid? StaffId,
+    int? OrganizationId,
+    int Year,
+    int Month,
+    int WorkMinutes,
+    decimal RatePerMinute,
+    decimal TotalPay,
+    string? Remarks);
+
+public sealed record PayrollMonthlyAdjustmentSave(
+    Guid PersonId,
+    Guid? StaffId,
+    int? OrganizationId,
+    int Year,
+    int Month,
+    decimal AdjustmentAmount,
+    decimal LoanAmount,
+    string? Remarks,
+    bool IsApproved);
 public sealed record PayrollApprovalPinDto(string PinCode);
 public sealed record PayrollLineSave(decimal AllowanceAmount, decimal EmployerBenefitAmount, decimal StaffBenefitDeduction, decimal BonusAmount, decimal OvertimeAmount, decimal AttendanceDeduction, decimal AttendanceAdjustment, string? AttendanceAdjustmentRemarks, decimal TaxAmount, decimal EmployeeEobiAmount, decimal EmployerEobiAmount, decimal OtherDeduction, string? Remarks, decimal? PeriodAdjustmentAmount = null, string? PeriodAdjustmentRemarks = null);
 public sealed record PayrollGridStyleRuleDto(int Id, string Category, string ColumnKey, string Caption, string BackgroundColor, string FontColor, int DisplayOrder, bool IsActive);

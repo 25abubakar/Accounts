@@ -712,7 +712,7 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
 
     public async Task<List<EobGroupCodeRuleDto>> ListGroupCodeRulesAsync(int orgId, CancellationToken ct = default) =>
         await _db.EobGrpCodeRules.AsNoTracking()
-            .Where(x => x.OrgId == orgId)
+            .Where(x => x.OrgId == orgId || x.OrgId == null)
             .OrderBy(x => x.GroupCode ?? x.ExplanationCodeKey)
             .ThenBy(x => x.Code)
             .Select(x => new EobGroupCodeRuleDto

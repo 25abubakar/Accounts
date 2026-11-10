@@ -14,6 +14,8 @@ public sealed class ProcessActionAuthority : ITenantEntity
     public Guid StaffId { get; set; }
     public bool IsActive { get; set; } = true;
     [MaxLength(400)] public string? PinHash { get; set; }
+    /// <summary>Data-protection payload so the assigned user can reveal their own PIN in the matrix UI.</summary>
+    [MaxLength(500)] public string? PinProtected { get; set; }
     public DateTime? PinUpdatedOnUtc { get; set; }
     [MaxLength(450)] public string? CreatedByUserId { get; set; }
     public DateTime CreatedDateUtc { get; set; } = DateTime.UtcNow;

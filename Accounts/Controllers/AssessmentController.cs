@@ -309,6 +309,7 @@ public sealed class AssessmentController : ControllerBase
                 dto.Year,
                 dto.Month,
                 draftRun.PayDate,
+                organizationId: null,
                 ct);
             lines = draftRun.Lines.ToList();
         }

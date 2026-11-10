@@ -58,6 +58,9 @@ namespace Accounts.Data
         public DbSet<PayrollBonusLine>         PayrollBonusLines       => Set<PayrollBonusLine>();
         public DbSet<PayrollRun>               PayrollRuns             => Set<PayrollRun>();
         public DbSet<PayrollLine>              PayrollLines            => Set<PayrollLine>();
+        public DbSet<PayrollPeriodAdjustment>   PayrollPeriodAdjustments => Set<PayrollPeriodAdjustment>();
+        public DbSet<PayrollHourlyPay>         PayrollHourlyPays       => Set<PayrollHourlyPay>();
+        public DbSet<PayrollMonthlyAdjustment> PayrollMonthlyAdjustments => Set<PayrollMonthlyAdjustment>();
         public DbSet<EobiSetting>              EobiSettings            => Set<EobiSetting>();
         public DbSet<PayrollTaxSlab>           PayrollTaxSlabs         => Set<PayrollTaxSlab>();
         public DbSet<PayrollStaffTax>          PayrollStaffTaxes       => Set<PayrollStaffTax>();
@@ -516,6 +519,12 @@ namespace Accounts.Data
             builder.Entity<PayrollRun>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<PayrollLine>().HasQueryFilter(row =>
+                _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
+            builder.Entity<PayrollPeriodAdjustment>().HasQueryFilter(row =>
+                _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
+            builder.Entity<PayrollHourlyPay>().HasQueryFilter(row =>
+                _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
+            builder.Entity<PayrollMonthlyAdjustment>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<EobiSetting>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
@@ -2005,6 +2014,25 @@ namespace Accounts.Data
             {
                 e.HasIndex(x => new { x.TenantId, x.Year, x.Month }).IsUnique();
                 e.HasIndex(x => new { x.TenantId, x.RunNumber }).IsUnique();
+                e.HasIndex(x => new { x.TenantId, x.OrganizationId, x.Year, x.Month });
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+            });
+            builder.Entity<PayrollPeriodAdjustment>(e =>
+            {
+                e.HasIndex(x => new { x.TenantId, x.PersonId, x.StartDate });
+                e.HasIndex(x => new { x.TenantId, x.OrganizationId });
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+            });
+            builder.Entity<PayrollHourlyPay>(e =>
+            {
+                e.HasIndex(x => new { x.TenantId, x.PersonId, x.Year, x.Month }).IsUnique();
+                e.HasIndex(x => new { x.TenantId, x.OrganizationId, x.Year, x.Month });
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+            });
+            builder.Entity<PayrollMonthlyAdjustment>(e =>
+            {
+                e.HasIndex(x => new { x.TenantId, x.PersonId, x.Year, x.Month }).IsUnique();
+                e.HasIndex(x => new { x.TenantId, x.OrganizationId, x.Year, x.Month });
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
             });
             builder.Entity<ProcessActionAuthority>(e =>
@@ -2018,6 +2046,7 @@ namespace Accounts.Data
             {
                 e.Property(x => x.IsAttendanceDeductionActive).HasDefaultValue(true);
                 e.HasIndex(x => new { x.TenantId, x.PayrollRunId, x.PersonId }).IsUnique();
+                e.HasIndex(x => new { x.TenantId, x.OrganizationId, x.Year, x.Month });
                 e.HasIndex(x => new { x.TenantId, x.PersonId, x.IsPaid });
                 e.HasOne(x => x.PayrollRun).WithMany(x => x.Lines).HasForeignKey(x => x.PayrollRunId).OnDelete(DeleteBehavior.Cascade);
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);

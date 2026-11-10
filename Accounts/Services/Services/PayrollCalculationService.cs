@@ -55,6 +55,7 @@ public sealed class PayrollCalculationService(
         int year,
         int month,
         DateOnly payDate,
+        int? organizationId,
         CancellationToken cancellationToken)
     {
         ValidatePeriod(year, month);
@@ -75,6 +76,7 @@ public sealed class PayrollCalculationService(
                 """
                 EXEC dbo.usp_Payroll_GenerateMonthly
                     @TenantId,
+                    @OrganizationId,
                     @Year,
                     @Month,
                     @PayDate,
@@ -84,6 +86,7 @@ public sealed class PayrollCalculationService(
                 """,
                 [
                     new SqlParameter("@TenantId", tenantId),
+                    new SqlParameter("@OrganizationId", (object?)organizationId ?? DBNull.Value),
                     new SqlParameter("@Year", year),
                     new SqlParameter("@Month", month),
                     new SqlParameter("@PayDate", SqlDbType.Date) { Value = payDate.ToDateTime(TimeOnly.MinValue) },

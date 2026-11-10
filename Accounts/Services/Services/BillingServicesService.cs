@@ -224,14 +224,16 @@ public sealed class BillingServicesService : IBillingServicesService
     // ── Child 4: Call List ──────────────────────────────────────────────────────
     public async Task<IReadOnlyList<BillingCallListRowDto>> ListCallListAsync(
         int tenantId,
+        DateOnly? dateFrom,
         DateOnly? dateTo,
         CancellationToken ct = default)
     {
         return await SpListQuery.ExecAsync<BillingCallListRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_CallList_List @TenantId, @DateTo",
+            "EXEC dbo.usp_Billing_CallList_List @TenantId = @TenantId, @DateFrom = @DateFrom, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
+            SpListQuery.DateNullable("@DateFrom", dateFrom),
             SpListQuery.DateNullable("@DateTo", dateTo));
     }
 
@@ -244,7 +246,7 @@ public sealed class BillingServicesService : IBillingServicesService
     {
         return await SpListQuery.ExecAsync<BillingClosedListRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_ClosedList_List @TenantId, @DateFrom, @DateTo",
+            "EXEC dbo.usp_Billing_ClosedList_List @TenantId = @TenantId, @DateFrom = @DateFrom, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
             SpListQuery.DateNullable("@DateFrom", dateFrom),
@@ -275,7 +277,7 @@ public sealed class BillingServicesService : IBillingServicesService
     {
         return await SpListQuery.ExecAsync<BillingMicsReportRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_MicsReport_List @TenantId, @DateTo",
+            "EXEC dbo.usp_Billing_MicsReport_List @TenantId = @TenantId, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
             SpListQuery.DateNullable("@DateTo", dateTo));
@@ -290,7 +292,7 @@ public sealed class BillingServicesService : IBillingServicesService
     {
         return await SpListQuery.ExecAsync<BillingClaimMasterListRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_ClaimMasterList_List @TenantId, @DateFrom, @DateTo",
+            "EXEC dbo.usp_Billing_ClaimMasterList_List @TenantId = @TenantId, @DateFrom = @DateFrom, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
             SpListQuery.DateNullable("@DateFrom", dateFrom),

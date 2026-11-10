@@ -227,6 +227,9 @@ public sealed class AccountsModuleSettings : ITenantEntity
     public int? CopayReceiptTypeId { get; set; }
     public int CopayMerchantMatchWindowDays { get; set; } = 14;
     public int CopayBankMatchWindowDays { get; set; } = 6;
+    public int? PayrollStaffAccountCategoryId { get; set; }
+    public int? PayrollDisbursementFromAccountId { get; set; }
+    public int? PayrollEntryStatusId { get; set; }
 }
 
 [Table("BillingRoznamchaImports")]

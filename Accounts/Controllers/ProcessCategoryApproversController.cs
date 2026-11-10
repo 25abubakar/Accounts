@@ -22,17 +22,20 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     private readonly ITenantService _tenant;
     private readonly RbacService _rbac;
     private readonly TenantPermissionService _tenantPermissions;
+    private readonly ProcessAuthorityPinVault _pinVault;
 
     public ProcessCategoryApproversController(
         ApplicationDbContext db,
         ITenantService tenant,
         RbacService rbac,
-        TenantPermissionService tenantPermissions)
+        TenantPermissionService tenantPermissions,
+        ProcessAuthorityPinVault pinVault)
     {
         _db = db;
         _tenant = tenant;
         _rbac = rbac;
         _tenantPermissions = tenantPermissions;
+        _pinVault = pinVault;
     }
 
     [HttpGet]
@@ -341,7 +344,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
             row.Id == id && row.StaffId == staffId.Value && row.IsActive, ct);
         if (authority == null)
             return NotFound(new { message = "This workflow authority is not assigned to your account." });
-        if (!RequiresPin(authority.ProcessCode, authority.ActionCode))
+        if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
             return BadRequest(new { message = "This workflow stage does not require a security PIN." });
 
         var newPin = dto.NewPin?.Trim() ?? string.Empty;
@@ -354,9 +357,58 @@ public sealed class ProcessCategoryApproversController : ControllerBase
             return BadRequest(new { message = "Current PIN is incorrect." });
 
         authority.PinHash = ProcessAuthorityPinHasher.Hash(newPin);
+        authority.PinProtected = _pinVault.Protect(newPin);
         authority.PinUpdatedOnUtc = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
         return Ok(new { message = "Security PIN updated successfully.", pinConfigured = true, authority.PinUpdatedOnUtc });
+    }
+
+    [HttpGet("action-authorities/{id:int}/pin/reveal")]
+    public async Task<IActionResult> RevealMyAuthorityPin(int id, CancellationToken ct)
+    {
+        var denied = await Guard("VIEW", ct); if (denied != null) return denied;
+        if (!_tenant.TenantId.HasValue || _tenant.IsSuperAdmin) return Forbid();
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+        var staffId = await _db.Persons.AsNoTracking()
+            .Where(person => person.IdentityUserId == userId && person.Staff != null)
+            .Select(person => (Guid?)person.Staff!.StaffId)
+            .FirstOrDefaultAsync(ct);
+        if (!staffId.HasValue) return Forbid();
+
+        var authority = await _db.ProcessActionAuthorities.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.Id == id && row.StaffId == staffId.Value && row.IsActive, ct);
+        if (authority == null)
+            return NotFound(new { message = "This workflow authority is not assigned to your account." });
+        if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
+            return BadRequest(new { message = "This workflow stage does not use a security PIN." });
+        if (string.IsNullOrWhiteSpace(authority.PinHash))
+            return Conflict(new { message = "No PIN has been configured for this stage yet." });
+        if (!_pinVault.TryUnprotect(authority.PinProtected, out var pin))
+            return Conflict(new { message = "PIN cannot be displayed yet. Open Edit PIN and save it once to enable secure reveal." });
+
+        return Ok(new { pin });
+    }
+
+    [HttpPut("action-authorities/{id:int}/pin/initialize")]
+    public async Task<IActionResult> InitializeAuthorityPin(int id, [FromBody] InitializeAuthorityPinDto dto, CancellationToken ct)
+    {
+        var denied = await Guard("EDIT", ct); if (denied != null) return denied;
+        if (!_tenant.TenantId.HasValue || _tenant.IsSuperAdmin) return Forbid();
+        var pin = dto.Pin?.Trim() ?? string.Empty;
+        if (!IsValidPin(pin))
+            return BadRequest(new { message = "PIN must contain 4 to 8 digits." });
+
+        var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(row => row.Id == id, ct);
+        if (authority == null) return NotFound(new { message = "Process authority assignment not found." });
+        if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
+            return BadRequest(new { message = "This workflow stage does not require a security PIN." });
+
+        authority.PinHash = ProcessAuthorityPinHasher.Hash(pin);
+        authority.PinProtected = _pinVault.Protect(pin);
+        authority.PinUpdatedOnUtc = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        return Ok(new { message = "Security PIN saved.", pinConfigured = true });
     }
 
     private static string? NormalizeProcessCode(string? value) => value?.Trim().ToUpperInvariant() switch
@@ -383,11 +435,6 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "ASSESSMENT" => actionCode == "PAY",
         _ => false
     };
-
-    private static bool RequiresPin(string processCode, string actionCode) =>
-        (processCode == "PAYROLL" && actionCode is "APPROVE" or "PAY") ||
-        (processCode == "DEDUCTION" && actionCode == "APPROVE") ||
-        (processCode == "ASSESSMENT" && actionCode == "PAY");
 
     private static bool IsValidPin(string value) =>
         value.Length is >= 4 and <= 8 && value.All(char.IsDigit);
@@ -544,4 +591,9 @@ public sealed class UpdateAuthorityPinDto
     public string? CurrentPin { get; set; }
     public string? NewPin { get; set; }
     public string? ConfirmPin { get; set; }
+}
+
+public sealed class InitializeAuthorityPinDto
+{
+    public string? Pin { get; set; }
 }
