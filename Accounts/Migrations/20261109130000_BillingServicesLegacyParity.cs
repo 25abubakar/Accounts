@@ -31,7 +31,9 @@ BEGIN
         CreatedDate datetime2 NULL CONSTRAINT DF_tblClaimCodeStatusLog_CreatedDate DEFAULT (GETUTCDATE())
     );
     CREATE INDEX IX_tblClaimCodeStatusLog_Code ON dbo.tblClaimCodeStatusLog(TenantId, CodeId, CodeAmtId) INCLUDE(StatusId, CreatedDate, Remind_Date);
-END;
+END
+ELSE IF COL_LENGTH('dbo.tblClaimCodeStatusLog', 'TenantId') IS NULL
+    ALTER TABLE dbo.tblClaimCodeStatusLog ADD TenantId int NULL;
 
 IF OBJECT_ID('dbo.tblProcessCode', 'U') IS NULL
 BEGIN
@@ -56,6 +58,7 @@ BEGIN
 END;
 """);
 
+        ApplyEmbeddedProcedure(migrationBuilder, "Accounts.Sql.Views.BillingLegacyCompatibilityViews.sql");
         ApplyEmbeddedProcedure(migrationBuilder, "Accounts.Sql.StoredProcedures.usp_Billing_ReProcess_List.sql");
         ApplyEmbeddedProcedure(migrationBuilder, "Accounts.Sql.StoredProcedures.usp_Billing_CptsProcessed_List.sql");
         ApplyEmbeddedProcedure(migrationBuilder, "Accounts.Sql.StoredProcedures.usp_Billing_ArReport_List.sql");

@@ -35,7 +35,7 @@ public sealed class BillingServicesService : IBillingServicesService
     {
         return await SpListQuery.ExecAsync<BillingCptsProcessedRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_CptsProcessed_List @TenantId, @DateTo",
+            "EXEC dbo.usp_Billing_CptsProcessed_List @TenantId = @TenantId, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
             SpListQuery.DateNullable("@DateTo", dateTo));
@@ -48,7 +48,7 @@ public sealed class BillingServicesService : IBillingServicesService
     {
         return await SpListQuery.ExecAsync<BillingArReportRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_ArReport_List @TenantId, @DateTo",
+            "EXEC dbo.usp_Billing_ArReport_List @TenantId = @TenantId, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
             SpListQuery.DateNullable("@DateTo", dateTo));

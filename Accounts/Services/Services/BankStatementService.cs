@@ -433,7 +433,8 @@ public sealed class BankStatementService(
             IsManual = s.IsManual,
             IsMatched = s.IsMatched,
             StatusId = s.StatusId,
-            DateFormat = s.DateFormat
+            DateFormat = s.DateFormat,
+            ColorId = s.ColorId
         };
 
     private static string NormalizeDateFormat(string? dateFormat)

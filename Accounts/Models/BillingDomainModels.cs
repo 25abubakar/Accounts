@@ -265,6 +265,7 @@ public sealed class BillingClaimsLog
     [MaxLength(50)] public string? LogDate { get; set; }
     [MaxLength(500)] public string? Remarks { get; set; }
     public DateTime? CreatedDate { get; set; }
+    public DateTime? RemindDate { get; set; }
 }
 
 [Table("tblCarrier")]

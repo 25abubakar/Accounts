@@ -863,6 +863,10 @@ public sealed class BankStatementDto
     public bool IsMatched { get; set; }
     public int? StatusId { get; set; }
     public string? DateFormat { get; set; }
+    public int? ColorId { get; set; }
+    public string? StatusName { get; set; }
+    public string? ColorCode { get; set; }
+    public string? FontColor { get; set; }
 }
 
 public sealed class SaveBankStatementRequest
