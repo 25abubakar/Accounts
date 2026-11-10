@@ -106,11 +106,14 @@ public sealed class BillingServicesController : ControllerBase
 
     // ── Child 4: Call List ─────────────────────────────────────────────────────
     [HttpGet("call-list")]
-    public async Task<IActionResult> GetCallList([FromQuery] DateOnly? dateTo, CancellationToken ct)
+    public async Task<IActionResult> GetCallList(
+        [FromQuery] DateOnly? dateFrom,
+        [FromQuery] DateOnly? dateTo,
+        CancellationToken ct)
     {
         if (!await HasActionAsync(CallListMenuRoute, "VIEW", ct)) return Forbid();
         var tenantId = _tenant.TenantId ?? 0;
-        var data = await _billingServices.ListCallListAsync(tenantId, dateTo, ct);
+        var data = await _billingServices.ListCallListAsync(tenantId, dateFrom, dateTo, ct);
         return Ok(data);
     }
 

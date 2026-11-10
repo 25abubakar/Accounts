@@ -42,6 +42,7 @@ public interface IBillingServicesService
     // ── Child 4: Call List ──────────────────────────────────────────────────
     Task<IReadOnlyList<BillingCallListRowDto>> ListCallListAsync(
         int tenantId,
+        DateOnly? dateFrom,
         DateOnly? dateTo,
         CancellationToken ct = default);
 
