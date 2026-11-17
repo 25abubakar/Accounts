@@ -22,7 +22,7 @@ namespace Accounts.Services.Services
         /// <summary>Get all job titles (for dropdown population).</summary>
         public async Task<IReadOnlyList<Designation>> GetAllAsync() =>
             await _db.JobTitles.AsNoTracking()
-                .OrderBy(jt => jt.TitleName)
+                .OrderBy(jt => jt.Name)
                 .ToListAsync();
 
         // 🌟 NAYA METHOD: UI table ke liye jisme Vacancies ka Count bhi shamil hai
@@ -31,7 +31,7 @@ namespace Accounts.Services.Services
                 .Select(jt => new JobTitleResponseDto
                 {
                     Id = jt.Id,
-                    TitleName = jt.TitleName,
+                    TitleName = jt.Name,
                     Count = _db.Vacancies.Count(v => v.JobTitleId == jt.Id) // Database se count layega!
                 })
                 .OrderBy(jt => jt.TitleName)
@@ -51,14 +51,14 @@ namespace Accounts.Services.Services
             var normalized = titleName.Trim();
 
             var existing = await _db.JobTitles
-                .FirstOrDefaultAsync(jt => jt.TitleName == normalized);
+                .FirstOrDefaultAsync(jt => jt.Name == normalized);
 
             if (existing != null)
                 return existing.Id;
 
             var newTitle = new Designation
             {
-                TitleName = normalized,
+                Name = normalized,
                 TenantId  = _tenantService.RequiredTenantId
             };
             _db.JobTitles.Add(newTitle);
@@ -72,7 +72,7 @@ namespace Accounts.Services.Services
             {
                 // Race condition: another request inserted the same name concurrently.
                 var race = await _db.JobTitles.AsNoTracking()
-                    .FirstOrDefaultAsync(jt => jt.TitleName == normalized);
+                    .FirstOrDefaultAsync(jt => jt.Name == normalized);
                 return race?.Id
                     ?? throw new InvalidOperationException($"Failed to upsert JobTitle '{normalized}'.");
             }
@@ -84,7 +84,7 @@ namespace Accounts.Services.Services
             var jobTitle = await _db.JobTitles.FindAsync(id);
             if (jobTitle == null) return false;
 
-            jobTitle.TitleName = newName.Trim();
+            jobTitle.Name = newName.Trim();
             await _db.SaveChangesAsync();
             return true;
         }

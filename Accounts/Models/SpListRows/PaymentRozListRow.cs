@@ -15,6 +15,7 @@ public sealed class PaymentRozListRow
     public int? ProjectId { get; set; }
     public int? ToCategoryId { get; set; }
     public string? CategoryName { get; set; }
+    public int? FromAccountId { get; set; }
     public string? AccountName { get; set; }
     public int? ToAccountId { get; set; }
     public string? FromAccountNumber { get; set; }

@@ -1,6 +1,7 @@
 using Accounts.Data;
 using Accounts.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using System.Security.Claims;
 
 namespace Accounts.Services.Services;
@@ -14,12 +15,22 @@ public sealed class TenantPermissionService
 {
     private readonly ApplicationDbContext _db;
     private readonly RbacService? _rbac;
+    private readonly IMemoryCache _cache;
 
-    public TenantPermissionService(ApplicationDbContext db, RbacService? rbac = null)
+    public TenantPermissionService(ApplicationDbContext db, IMemoryCache cache, RbacService? rbac = null)
     {
         _db = db;
+        _cache = cache;
         _rbac = rbac;
     }
+
+    private static string CeilingCacheKey(int tenantId) => $"rbac:tenant-ceiling:{tenantId}";
+
+    private static MemoryCacheEntryOptions CeilingCacheOptions() => new()
+    {
+        AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(15),
+        Size = 1
+    };
 
     public static bool IsSuperAdmin(ClaimsPrincipal user) =>
         user.IsInRole("SuperAdmin") ||
@@ -56,15 +67,8 @@ public sealed class TenantPermissionService
         if (TryParseMenuFeature(featureKey, out var menuId, out var menuCapability))
         {
             capability = menuCapability;
-            return await _db.TenantMenuPermissions.IgnoreQueryFilters().AsNoTracking()
-                .AnyAsync(grant =>
-                    grant.TenantId == tenantId.Value &&
-                    grant.MenuId == menuId &&
-                    grant.IsAllow &&
-                    (capability == TenantCapability.Add ? grant.CanAdd :
-                     capability == TenantCapability.Edit ? grant.CanEdit :
-                     capability == TenantCapability.Delete ? grant.CanDelete :
-                     grant.CanView), cancellationToken);
+            var ceiling = await GetCeilingAsync(tenantId.Value, cancellationToken);
+            return ceiling.TryGetValue(menuId, out var grant) && Matches(grant, capability);
         }
 
         // Semantic keys (PERSON_EDIT, etc.) are allowed only when mapped to a
@@ -77,15 +81,8 @@ public sealed class TenantPermissionService
             select mapping.MenuId).ToListAsync(cancellationToken);
         if (menuIds.Count == 0) return false;
 
-        return await _db.TenantMenuPermissions.IgnoreQueryFilters().AsNoTracking()
-            .AnyAsync(grant =>
-                menuIds.Contains(grant.MenuId) &&
-                grant.TenantId == tenantId.Value &&
-                grant.IsAllow &&
-                (capability == TenantCapability.Add ? grant.CanAdd :
-                 capability == TenantCapability.Edit ? grant.CanEdit :
-                 capability == TenantCapability.Delete ? grant.CanDelete :
-                 grant.CanView), cancellationToken);
+        var tenantCeiling = await GetCeilingAsync(tenantId.Value, cancellationToken);
+        return menuIds.Any(id => tenantCeiling.TryGetValue(id, out var grant) && Matches(grant, capability));
     }
 
     public async Task<bool> HasMenuRouteAsync(
@@ -158,15 +155,23 @@ public sealed class TenantPermissionService
         int tenantId,
         CancellationToken cancellationToken = default)
     {
+        if (_cache.TryGetValue(CeilingCacheKey(tenantId), out IReadOnlyDictionary<int, TenantCeilingBits>? hit) &&
+            hit != null)
+            return hit;
+
         var rows = await _db.TenantMenuPermissions.IgnoreQueryFilters().AsNoTracking()
             .Where(grant => grant.TenantId == tenantId && grant.IsAllow)
             .Select(grant => new { grant.MenuId, grant.CanView, grant.CanAdd, grant.CanEdit, grant.CanDelete })
             .ToListAsync(cancellationToken);
 
-        return rows.ToDictionary(
+        IReadOnlyDictionary<int, TenantCeilingBits> result = rows.ToDictionary(
             row => row.MenuId,
             row => new TenantCeilingBits(row.CanView, row.CanAdd, row.CanEdit, row.CanDelete));
+        _cache.Set(CeilingCacheKey(tenantId), result, CeilingCacheOptions());
+        return result;
     }
+
+    public void InvalidateTenant(int tenantId) => _cache.Remove(CeilingCacheKey(tenantId));
 
     public static bool TryParseMenuFeature(string featureKey, out int menuId, out TenantCapability capability)
     {
@@ -243,6 +248,15 @@ public sealed class TenantPermissionService
             TenantCapability.Edit => grant.CanEdit,
             TenantCapability.Delete => grant.CanDelete,
             _ => grant.CanView
+        };
+
+    private static bool Matches(TenantCeilingBits grant, TenantCapability capability) =>
+        capability switch
+        {
+            TenantCapability.Add => grant.Add,
+            TenantCapability.Edit => grant.Edit,
+            TenantCapability.Delete => grant.Delete,
+            _ => grant.View
         };
 
     public enum TenantCapability { View, Add, Edit, Delete }

@@ -3,6 +3,7 @@ using Accounts.Models;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Caching.Memory;
 using System.Text.Json;
 
 namespace Accounts.Services.Services
@@ -12,11 +13,40 @@ namespace Accounts.Services.Services
     {
         private readonly ApplicationDbContext _db;
         private readonly IHttpContextAccessor? _httpContextAccessor;
+        private readonly IMemoryCache _cache;
 
-        public RbacService(ApplicationDbContext db, IHttpContextAccessor? httpContextAccessor = null)
+        public RbacService(
+            ApplicationDbContext db,
+            IMemoryCache cache,
+            IHttpContextAccessor? httpContextAccessor = null)
         {
             _db = db;
+            _cache = cache;
             _httpContextAccessor = httpContextAccessor;
+        }
+
+        private static string PermissionIdsCacheKey(Guid staffId) => $"rbac:ids:{staffId:D}";
+        private static string PermissionKeysCacheKey(Guid staffId) => $"rbac:keys:{staffId:D}";
+        private static string SidebarCacheKey(Guid staffId) => $"rbac:sidebar:{staffId:D}";
+
+        private static MemoryCacheEntryOptions RbacCacheOptions() => new()
+        {
+            // Authorization changes are explicitly invalidated by navigation
+            // refresh. This short ceiling is a safe fallback for external SQL
+            // edits and keeps live permission checks off the database hot path.
+            AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(15),
+            Size = 1
+        };
+
+        public void InvalidateStaff(Guid staffId)
+        {
+            _cache.Remove(PermissionIdsCacheKey(staffId));
+            _cache.Remove(PermissionKeysCacheKey(staffId));
+            _cache.Remove(SidebarCacheKey(staffId));
+
+            var items = _httpContextAccessor?.HttpContext?.Items;
+            items?.Remove($"rbac:effective:{staffId:D}");
+            items?.Remove($"rbac:effective-ids:{staffId:D}");
         }
 
         private sealed record TenantCeiling(bool View, bool Add, bool Edit, bool Delete);
@@ -216,6 +246,12 @@ namespace Accounts.Services.Services
             if (items != null && items.TryGetValue(cacheKey, out var cached) && cached is string[] hit)
                 return hit;
 
+            if (_cache.TryGetValue(PermissionKeysCacheKey(staffId), out string[]? sharedHit) && sharedHit != null)
+            {
+                if (items != null) items[cacheKey] = sharedHit;
+                return sharedHit;
+            }
+
             var allowedIds = await GetEffectivePermissionIdsAsync(staffId);
             var tenantAccess = await LoadTenantCeilingAsync(staffId);
             if (tenantAccess == null) return Array.Empty<string>();
@@ -248,6 +284,7 @@ namespace Accounts.Services.Services
 
             var result = keys.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (items != null) items[cacheKey] = result;
+            _cache.Set(PermissionKeysCacheKey(staffId), result, RbacCacheOptions());
             return result;
         }
 
@@ -404,6 +441,26 @@ namespace Accounts.Services.Services
         /// neither tenant role defaults nor person menu grants (old tenants).
         /// </summary>
         public async Task<HashSet<int>> GetEffectivePermissionIdsAsync(Guid staffId)
+        {
+            var items = _httpContextAccessor?.HttpContext?.Items;
+            var requestKey = $"rbac:effective-ids:{staffId:D}";
+            if (items != null && items.TryGetValue(requestKey, out var requestCached) && requestCached is int[] requestHit)
+                return requestHit.ToHashSet();
+
+            if (_cache.TryGetValue(PermissionIdsCacheKey(staffId), out int[]? sharedHit) && sharedHit != null)
+            {
+                if (items != null) items[requestKey] = sharedHit;
+                return sharedHit.ToHashSet();
+            }
+
+            var result = await ResolveEffectivePermissionIdsAsync(staffId);
+            var snapshot = result.ToArray();
+            if (items != null) items[requestKey] = snapshot;
+            _cache.Set(PermissionIdsCacheKey(staffId), snapshot, RbacCacheOptions());
+            return result;
+        }
+
+        private async Task<HashSet<int>> ResolveEffectivePermissionIdsAsync(Guid staffId)
         {
             var tenantAccess = await LoadTenantCeilingAsync(staffId);
             if (tenantAccess == null || tenantAccess.Value.Ceiling.Count == 0)
@@ -663,6 +720,16 @@ namespace Accounts.Services.Services
         /// still comes from ResolveGrantedMenuIdsAsync.
         /// </summary>
         public async Task<List<object>> GetFilteredSidebarAsync(Guid staffId)
+        {
+            if (_cache.TryGetValue(SidebarCacheKey(staffId), out List<object>? cached) && cached != null)
+                return cached;
+
+            var result = await BuildFilteredSidebarAsync(staffId);
+            _cache.Set(SidebarCacheKey(staffId), result, RbacCacheOptions());
+            return result;
+        }
+
+        private async Task<List<object>> BuildFilteredSidebarAsync(Guid staffId)
         {
             // Load all active menus once (no MenuPermissions join needed)
             var allMenus = await _db.Menus

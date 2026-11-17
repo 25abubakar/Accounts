@@ -2,6 +2,7 @@ using Accounts.Data;
 using Accounts.Services.Interfaces;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Accounts.Services.Services
 {
@@ -9,15 +10,40 @@ namespace Accounts.Services.Services
     {
         private readonly ApplicationDbContext _db;
         private readonly ILogger<AccountScopeAccessService> _logger;
+        private readonly IMemoryCache _cache;
 
-        public AccountScopeAccessService(ApplicationDbContext db, ILogger<AccountScopeAccessService> logger)
+        public AccountScopeAccessService(
+            ApplicationDbContext db,
+            ILogger<AccountScopeAccessService> logger,
+            IMemoryCache cache)
         {
             _db = db;
             _logger = logger;
+            _cache = cache;
         }
 
         public async Task<AccountScopeAccessResult> ValidateAsync(
             string userId, CancellationToken cancellationToken = default)
+        {
+            var cacheKey = $"account-scope:{userId}";
+            if (_cache.TryGetValue(cacheKey, out AccountScopeAccessResult? cached) && cached != null)
+                return cached;
+
+            var result = await ValidateCoreAsync(userId, cancellationToken);
+            _cache.Set(cacheKey, result, new MemoryCacheEntryOptions
+            {
+                // Keep authorization changes responsive while avoiding one SQL
+                // stored-procedure execution for every API call on a page.
+                AbsoluteExpirationRelativeToNow = result.IsAllowed
+                    ? TimeSpan.FromSeconds(10)
+                    : TimeSpan.FromSeconds(2),
+                Size = 1
+            });
+            return result;
+        }
+
+        private async Task<AccountScopeAccessResult> ValidateCoreAsync(
+            string userId, CancellationToken cancellationToken)
         {
             if (_db.Database.IsSqlServer())
             {

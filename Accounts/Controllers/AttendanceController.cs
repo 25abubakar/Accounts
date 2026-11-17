@@ -685,7 +685,8 @@ public sealed class AttendanceController : ControllerBase
     {
         await AttendanceRecordSchema.EnsureCameraColumnsAsync(_db, ct);
         if (!_tenant.TenantId.HasValue) return Forbid();
-        if (!await HasAttendanceMenuActionAsync("ADD", ct, "/attendance/types/camera"))
+        if (!await HasAttendanceMenuActionAsync("ADD", ct, "/attendance/types/camera")
+            && !await HasAttendanceMenuActionAsync("EDIT", ct, "/attendance/types/camera"))
             return Forbid();
         if (dto.PersonId == Guid.Empty) return BadRequest(new { message = "Select a staff member." });
         if (string.IsNullOrWhiteSpace(dto.CheckInTime) && string.IsNullOrWhiteSpace(dto.CheckOutTime))

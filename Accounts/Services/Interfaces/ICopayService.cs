@@ -20,6 +20,7 @@ public interface ICopayService
     Task<IReadOnlyList<CopayProcessLogDto>> GetProcessLogsAsync(long entryId, CancellationToken ct = default);
     Task<SettlementResultDto> SettleImsAutoAsync(DateRangeDto dateRange, CancellationToken ct = default);
     Task<SettlementResultDto> SettleImsWithBankAutoAsync(DateRangeDto dateRange, CancellationToken ct = default);
+    Task<SettlementResultDto> SettleImsWithBillingAutoAsync(DateRangeDto dateRange, CancellationToken ct = default);
 
     // ── Manual Reconciliation & Un-settle ───────────────────────────────────────
     Task<SettlementResultDto> SettleImsManualAsync(ManualSettleRequestDto request, CancellationToken ct = default);

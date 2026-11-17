@@ -386,25 +386,45 @@ public sealed class AccountService(
         if (from.HasValue) query = query.Where(x => x.TransDate >= from.Value);
         if (to.HasValue) query = query.Where(x => x.TransDate <= to.Value);
 
-        // Load the tenant-scoped ledger facts first and resolve optional legacy
-        // lookups separately. A missing/orphaned lookup must not make the whole
-        // hidden-ledger request fail (legacy imports commonly contain such IDs).
-        var rows = await query
-            .OrderBy(e => e.TransDate)
-            .ThenBy(e => e.Id)
-            .Select(e => new
+        // Resolve the complete ledger row in one SQL query. Besides removing the
+        // previous DbContext concurrency failure, this avoids seven lookup
+        // round-trips every time an account name is clicked from Payment (ROZ).
+        var rows = await (
+            from e in query
+            join fromAccountRow in db.AccountsChartAccounts.AsNoTracking()
+                on e.FromAccountId equals (int?)fromAccountRow.Id into fromAccounts
+            from fromAccount in fromAccounts.DefaultIfEmpty()
+            join toAccountRow in db.AccountsChartAccounts.AsNoTracking()
+                on e.ToAccountId equals (int?)toAccountRow.Id into toAccounts
+            from toAccount in toAccounts.DefaultIfEmpty()
+            join categoryRow in db.AccountsCategories.AsNoTracking()
+                on e.CategoryId equals (int?)categoryRow.Id into categories
+            from category in categories.DefaultIfEmpty()
+            join roznamchaTypeRow in db.AccountsRoznamchaTypes.AsNoTracking()
+                on e.RoznamchaTypeId equals (int?)roznamchaTypeRow.Id into roznamchaTypes
+            from roznamchaType in roznamchaTypes.DefaultIfEmpty()
+            join transTypeRow in db.AccountsTransTypes.AsNoTracking()
+                on e.TransTypeId equals (int?)transTypeRow.Id into transTypes
+            from transType in transTypes.DefaultIfEmpty()
+            join transModeRow in db.AccountsTransModes.AsNoTracking()
+                on e.TransModeId equals (int?)transModeRow.Id into transModes
+            from transMode in transModes.DefaultIfEmpty()
+            join taxTypeRow in db.AccountsTaxTypes.AsNoTracking()
+                on e.TaxTypeId equals (int?)taxTypeRow.Id into taxTypes
+            from taxType in taxTypes.DefaultIfEmpty()
+            join statusRow in db.PlatformSettingStatuses.AsNoTracking()
+                on e.EnterStatusId equals (int?)statusRow.Id into statuses
+            from status in statuses.DefaultIfEmpty()
+            orderby e.TransDate, e.Id
+            select new
             {
                 e.Id,
                 e.SNo,
                 e.Ref,
                 e.OldRef,
-                e.RoznamchaTypeId,
                 e.TransDate,
-                e.CategoryId,
                 e.FromAccountId,
                 e.ToAccountId,
-                e.TransTypeId,
-                e.TransModeId,
                 e.InstrumentDate,
                 e.InstrumentNo,
                 e.Descriptions,
@@ -416,55 +436,24 @@ public sealed class AccountService(
                 e.IsDeleted,
                 e.Qty,
                 e.Rate,
-                e.TaxTypeId,
                 e.TaxRate,
                 e.TaxAmt,
-                e.EnterStatusId,
-                e.CreatedOnUtc
-            })
-            .ToListAsync(ct);
-
-        var accountIds = rows
-            .SelectMany(x => new[] { x.FromAccountId, x.ToAccountId })
-            .Where(x => x.HasValue)
-            .Select(x => x!.Value)
-            .Distinct()
-            .ToArray();
-        var categoryIds = rows.Where(x => x.CategoryId.HasValue).Select(x => x.CategoryId!.Value).Distinct().ToArray();
-        var roznamchaTypeIds = rows.Where(x => x.RoznamchaTypeId.HasValue).Select(x => x.RoznamchaTypeId!.Value).Distinct().ToArray();
-        var transTypeIds = rows.Where(x => x.TransTypeId.HasValue).Select(x => x.TransTypeId!.Value).Distinct().ToArray();
-        var transModeIds = rows.Where(x => x.TransModeId.HasValue).Select(x => x.TransModeId!.Value).Distinct().ToArray();
-        var taxTypeIds = rows.Where(x => x.TaxTypeId.HasValue).Select(x => x.TaxTypeId!.Value).Distinct().ToArray();
-        var statusIds = rows.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToArray();
-
-        var accountLookups = await db.AccountsChartAccounts.AsNoTracking()
-            .Where(x => accountIds.Contains(x.Id))
-            .Select(x => new { x.Id, x.AccountName, x.AccountNumber })
-            .ToDictionaryAsync(x => x.Id, ct);
-        var categoryLookups = await db.AccountsCategories.AsNoTracking()
-            .Where(x => categoryIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
-        var roznamchaTypeLookups = await db.AccountsRoznamchaTypes.AsNoTracking()
-            .Where(x => roznamchaTypeIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
-        var transTypeLookups = await db.AccountsTransTypes.AsNoTracking()
-            .Where(x => transTypeIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
-        var transModeLookups = await db.AccountsTransModes.AsNoTracking()
-            .Where(x => transModeIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
-        var taxTypeLookups = await db.AccountsTaxTypes.AsNoTracking()
-            .Where(x => taxTypeIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
-        var statusLookups = await db.PlatformSettingStatuses.AsNoTracking()
-            .Where(x => statusIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+                e.CreatedOnUtc,
+                Type = roznamchaType != null ? roznamchaType.Name : null,
+                Category = category != null ? category.Name : null,
+                FromAccountName = fromAccount != null ? fromAccount.AccountName : null,
+                FromAccountNumber = fromAccount != null ? fromAccount.AccountNumber : null,
+                ToAccountName = toAccount != null ? toAccount.AccountName : null,
+                ToAccountNumber = toAccount != null ? toAccount.AccountNumber : null,
+                TransType = transType != null ? transType.Name : null,
+                TransMode = transMode != null ? transMode.Name : null,
+                TaxType = taxType != null ? taxType.Name : null,
+                StatusName = status != null ? status.Name : null
+            }).ToListAsync(ct);
 
         decimal running = 0;
         return rows.Select(x =>
         {
-            accountLookups.TryGetValue(x.FromAccountId ?? 0, out var fromAccount);
-            accountLookups.TryGetValue(x.ToAccountId ?? 0, out var toAccount);
             var amount = (x.Amount ?? 0) + (x.Adjustment ?? 0);
             var debit = x.ToAccountId == id ? amount : 0;
             var credit = x.FromAccountId == id ? amount : 0;
@@ -475,36 +464,49 @@ public sealed class AccountService(
                 SNo = x.SNo,
                 ReferenceNo = x.Ref,
                 OldRef = x.OldRef,
-                Type = x.RoznamchaTypeId.HasValue && roznamchaTypeLookups.TryGetValue(x.RoznamchaTypeId.Value, out var roznamchaType) ? roznamchaType : null,
+                Type = x.Type,
                 TransactionDate = x.TransDate,
-                Category = x.CategoryId.HasValue && categoryLookups.TryGetValue(x.CategoryId.Value, out var category) ? category : null,
-                FromAcc = fromAccount?.AccountName,
-                FromAccNo = fromAccount?.AccountNumber,
-                ToAcct = toAccount?.AccountName,
-                ToAcctNo = toAccount?.AccountNumber,
-                TransType = x.TransTypeId.HasValue && transTypeLookups.TryGetValue(x.TransTypeId.Value, out var transType) ? transType : null,
-                TransMode = x.TransModeId.HasValue && transModeLookups.TryGetValue(x.TransModeId.Value, out var transMode) ? transMode : null,
+                Category = x.Category,
+                FromAcc = x.FromAccountName,
+                FromAccNo = x.FromAccountNumber,
+                ToAcct = x.ToAccountName,
+                ToAcctNo = x.ToAccountNumber,
+                TransType = x.TransType,
+                TransMode = x.TransMode,
                 InstrumentDate = x.InstrumentDate,
                 InstrumentNo = x.InstrumentNo,
                 Descriptions = x.Descriptions,
-                OtherAccount = x.FromAccountId == id ? toAccount?.AccountName : fromAccount?.AccountName,
+                OtherAccount = x.FromAccountId == id ? x.ToAccountName : x.FromAccountName,
                 Debit = debit,
                 Credit = credit,
                 RunningBalance = running,
                 IsHidden = !x.IsShow,
                 Attachment = x.Attachment,
                 Remarks = x.Remarks,
-                StatusName = x.EnterStatusId.HasValue && statusLookups.TryGetValue(x.EnterStatusId.Value, out var status) ? status : null,
+                StatusName = x.StatusName,
                 IsDeleted = x.IsDeleted,
                 Quantity = x.Qty,
                 Rate = x.Rate,
-                TaxType = x.TaxTypeId.HasValue && taxTypeLookups.TryGetValue(x.TaxTypeId.Value, out var taxType) ? taxType : null,
+                TaxType = x.TaxType,
                 TaxRate = x.TaxRate,
                 TaxAmt = x.TaxAmt,
                 Adjustment = x.Adjustment,
                 CreatedDate = x.CreatedOnUtc
             };
         }).ToList();
+    }
+
+    public async Task<AccountLedgerWorkspaceDto> LedgerWorkspaceAsync(int id, DateOnly? from, DateOnly? to, bool hidden, CancellationToken ct = default)
+    {
+        // EF Core DbContext does not support concurrent operations. Loading these
+        // sequentially is reliable; LedgerAsync itself is now a single joined query.
+        var account = await GetAsync(id, ct) ?? throw new KeyNotFoundException("Account was not found.");
+        var lines = await LedgerAsync(id, from, to, hidden, ct);
+        return new AccountLedgerWorkspaceDto
+        {
+            Account = account,
+            Lines = lines
+        };
     }
 
     public async Task<IReadOnlyList<HiddenCategoryRowDto>> ListHiddenCategoriesAsync(CancellationToken ct = default)

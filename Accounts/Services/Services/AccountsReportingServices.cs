@@ -612,10 +612,19 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
 
         foreach (var filter in filters)
         {
-            var filterAccountIds = filter.Accounts.Select(a => a.AccountId)
-                .Concat(filter.SubAccounts.Select(s => s.SubAccountId))
-                .AppendIf(filter.AccountId)
-                .Distinct()
+            var filterMappings = filter.Accounts
+                .Select(a => new { AccountId = a.AccountId, a.LegacyId, a.LegacyCategoryId, a.LegacyAccountName, a.LegacyAccountNumber, a.LegacyCategoryName })
+                .Concat(filter.SubAccounts.Select(s => new { AccountId = s.SubAccountId, s.LegacyId, s.LegacyCategoryId, s.LegacyAccountName, s.LegacyAccountNumber, s.LegacyCategoryName }))
+                .ToList();
+            if (filter.AccountId.HasValue && filterMappings.All(x => x.AccountId != filter.AccountId.Value))
+                filterMappings.Add(new
+                {
+                    AccountId = filter.AccountId.Value, LegacyId = (int?)null, LegacyCategoryId = (int?)null,
+                    LegacyAccountName = (string?)null, LegacyAccountNumber = (string?)null, LegacyCategoryName = (string?)null
+                });
+            filterMappings = filterMappings
+                .GroupBy(x => x.AccountId)
+                .Select(group => group.OrderByDescending(x => x.LegacyId.HasValue).First())
                 .ToList();
 
             string typeName = filter.TypeId switch
@@ -626,23 +635,27 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 _ => "All"
             };
 
-            foreach (var accId in filterAccountIds)
+            foreach (var mapping in filterMappings)
             {
+                var accId = mapping.AccountId;
                 if (accountDict.TryGetValue(accId, out var acc))
                 {
-                    int catId = acc.CategoryId ?? filter.CategoryId ?? 0;
-                    string catName = catId > 0 && categories.TryGetValue(catId, out var cName) ? cName : "-";
+                    int catId = mapping.LegacyCategoryId ?? acc.CategoryId ?? filter.CategoryId ?? 0;
+                    string catName = !string.IsNullOrWhiteSpace(mapping.LegacyCategoryName)
+                        ? mapping.LegacyCategoryName
+                        : catId > 0 && categories.TryGetValue(catId, out var cName) ? cName : "-";
 
                     result.Add(new ReportFilterDetailRowDto
                     {
                         FilterId = filter.Id,
                         AccountMappingId = (filter.Id * 100_000) + acc.Id,
+                        LegacyId = mapping.LegacyId,
                         RuleName = filter.Name,
                         CategoryId = catId,
                         CategoryName = catName,
                         AccountId = acc.Id,
-                        AccountName = acc.AccountName,
-                        AccountNumber = acc.AccountNumber,
+                        AccountName = mapping.LegacyAccountName ?? acc.AccountName,
+                        AccountNumber = mapping.LegacyAccountNumber ?? acc.AccountNumber,
                         TypeId = filter.TypeId,
                         TypeName = typeName,
                         CreatedDate = filter.CreatedOnUtc,
@@ -714,6 +727,11 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
         var targetAccountIds = new HashSet<int>(request.AccountIds ?? []);
         var targetSubAccountIds = new HashSet<int>(request.SubAccountIds ?? []);
 
+        var validCategoryCount = await db.AccountsCategories.AsNoTracking()
+            .CountAsync(x => (tenantId == 0 || x.TenantId == tenantId) && categoryIds.Contains(x.Id), ct);
+        if (validCategoryCount != categoryIds.Distinct().Count())
+            throw new InvalidOperationException("One or more selected categories are invalid for this tenant.");
+
         if (request.IsAllCategoryAccounts && categoryIds.Count > 0)
         {
             var categoryAccountIds = await db.AccountsChartAccounts.AsNoTracking()
@@ -724,6 +742,19 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             foreach (var id in categoryAccountIds)
                 targetAccountIds.Add(id);
         }
+
+        var requestedAccountIds = targetAccountIds.Concat(targetSubAccountIds).Distinct().ToList();
+        var validAccounts = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(a => (tenantId == 0 || a.TenantId == tenantId) && requestedAccountIds.Contains(a.Id))
+            .Select(a => new { a.Id, a.CategoryId, a.ParentId })
+            .ToListAsync(ct);
+        if (validAccounts.Count != requestedAccountIds.Count)
+            throw new InvalidOperationException("One or more selected accounts are invalid for this tenant.");
+        if (categoryIds.Count > 0 && validAccounts.Any(a => !a.CategoryId.HasValue || !categoryIds.Contains(a.CategoryId.Value)))
+            throw new InvalidOperationException("Every selected account must belong to one of the selected categories.");
+
+        targetAccountIds = validAccounts.Where(a => !a.ParentId.HasValue).Select(a => a.Id).ToHashSet();
+        targetSubAccountIds = validAccounts.Where(a => a.ParentId.HasValue).Select(a => a.Id).ToHashSet();
 
         var existingAccountIds = filter.Accounts.Select(a => a.AccountId).ToHashSet();
         foreach (var accId in targetAccountIds)
@@ -874,8 +905,10 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             throw new InvalidOperationException("A report filter with this name already exists.");
 
         var categoryIds = request.CategoryIds.AppendIf(request.CategoryId).Distinct().ToList();
-        var accountIds = request.AccountIds.AppendIf(request.AccountId).Distinct().ToList();
-        var subAccountIds = request.SubAccountIds.Distinct().ToList();
+        var requestedAccountIds = request.AccountIds.AppendIf(request.AccountId)
+            .Concat(request.SubAccountIds)
+            .Distinct()
+            .ToHashSet();
 
         // Parity Fix: "All Accounts in Category" shortcut
         if (request.IsAllCategoryAccounts && categoryIds.Count > 0)
@@ -884,17 +917,24 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 .Where(a => (tenantId == 0 || a.TenantId == tenantId) && a.CategoryId.HasValue && categoryIds.Contains(a.CategoryId.Value))
                 .Select(a => a.Id)
                 .ToListAsync(ct);
-            foreach (var cid in catAccountIds)
-            {
-                if (!accountIds.Contains(cid)) accountIds.Add(cid);
-            }
+            foreach (var accountId in catAccountIds) requestedAccountIds.Add(accountId);
         }
 
-        if (await db.AccountsCategories.AsNoTracking().CountAsync(x => categoryIds.Contains(x.Id), ct) != categoryIds.Count)
-            throw new InvalidOperationException("One or more selected categories are invalid.");
-        var allAccountIds = accountIds.Concat(subAccountIds).Distinct().ToList();
-        if (await db.AccountsChartAccounts.AsNoTracking().CountAsync(x => allAccountIds.Contains(x.Id), ct) != allAccountIds.Count)
-            throw new InvalidOperationException("One or more selected accounts are invalid.");
+        if (await db.AccountsCategories.AsNoTracking()
+                .CountAsync(x => (tenantId == 0 || x.TenantId == tenantId) && categoryIds.Contains(x.Id), ct) != categoryIds.Count)
+            throw new InvalidOperationException("One or more selected categories are invalid for this tenant.");
+
+        var selectedAccounts = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(x => (tenantId == 0 || x.TenantId == tenantId) && requestedAccountIds.Contains(x.Id))
+            .Select(x => new { x.Id, x.CategoryId, x.ParentId })
+            .ToListAsync(ct);
+        if (selectedAccounts.Count != requestedAccountIds.Count)
+            throw new InvalidOperationException("One or more selected accounts are invalid for this tenant.");
+        if (categoryIds.Count > 0 && selectedAccounts.Any(x => !x.CategoryId.HasValue || !categoryIds.Contains(x.CategoryId.Value)))
+            throw new InvalidOperationException("Every selected account must belong to one of the selected categories.");
+
+        var accountIds = selectedAccounts.Where(x => !x.ParentId.HasValue).Select(x => x.Id).ToList();
+        var subAccountIds = selectedAccounts.Where(x => x.ParentId.HasValue).Select(x => x.Id).ToList();
 
         AccountsReportFilter row;
         if (id.HasValue)
@@ -1052,7 +1092,7 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                           select new AccountsVoucherChangeLogDto
                           {
                               Id = log.Id,
-                              EntryId = log.RoznamchaEntryId,
+                              EntryId = log.RoznamchaEntryId!.Value,
                               Action = log.Action,
                               Notes = log.Notes,
                               OldCheckNo = log.OldCheckNo,

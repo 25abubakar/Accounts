@@ -58,6 +58,8 @@ namespace Accounts.Data
         public DbSet<PayrollBonusLine>         PayrollBonusLines       => Set<PayrollBonusLine>();
         public DbSet<PayrollRun>               PayrollRuns             => Set<PayrollRun>();
         public DbSet<PayrollLine>              PayrollLines            => Set<PayrollLine>();
+        public DbSet<StaffPayRoll>             StaffPayRolls           => Set<StaffPayRoll>();
+        public DbSet<StaffPayRollLog>          StaffPayRollLogs        => Set<StaffPayRollLog>();
         public DbSet<PayrollPeriodAdjustment>   PayrollPeriodAdjustments => Set<PayrollPeriodAdjustment>();
         public DbSet<PayrollHourlyPay>         PayrollHourlyPays       => Set<PayrollHourlyPay>();
         public DbSet<PayrollMonthlyAdjustment> PayrollMonthlyAdjustments => Set<PayrollMonthlyAdjustment>();
@@ -520,6 +522,28 @@ namespace Accounts.Data
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<PayrollLine>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
+            builder.Entity<StaffPayRoll>(e =>
+            {
+                e.ToTable("tblStaffPayRoll");
+                e.Property(x => x.Id).ValueGeneratedOnAdd();
+                e.HasIndex(x => new { x.TenantId, x.SalMonth, x.Year, x.LTNO }).IsUnique().HasFilter("[LTNO] IS NOT NULL");
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+            });
+            builder.Entity<StaffPayRoll>().HasQueryFilter(row =>
+                _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
+            builder.Entity<StaffPayRollLog>(e =>
+            {
+                e.ToTable("tblStaffPayRollLogs");
+                e.Property(x => x.Id).ValueGeneratedOnAdd();
+                e.Property(x => x.OldValuesJson).HasColumnType("nvarchar(max)");
+                e.Property(x => x.NewValuesJson).HasColumnType("nvarchar(max)");
+                e.HasIndex(x => new { x.TenantId, x.PayrollRunId, x.ChangedOnUtc });
+                e.HasIndex(x => new { x.TenantId, x.StaffPayRollId, x.ChangedOnUtc });
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+                e.HasOne<PayrollRun>().WithMany().HasForeignKey(x => x.PayrollRunId).OnDelete(DeleteBehavior.SetNull);
+            });
+            builder.Entity<StaffPayRollLog>().HasQueryFilter(row =>
+                _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<PayrollPeriodAdjustment>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin && _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<PayrollHourlyPay>().HasQueryFilter(row =>
@@ -807,6 +831,9 @@ namespace Accounts.Data
                 e.Property(x => x.Id).ValueGeneratedOnAdd();
                 e.Property(x => x.TenantName).HasMaxLength(150).IsRequired();
                 e.Property(x => x.TenantCode).HasMaxLength(20).IsRequired();
+                e.HasIndex(x => x.LegacyOrganizationId)
+                    .IsUnique()
+                    .HasFilter("[LegacyOrganizationId] IS NOT NULL");
                 e.Property(x => x.IsActive).HasDefaultValue(true);
                 e.Property(x => x.CreatedOnUtc).HasDefaultValueSql("SYSUTCDATETIME()");
                 e.Property(x => x.CreatedByUserId).HasMaxLength(450).IsRequired(false);
@@ -2285,7 +2312,13 @@ namespace Accounts.Data
                 e.HasOne<PlatformSettingStatus>().WithMany().HasForeignKey(x => x.EnterStatusId).OnDelete(DeleteBehavior.Restrict);
                 e.Property(x => x.UpdatedOnUtc).IsConcurrencyToken();
                 e.HasIndex(x => new { x.TenantId, x.TransDate });
-                e.HasIndex(x => new { x.TenantId, x.Ref }).IsUnique().HasFilter("[Ref] IS NOT NULL");
+                // Native rows keep a unique reference. Legacy LTAccount data contains valid
+                // duplicate references, identified explicitly by LegacyEntryId.
+                e.HasIndex(x => new { x.TenantId, x.Ref }).IsUnique()
+                    .HasFilter("[Ref] IS NOT NULL AND [LegacyEntryId] IS NULL");
+                e.HasIndex(x => new { x.LegacyOrganizationId, x.LegacyEntryId })
+                    .IsUnique()
+                    .HasFilter("[LegacyOrganizationId] IS NOT NULL AND [LegacyEntryId] IS NOT NULL");
                 e.HasIndex(x => new { x.TenantId, x.CategoryId, x.TransDate });
                 e.HasIndex(x => new { x.TenantId, x.RoznamchaTypeId, x.TransDate });
                 e.HasIndex(x => new { x.TenantId, x.InternalTransferGroupId, x.RoznamchaTypeId })
@@ -2632,14 +2665,18 @@ namespace Accounts.Data
             builder.Entity<RoznamchaEntryProcessLog>(e =>
             {
                 e.HasIndex(x => new { x.TenantId, x.RoznamchaEntryId, x.ProcessedOnUtc });
+                e.HasIndex(x => x.LegacyLogId).IsUnique().HasFilter("[LegacyLogId] IS NOT NULL");
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
-                e.HasOne<RoznamchaEntry>().WithMany().HasForeignKey(x => x.RoznamchaEntryId).OnDelete(DeleteBehavior.Cascade);
+                e.HasOne<RoznamchaEntry>().WithMany().HasForeignKey(x => x.RoznamchaEntryId).OnDelete(DeleteBehavior.Cascade).IsRequired(false);
             });
             builder.Entity<RoznamchaEntryAccess>(e =>
             {
-                e.HasIndex(x => new { x.TenantId, x.RoznamchaEntryId, x.DepartmentId, x.StaffId }).IsUnique();
+                e.HasIndex(x => new { x.TenantId, x.RoznamchaEntryId, x.DepartmentId, x.StaffId })
+                    .IsUnique()
+                    .HasFilter("[RoznamchaEntryId] IS NOT NULL");
+                e.HasIndex(x => x.LegacyAccessId).IsUnique().HasFilter("[LegacyAccessId] IS NOT NULL");
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
-                e.HasOne<RoznamchaEntry>().WithMany().HasForeignKey(x => x.RoznamchaEntryId).OnDelete(DeleteBehavior.Cascade);
+                e.HasOne<RoznamchaEntry>().WithMany().HasForeignKey(x => x.RoznamchaEntryId).OnDelete(DeleteBehavior.Cascade).IsRequired(false);
                 e.HasOne<StaffVacancy>().WithMany().HasForeignKey(x => x.StaffId).OnDelete(DeleteBehavior.Restrict);
             });
             builder.Entity<AccountsEntryDocument>(e =>

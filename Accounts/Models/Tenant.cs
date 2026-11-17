@@ -31,6 +31,12 @@ namespace Accounts.Models
         [Required]
         public int OrganizationTreeId { get; set; }
 
+        /// <summary>
+        /// Original LTAccount OrganizationId for data migrated from the legacy application.
+        /// Null for tenants that were created natively in Accounts.
+        /// </summary>
+        public int? LegacyOrganizationId { get; set; }
+
         /// <summary>Human-readable display name (e.g. "Lal Technologies").</summary>
         [Required]
         [MaxLength(150)]

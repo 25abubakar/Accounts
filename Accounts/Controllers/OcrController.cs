@@ -285,7 +285,7 @@ public sealed class OcrController : ControllerBase
     private async Task<bool> HasActionAsync(string action, CancellationToken ct, string route = MenuRoute)
     {
         if (!HasTenant) return false;
-        if (TenantPermissionService.IsSuperAdmin(User)) return false;
+        if (TenantPermissionService.IsSuperAdmin(User)) return true;
         if (TenantPermissionService.IsTenantAdmin(User))
             return await _tenantPermissions.HasMenuRouteAsync(User, [route], action, ct);
 

@@ -3,13 +3,13 @@ using Accounts.DTOs;
 namespace Accounts.Services.Ocr.Interfaces;
 
 /// <summary>
-/// Creates or updates the billing receipt (tblRoznamcha row) after a new check is saved.
+/// Creates or updates the billing receipt (RoznamchaEntries row) after a new check is saved.
 /// </summary>
 public interface IEobReceiptService
 {
     /// <summary>
     /// Standard receipt for Availity, CCA, LaSalle, Zelis.
-    /// Looks up tblRoznamcha by InstrumentNo = checkNumber.
+    /// Looks up RoznamchaEntries by InstrumentNo = checkNumber.
     ///   If exists → sets EobCheckNo only.
     ///   If missing → resolves/creates the insurance account then inserts the receipt row and optional document-process row.
     /// Called only when checkAmount > 0.

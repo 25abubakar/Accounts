@@ -48,7 +48,7 @@ public sealed class BillingReceiptRozController : ControllerBase
     private async Task<bool> HasActionAsync(string action, CancellationToken ct)
     {
         if (TenantPermissionService.IsSuperAdmin(User)) return true;
-        var routes = new[] { MenuRoute, "/accounts/receipt-roz" };
+        var routes = new[] { MenuRoute };
         if (TenantPermissionService.IsTenantAdmin(User))
             return await _tenantPermissions.HasMenuRouteAsync(User, routes, action, ct);
         if (!_tenant.TenantId.HasValue) return false;
@@ -95,14 +95,18 @@ public sealed class BillingReceiptRozController : ControllerBase
             return Forbid();
 
         var tenantId = _tenant.RequiredTenantId;
+        var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
+        if (!billingCategoryId.HasValue)
+            return Ok(new { categories = Array.Empty<object>(), accounts = Array.Empty<object>(), statuses = Array.Empty<object>(), billingEnabled = false });
+
         var categories = await _db.AccountsCategories.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.IsActive)
+            .Where(x => x.TenantId == tenantId && x.IsActive && x.Id == billingCategoryId.Value)
             .OrderBy(x => x.Name)
             .Select(x => new { x.Id, x.Name, x.Code })
             .ToListAsync(ct);
 
         var accounts = await _db.AccountsChartAccounts.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.IsActive)
+            .Where(x => x.TenantId == tenantId && x.IsActive && x.CategoryId == billingCategoryId.Value)
             .OrderBy(x => x.AccountName)
             .Select(x => new { x.Id, x.AccountName, x.AccountNumber, x.CategoryId })
             .ToListAsync(ct);
@@ -121,6 +125,8 @@ public sealed class BillingReceiptRozController : ControllerBase
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
             return Forbid();
+        if (!await BillingCategoryResolver.IsBillingRozEnabledAsync(_db, _tenant.RequiredTenantId, ct))
+            return BadRequest(new { message = "Billing Receipt (ROZ) is not configured for this company." });
 
         var count = await _billing.SettleReceiptRozAsync(_tenant.RequiredTenantId, request, UserId(), ct);
         return Ok(new { success = true, count, message = $"{count} entry(ies) settled successfully." });

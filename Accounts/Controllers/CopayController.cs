@@ -178,6 +178,18 @@ public sealed class CopayController(
         return Ok(ApiResponse<SettlementResultDto>.Ok(result, "IMS direct bank settlement completed."));
     }
 
+    /// <summary>
+    /// Auto-matches front desk copay receipts against billing Roznamcha entries in the date window.
+    /// </summary>
+    [HttpPost("settle-ims-with-billing")]
+    [Idempotent]
+    public async Task<IActionResult> SettleImsWithBilling([FromBody] DateRangeDto dateRange, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ImsExcelRoute, "EDIT", ct)) return Forbid();
+        var result = await copayService.SettleImsWithBillingAutoAsync(dateRange, ct);
+        return Ok(ApiResponse<SettlementResultDto>.Ok(result, "IMS billing Roznamcha settlement completed."));
+    }
+
     // ── 4. Manual Settlement & Un-settle ──────────────────────────────────────
 
     /// <summary>

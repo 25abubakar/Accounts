@@ -33,6 +33,11 @@ public sealed class AccountsReportFilterAccount
 {
     public int ReportFilterId { get; set; }
     public int AccountId { get; set; }
+    public int? LegacyId { get; set; }
+    public int? LegacyCategoryId { get; set; }
+    [MaxLength(200)] public string? LegacyAccountName { get; set; }
+    [MaxLength(80)] public string? LegacyAccountNumber { get; set; }
+    [MaxLength(160)] public string? LegacyCategoryName { get; set; }
 }
 
 [Table("AccountsReportFilterSubAccounts")]
@@ -40,6 +45,11 @@ public sealed class AccountsReportFilterSubAccount
 {
     public int ReportFilterId { get; set; }
     public int SubAccountId { get; set; }
+    public int? LegacyId { get; set; }
+    public int? LegacyCategoryId { get; set; }
+    [MaxLength(200)] public string? LegacyAccountName { get; set; }
+    [MaxLength(80)] public string? LegacyAccountNumber { get; set; }
+    [MaxLength(160)] public string? LegacyCategoryName { get; set; }
 }
 
 [Table("AccountsProjects")]

@@ -31,9 +31,9 @@ namespace Accounts.Services.Services
         public async Task<IEnumerable<PersonDto>> GetAllAsync() =>
             await LoadPersonsAsync("ALL");
 
-        public async Task<IEnumerable<PersonDto>> GetFormerAsync(bool tenantWide, IReadOnlySet<int> visibleOrganizationIds)
+        public async Task<IEnumerable<PersonDto>> GetFormerAsync(bool tenantWide, IReadOnlySet<int> visibleOrganizationIds, CancellationToken ct = default)
         {
-            var rows = await LoadPersonsAsync("FORMER");
+            var rows = await LoadPersonsAsync("FORMER", cancellationToken: ct);
             if (tenantWide) return rows;
             // Former rows without org scope still return Last* names; keep previous filter when LastOrganizationId is unavailable in SP.
             // Fall back to name/org-less rows only when tenantWide is false and BranchId is in scope.
@@ -44,12 +44,15 @@ namespace Accounts.Services.Services
         public async Task<IEnumerable<PersonDto>> GetUnassignedAsync() =>
             await LoadPersonsAsync("UNASSIGNED");
 
-        private async Task<List<PersonDto>> LoadPersonsAsync(string mode, Guid? personId = null)
+        private async Task<List<PersonDto>> LoadPersonsAsync(
+            string mode,
+            Guid? personId = null,
+            CancellationToken cancellationToken = default)
         {
             var rows = await SpListQuery.ExecAsync<HrPersonListRow>(
                 _db,
                 "EXEC dbo.usp_Hr_Persons_List @TenantId, @Mode, @PersonId",
-                CancellationToken.None,
+                cancellationToken,
                 SpListQuery.TenantId(_tenantService.RequiredTenantId),
                 SpListQuery.NVarChar("@Mode", mode),
                 new Microsoft.Data.SqlClient.SqlParameter("@PersonId", System.Data.SqlDbType.UniqueIdentifier) { Value = (object?)personId ?? DBNull.Value });

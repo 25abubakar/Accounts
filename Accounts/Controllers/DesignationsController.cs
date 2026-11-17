@@ -10,7 +10,6 @@ namespace Accounts.Controllers
 {
     [ApiController]
     [Route("api/designations")]
-    [Route("api/job-titles")]
     [Authorize]
     [Produces("application/json")]
     public class DesignationsController : ControllerBase

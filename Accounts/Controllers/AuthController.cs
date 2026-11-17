@@ -216,7 +216,9 @@ namespace Accounts.Controllers
 
         [HttpGet("my-menus")]
         [Authorize]
-        public async Task<IActionResult> GetMyMenus(CancellationToken ct)
+        public async Task<IActionResult> GetMyMenus(
+            [FromQuery] bool refresh = false,
+            CancellationToken ct = default)
         {
             var identityUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (string.IsNullOrWhiteSpace(identityUserId))
@@ -439,14 +441,11 @@ namespace Accounts.Controllers
 
             var staffId = person.Staff.StaffId;
 
+            if (refresh)
+                _rbac.InvalidateStaff(staffId);
+
             var legacySidebar = await _rbac.GetFilteredSidebarAsync(staffId);
             var legacyPermissions = (await _rbac.GetEffectivePermissionsAsync(staffId)).ToList();
-            var legacyAllowedIds = await _rbac.GetEffectivePermissionIdsAsync(staffId);
-            var legacyFeatures = await _db.Features.AsNoTracking()
-                .Where(f => legacyAllowedIds.Contains(f.PermissionId))
-                .OrderBy(f => f.Module).ThenBy(f => f.FeatureKey)
-                .Select(f => new { f.PermissionId, f.FeatureKey, f.FeatureName, f.Module })
-                .ToListAsync(ct);
 
             return Ok(new
             {
@@ -459,7 +458,7 @@ namespace Accounts.Controllers
                 staffId,
                 menus         = legacySidebar,
                 permissions   = legacyPermissions,
-                permissionDetails = legacyFeatures,
+                permissionDetails = new List<object>(),
                 accessSource  = "StaffRbac"
             });
             }

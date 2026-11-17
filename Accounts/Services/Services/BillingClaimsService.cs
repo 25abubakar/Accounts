@@ -545,7 +545,7 @@ WHERE c.TenantId = {tenantId};";
 UPDATE cmd
 SET cmd.EobStatusId = 20
 FROM dbo.tblClaimCodeAmountDetails cmd
-JOIN dbo.tblRoznamcha r 
+JOIN dbo.RoznamchaEntries r
   ON (r.EobCheckNo = LTRIM(RTRIM(cmd.EobCheckNo)) OR r.InstrumentNo = LTRIM(RTRIM(cmd.EobCheckNo)))
 JOIN dbo.tblInsPTClaims c ON c.ClaimId = cmd.ClaimId
 LEFT JOIN dbo.tblAppointment a ON a.AppointmentId = c.AppointmentId
@@ -553,8 +553,10 @@ WHERE cmd.TenantId = {tenantId}
   AND cmd.EobCheckNo IS NOT NULL
   AND cmd.PaidAmount > 0
   AND (cmd.EobStatusId IS NULL OR cmd.EobStatusId <> 20)
+  AND r.TenantId = {tenantId}
+  AND r.IsDeleted = 0
   AND r.EnterStatusId = 20
-  AND r.isSettled = 1
+  AND r.IsSettled = 1
   {(fromDate != null ? $"AND (a.DOS >= '{fromDate}')" : "")}
   {(toDate != null ? $"AND (a.DOS <= '{toDate}')" : "")};";
 

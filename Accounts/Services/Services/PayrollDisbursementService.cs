@@ -11,25 +11,32 @@ public sealed class PayrollDisbursementService(
     ITenantService tenant,
     IRoznamchaService roznamcha)
 {
+  public async Task ValidateDisbursementReadyAsync(CancellationToken ct) =>
+    _ = await ResolveFromAccountAsync(ct);
+
     public async Task<PayrollRoznamchaPostResult> PostPayrollSalariesAsync(PayrollRun run, CancellationToken ct)
     {
         if (run.RoznamchaPostedOnUtc.HasValue)
             return new PayrollRoznamchaPostResult(0, 0, "Payroll salaries were already posted to Roznamcha.");
 
         var tenantId = tenant.RequiredTenantId;
-        var settings = await db.AccountsModuleSettings.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-        var fromAccountId = settings?.PayrollDisbursementFromAccountId ?? settings?.DefaultFromAccountId;
-        if (fromAccountId is null or <= 0)
-            throw new InvalidOperationException(
-                "Configure Payroll Disbursement From Account (or Default From Account) in Accounts module settings before paying payroll.");
+        var (fromAccountId, fromCategoryId, staffCategoryId, entryStatusId) = await ResolveDisbursementContextAsync(ct);
 
-        var staffCategoryId = settings?.PayrollStaffAccountCategoryId;
-        var lines = await db.PayrollLines.AsNoTracking()
-            .Where(x => x.PayrollRunId == run.Id && x.TenantId == tenantId && x.NetPay != 0)
+        // Legacy LTAccount: SalaryPayToAccountAsync reads tblStaffPayRoll (approved month rows, Net, LTNO).
+        var rows = await db.StaffPayRolls.AsNoTracking()
+            .Where(x => x.TenantId == tenantId
+                && x.SalMonth == run.Month
+                && x.Year == run.Year
+                && x.isApproved == true
+                && x.Net != null
+                && x.Net != 0)
             .ToListAsync(ct);
-        if (lines.Count == 0)
-            return new PayrollRoznamchaPostResult(0, 0, "No non-zero net pay lines to post.");
+        if (rows.Count == 0)
+            return new PayrollRoznamchaPostResult(0, 0, "No approved tblStaffPayRoll rows with non-zero net pay to post.");
+
+        var staff = await db.StaffVacancies.AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .ToListAsync(ct);
 
         var staffAccountsQuery = db.AccountsChartAccounts.AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsActive);
@@ -44,29 +51,28 @@ public sealed class PayrollDisbursementService(
             .GroupBy(x => x.PersonId!.Value)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(a => a.Id).First());
 
-        var employeeMap = lines
-            .Where(x => !string.IsNullOrWhiteSpace(x.EmployeeNumber))
-            .GroupBy(x => x.EmployeeNumber.Trim(), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-        var transDate = run.PayDate;
+        var transDate = new DateOnly(
+            run.Year,
+            run.Month,
+            DateTime.DaysInMonth(run.Year, run.Month));
         var description = $"Salary Pay-{run.Month}-{run.Year}";
-        var entryStatusId = settings?.PayrollEntryStatusId;
         var created = 0;
         var skipped = 0;
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
-        foreach (var line in lines)
+        foreach (var row in rows)
         {
+            var login = row.LTNO ?? string.Empty;
+            var vacancy = staff.FirstOrDefault(x => string.Equals(x.LoginId, login, StringComparison.OrdinalIgnoreCase));
+
             AccountsChartAccount? toAccount = null;
-            if (personMap.TryGetValue(line.PersonId, out var byPerson))
+            if (vacancy?.PersonId != null && personMap.TryGetValue(vacancy.PersonId.Value, out var byPerson))
                 toAccount = byPerson;
-            else if (employeeMap.TryGetValue(line.EmployeeNumber, out var match))
+            else
             {
                 toAccount = staffAccounts.FirstOrDefault(acc =>
                 {
                     var parts = acc.AccountNumber.Split('-', StringSplitOptions.TrimEntries);
-                    return parts.Length > 1 && parts[^1].Equals(match.EmployeeNumber, StringComparison.OrdinalIgnoreCase);
+                    return parts.Length > 1 && parts[^1].Equals(login, StringComparison.OrdinalIgnoreCase);
                 });
             }
 
@@ -88,23 +94,26 @@ public sealed class PayrollDisbursementService(
                 continue;
             }
 
-            var amount = Math.Abs(line.NetPay);
-            var isReceipt = line.NetPay < 0;
+            var net = row.Net ?? 0;
+            var amount = Math.Abs(net);
+            var isReceipt = net < 0;
             var entryTypeId = isReceipt ? 2 : 1;
             await roznamcha.CreateAsync(entryTypeId, new SaveRoznamchaEntryRequest
             {
-                CategoryId = toAccount.CategoryId,
-                FromAccountId = isReceipt ? toAccount.Id : fromAccountId.Value,
-                ToAccountId = isReceipt ? fromAccountId.Value : toAccount.Id,
-                StaffId = line.StaffId,
-                TransactionTypeId = entryTypeId,
+                CategoryId = fromCategoryId,
+                FromAccountId = isReceipt ? toAccount.Id : fromAccountId,
+                ToAccountId = isReceipt ? fromAccountId : toAccount.Id,
+                StaffId = vacancy?.StaffId,
+                TransactionTypeId = 1,
+                TransactionModeId = 5,
                 Description = description,
                 Amount = amount,
                 TransactionDate = transDate,
-                Remarks = $"Payroll {run.RunNumber} — {line.FullName}",
+                Remarks = $"Payroll {run.RunNumber} — {login}",
                 EntryStatusId = entryStatusId,
                 IsManual = false,
-                IsSettled = false
+                IsSettled = false,
+                IsShownHidden = false
             }, ct);
             created++;
         }
@@ -112,13 +121,46 @@ public sealed class PayrollDisbursementService(
         run.RoznamchaBatchReference = $"PAYROLL-{run.Year:D4}{run.Month:D2}-{run.Id}";
         run.RoznamchaPostedOnUtc = DateTime.UtcNow;
         run.UpdatedOnUtc = DateTime.UtcNow;
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
 
         return new PayrollRoznamchaPostResult(created, skipped,
             created == 0
                 ? "No Roznamcha entries were created. Map staff chart accounts (PersonId or LT suffix) or configure Payroll Staff Account Category."
-                : $"Posted {created} salary entr{(created == 1 ? "y" : "ies")} to Roznamcha. Skipped {skipped}.");
+                : $"Posted {created} salary entr{(created == 1 ? "y" : "ies")} to Roznamcha from tblStaffPayRoll. Skipped {skipped}.");
+    }
+
+    private async Task<int> ResolveFromAccountAsync(CancellationToken ct)
+    {
+        var (fromAccountId, _, _, _) = await ResolveDisbursementContextAsync(ct);
+        return fromAccountId;
+    }
+
+    private async Task<(int FromAccountId, int FromCategoryId, int? StaffCategoryId, int EntryStatusId)> ResolveDisbursementContextAsync(CancellationToken ct)
+    {
+        var tenantId = tenant.RequiredTenantId;
+        var settings = await db.AccountsModuleSettings.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.TenantId == tenantId, ct);
+
+        var fromAccountId = settings?.PayrollDisbursementFromAccountId;
+        if (!fromAccountId.HasValue || fromAccountId.Value <= 0)
+        {
+            var legacy = await db.AccountsChartAccounts.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.AccountName == "Pay Roll")
+                .OrderBy(x => x.Id)
+                .Select(x => (int?)x.Id)
+                .FirstOrDefaultAsync(ct);
+            fromAccountId = legacy;
+        }
+
+        if (!fromAccountId.HasValue || fromAccountId.Value <= 0)
+            throw new InvalidOperationException(
+                "Configure Payroll Disbursement From Account in Accounts settings, or ensure a 'Pay Roll' chart account exists.");
+
+        var fromAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .SingleAsync(x => x.TenantId == tenantId && x.Id == fromAccountId.Value, ct);
+
+        var staffCategoryId = settings?.PayrollStaffAccountCategoryId;
+        var entryStatusId = settings?.PayrollEntryStatusId ?? 18;
+        return (fromAccount.Id, fromAccount.CategoryId ?? 0, staffCategoryId, entryStatusId);
     }
 }
 

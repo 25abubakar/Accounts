@@ -416,6 +416,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "PAYROLL" => "PAYROLL",
         "DEDUCTION" => "DEDUCTION",
         "ASSESSMENT" => "ASSESSMENT",
+        "PAYMENT_ROZ_REVERSE" => "PAYMENT_ROZ_REVERSE",
         _ => null
     };
 
@@ -425,6 +426,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "VERIFY" => "VERIFY",
         "APPROVE" => "APPROVE",
         "PAY" => "PAY",
+        "UNSETTLE" => "UNSETTLE",
         _ => null
     };
 
@@ -433,6 +435,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "PAYROLL" => actionCode is "CREATE" or "VERIFY" or "APPROVE" or "PAY",
         "DEDUCTION" => actionCode == "APPROVE",
         "ASSESSMENT" => actionCode == "PAY",
+        "PAYMENT_ROZ_REVERSE" => actionCode == "UNSETTLE",
         _ => false
     };
 

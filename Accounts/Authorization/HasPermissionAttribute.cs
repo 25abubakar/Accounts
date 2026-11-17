@@ -102,6 +102,17 @@ namespace Accounts.Authorization
             }
 
             // ── 3. Get IdentityUser.Id from claims ────────────────────────────
+            // Modern sessions already carry StaffId in the authentication
+            // cookie, so avoid a Person -> Staff SQL query on every API call.
+            if (Guid.TryParse(user.FindFirstValue(AccountClaimTypes.StaffId), out var claimedStaffId))
+            {
+                if (!await _rbac.HasAccessAsync(claimedStaffId, _featureKey))
+                    context.Result = PermissionDenied(_featureKey);
+                return;
+            }
+
+            // Legacy cookies may not contain StaffId. Keep a safe fallback
+            // until the next sign-in refreshes the authentication cookie.
             var identityUserId = user.FindFirstValue(ClaimTypes.NameIdentifier);
             if (string.IsNullOrWhiteSpace(identityUserId))
             {
@@ -148,13 +159,15 @@ namespace Accounts.Authorization
 
             if (!hasAccess)
             {
-                context.Result = new ObjectResult(new
-                {
-                    message = $"Access denied. User does not have permission: '{_featureKey}'.",
-                    code    = "FORBIDDEN"
-                })
-                { StatusCode = StatusCodes.Status403Forbidden };
+                context.Result = PermissionDenied(_featureKey);
             }
         }
+
+        private static ObjectResult PermissionDenied(string featureKey) => new(new
+        {
+            message = $"Access denied. User does not have permission: '{featureKey}'.",
+            code = "FORBIDDEN"
+        })
+        { StatusCode = StatusCodes.Status403Forbidden };
     }
 }

@@ -23,7 +23,7 @@ public sealed class ApplicationDbContextFactory : IDesignTimeDbContextFactory<Ap
             ?? throw new InvalidOperationException("Connection string 'DefaultConnection' was not found.");
 
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer(connectionString)
+            .UseSqlServer(connectionString, sqlOptions => sqlOptions.CommandTimeout(300))
             .Options;
 
         return new ApplicationDbContext(options);

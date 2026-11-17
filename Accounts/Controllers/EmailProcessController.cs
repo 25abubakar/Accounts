@@ -67,18 +67,24 @@ public sealed class LTEmailProcessController : ControllerBase
     [HttpPost("compose")]
     [RequestSizeLimit(50L * 1024 * 1024)]
     public async Task<IActionResult> Compose(
-        [FromForm] tblMessage message,
-        [FromForm] List<IFormFile>? attachments,
+        [FromForm] ComposeEmailRequest request,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(message.ReceiverEmail))
+        if (string.IsNullOrWhiteSpace(request.ReceiverEmail))
         {
             return BadRequest(new { message = "Recipient email/identifier is required." });
         }
 
+        var message = new tblMessage
+        {
+            ReceiverEmail = request.ReceiverEmail,
+            Subject = request.Subject,
+            Body = request.Body
+        };
+
         var result = await _emailService.ComposeEmailAsync(
             message,
-            attachments,
+            request.Attachments,
             CurrentUserHandle,
             CurrentTenantId,
             ct);
@@ -157,6 +163,9 @@ public sealed class LTEmailProcessController : ControllerBase
     [HttpGet("SearchEmailSuggestions")]
     public async Task<IActionResult> SearchEmailSuggestions([FromQuery] string? prefix, CancellationToken ct)
     {
+        if (!CurrentTenantId.HasValue)
+            return Ok(Array.Empty<StaffEmailSuggestionDto>());
+
         var results = await _emailService.SearchEmailSuggestionsAsync(prefix ?? string.Empty, CurrentTenantId, ct);
         return Ok(results);
     }

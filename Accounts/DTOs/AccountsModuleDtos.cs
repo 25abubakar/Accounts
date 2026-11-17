@@ -195,6 +195,12 @@ public sealed class HiddenLedgerTransferRequest
     public bool UnhideEntry { get; set; } = true;
 }
 
+public sealed class AccountLedgerWorkspaceDto
+{
+    public AccountDto Account { get; set; } = null!;
+    public IReadOnlyList<AccountLedgerDto> Lines { get; set; } = [];
+}
+
 public sealed class AccountLedgerDto
 {
     public long EntryId { get; set; }
@@ -244,8 +250,6 @@ public sealed class AccountLedgerDto
     public decimal Cr_DbAmt => Debit > 0 ? Debit : Credit;
     public decimal Balance => RunningBalance;
     public decimal? Qty => Quantity;
-    public decimal? rate => Rate;
-    public bool isDeleted => IsDeleted;
 }
 
 public class SaveRoznamchaEntryRequest
@@ -381,6 +385,12 @@ public sealed class RoznamchaProcessLogDto
     public string? ReferenceNo { get; set; }
     public string Action { get; set; } = string.Empty;
     public string? Notes { get; set; }
+    public int? StatusId { get; set; }
+    public string? StatusName { get; set; }
+    public string? StatusColorCode { get; set; }
+    public string? StatusFontColor { get; set; }
+    public DateOnly? RemindDate { get; set; }
+    public string? UpdatedBy { get; set; }
     public string? ProcessedByUserId { get; set; }
     public DateTime ProcessedOnUtc { get; set; }
 }
@@ -514,6 +524,14 @@ public sealed class SettleRecurringTransactionRequest
     public bool GenerateNext { get; set; } = true;
 }
 
+public sealed class RoznamchaBankSettlementResult
+{
+    public int EligibleCount { get; init; }
+    public int MatchedCount { get; init; }
+    public int UnmatchedCount { get; init; }
+    public string Summary { get; init; } = "";
+}
+
 public sealed class UpdateRecurringStatusRequest
 {
     public bool IsInactive { get; set; }
@@ -576,6 +594,7 @@ public sealed class ReportFilterDetailRowDto
 {
     public int FilterId { get; set; }
     public int AccountMappingId { get; set; }
+    public int? LegacyId { get; set; }
     public string RuleName { get; set; } = string.Empty;
     public int CategoryId { get; set; }
     public string CategoryName { get; set; } = string.Empty;
@@ -588,7 +607,7 @@ public sealed class ReportFilterDetailRowDto
     public string? CreatedBy { get; set; }
 
     // Legacy Grid Aliases for 100% backward compatibility
-    public int Id => AccountMappingId;
+    public int Id => LegacyId ?? AccountMappingId;
     public string Name => RuleName;
     public string Cat_Name => CategoryName;
     public int CatId => CategoryId;
@@ -780,7 +799,7 @@ public sealed class AccountsVoucherChangeLogDto
     public DateTime ProcessedOnUtc { get; set; }
 
     // Legacy tblChangeLog aliases
-    public string TableName => "tblRoznamcha";
+    public string TableName => "RoznamchaEntries";
     public string? OperationType => Action;
 }
 

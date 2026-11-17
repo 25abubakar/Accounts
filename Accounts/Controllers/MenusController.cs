@@ -64,7 +64,25 @@ namespace Accounts.Controllers
         [HttpGet]
         public async Task<IActionResult> GetAll()
         {
-            var menus = await _menuService.GetAllAsync();
+            var menus = await _db.Menus
+                .AsNoTracking()
+                .OrderBy(menu => menu.SortOrder)
+                .ThenBy(menu => menu.Id)
+                .Select(menu => new
+                {
+                    menu.Id,
+                    menu.Title,
+                    menu.Icon,
+                    menu.Route,
+                    menu.ParentId,
+                    menu.SortOrder,
+                    menu.IsActive,
+                    Roles = menu.MenuPermissions
+                        .Where(mapping => mapping.Feature != null)
+                        .Select(mapping => mapping.Feature!.FeatureKey)
+                        .ToList()
+                })
+                .ToListAsync();
             return Ok(menus);
         }
 

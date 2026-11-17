@@ -557,33 +557,12 @@ public sealed class AccountsRoznamchaController : ControllerBase
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
             return Forbid();
 
-        var ids = request.Ids.Where(id => id > 0).Distinct().ToArray();
-        if (ids.Length == 0)
-            return BadRequest(ApiResponse<object?>.Fail("Select at least one payment row first."));
-
         var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
-        var approvedStatusId = await ResolveEntryStatusIdAsync("APPROVED", ct);
-        if (!paymentTypeId.HasValue || !approvedStatusId.HasValue)
-            return BadRequest(ApiResponse<object?>.Fail("Payment or Approved status configuration is missing."));
+        if (!paymentTypeId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Payment type configuration is missing."));
 
-        var validIds = await _db.RoznamchaEntries.AsNoTracking()
-            .Where(x => ids.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == paymentTypeId.Value)
-            .Select(x => x.Id)
-            .ToListAsync(ct);
-        if (validIds.Count != ids.Length)
-            return BadRequest(ApiResponse<object?>.Fail("One or more selected payments were not found."));
-
-        foreach (var id in validIds)
-        {
-            await _transactions.UpdateStatusAsync(id, new UpdateRoznamchaStatusRequest
-            {
-                EntryStatusId = approvedStatusId,
-                Remarks = request.Comments
-            }, ct);
-            await _transactions.ApproveAsync(id, ct);
-        }
-
-        return Ok(ApiResponse<object>.Ok(new { processedCount = validIds.Count }, $"{validIds.Count} payment(s) processed successfully."));
+        return await ProcessSelectedRozEntriesAsync(
+            request, paymentTypeId.Value, "Payment", "payment", ct);
     }
 
     [HttpPost("payment-roz/settle")]
@@ -592,31 +571,40 @@ public sealed class AccountsRoznamchaController : ControllerBase
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
             return Forbid();
-        if (request.DateTo < request.DateFrom)
-            return BadRequest(ApiResponse<object?>.Fail("Date To must be on or after Date From."));
 
         var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
-        var settledStatusId = await ResolveEntryStatusIdAsync("SETTLED", ct);
-        if (!paymentTypeId.HasValue || !settledStatusId.HasValue)
-            return BadRequest(ApiResponse<object?>.Fail("Payment or Settled status configuration is missing."));
+        if (!paymentTypeId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Payment type configuration is missing."));
 
-        var ids = await _db.RoznamchaEntries.AsNoTracking()
-            .Where(x => !x.IsDeleted && !x.IsSettled && x.RoznamchaTypeId == paymentTypeId.Value
-                && x.TransDate >= request.DateFrom && x.TransDate <= request.DateTo)
-            .Select(x => x.Id)
-            .ToListAsync(ct);
+        return await SettleRozEntriesAsync(request, paymentTypeId.Value, "Payment", "payment", ct);
+    }
 
-        foreach (var id in ids)
+    [HttpPost("payment-roz/unsettle")]
+    [Idempotent]
+    public async Task<IActionResult> UnsettlePayments([FromBody] UnsettlePaymentRozRequest request, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
+            return Forbid();
+
+        var authorityError = await GuardPaymentReverseAuthorityAsync(request.PinCode, ct);
+        if (authorityError != null) return authorityError;
+        if (string.IsNullOrWhiteSpace(request.Reason))
+            return BadRequest(ApiResponse<object?>.Fail("A reversal reason is required."));
+
+        var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
+        if (!paymentTypeId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Payment type configuration is missing."));
+
+        try
         {
-            await _transactions.UpdateStatusAsync(id, new UpdateRoznamchaStatusRequest
-            {
-                EntryStatusId = settledStatusId,
-                IsSettled = true,
-                Remarks = request.Comments
-            }, ct);
+            var count = await _transactions.ReversePaymentSettlementAsync(paymentTypeId.Value, request.Ids, request.Reason.Trim(), ct);
+            return Ok(ApiResponse<object>.Ok(new { unsettledCount = count },
+                $"{count} payment(s) reversed to Approved and removed from bank settlement."));
         }
-
-        return Ok(ApiResponse<object>.Ok(new { settledCount = ids.Count }, $"{ids.Count} payment(s) settled successfully."));
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(ApiResponse<object?>.Fail(ex.Message));
+        }
     }
 
     [HttpPost("receipt-roz")]
@@ -844,33 +832,12 @@ public sealed class AccountsRoznamchaController : ControllerBase
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "EDIT", ct))
             return Forbid();
 
-        var ids = request.Ids.Where(id => id > 0).Distinct().ToArray();
-        if (ids.Length == 0)
-            return BadRequest(ApiResponse<object?>.Fail("Select at least one receipt row first."));
-
         var receiptTypeId = await ResolveRoznamchaTypeIdAsync("RECEIPT", ct);
-        var approvedStatusId = await ResolveEntryStatusIdAsync("APPROVED", ct);
-        if (!receiptTypeId.HasValue || !approvedStatusId.HasValue)
-            return BadRequest(ApiResponse<object?>.Fail("Receipt or Approved status configuration is missing."));
+        if (!receiptTypeId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Receipt type configuration is missing."));
 
-        var validIds = await _db.RoznamchaEntries.AsNoTracking()
-            .Where(x => ids.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == receiptTypeId.Value)
-            .Select(x => x.Id)
-            .ToListAsync(ct);
-        if (validIds.Count != ids.Length)
-            return BadRequest(ApiResponse<object?>.Fail("One or more selected receipts were not found."));
-
-        foreach (var id in validIds)
-        {
-            await _transactions.UpdateStatusAsync(id, new UpdateRoznamchaStatusRequest
-            {
-                EntryStatusId = approvedStatusId,
-                Remarks = request.Comments
-            }, ct);
-            await _transactions.ApproveAsync(id, ct);
-        }
-
-        return Ok(ApiResponse<object>.Ok(new { processedCount = validIds.Count }, $"{validIds.Count} receipt(s) processed successfully."));
+        return await ProcessSelectedRozEntriesAsync(
+            request, receiptTypeId.Value, "Receipt", "receipt", ct);
     }
 
     [HttpPost("receipt-roz/settle")]
@@ -879,31 +846,12 @@ public sealed class AccountsRoznamchaController : ControllerBase
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "EDIT", ct))
             return Forbid();
-        if (request.DateTo < request.DateFrom)
-            return BadRequest(ApiResponse<object?>.Fail("Date To must be on or after Date From."));
 
         var receiptTypeId = await ResolveRoznamchaTypeIdAsync("RECEIPT", ct);
-        var settledStatusId = await ResolveEntryStatusIdAsync("SETTLED", ct);
-        if (!receiptTypeId.HasValue || !settledStatusId.HasValue)
-            return BadRequest(ApiResponse<object?>.Fail("Receipt or Settled status configuration is missing."));
+        if (!receiptTypeId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Receipt type configuration is missing."));
 
-        var ids = await _db.RoznamchaEntries.AsNoTracking()
-            .Where(x => !x.IsDeleted && !x.IsSettled && x.RoznamchaTypeId == receiptTypeId.Value
-                && x.TransDate >= request.DateFrom && x.TransDate <= request.DateTo)
-            .Select(x => x.Id)
-            .ToListAsync(ct);
-
-        foreach (var id in ids)
-        {
-            await _transactions.UpdateStatusAsync(id, new UpdateRoznamchaStatusRequest
-            {
-                EntryStatusId = settledStatusId,
-                IsSettled = true,
-                Remarks = request.Comments
-            }, ct);
-        }
-
-        return Ok(ApiResponse<object>.Ok(new { settledCount = ids.Count }, $"{ids.Count} receipt(s) settled successfully."));
+        return await SettleRozEntriesAsync(request, receiptTypeId.Value, "Receipt", "receipt", ct);
     }
 
     private Task<int?> ResolveRoznamchaTypeIdAsync(string code, CancellationToken ct) =>
@@ -973,12 +921,130 @@ public sealed class AccountsRoznamchaController : ControllerBase
         RoznamchaStatusCatalog.Query(_db).Where(x => x.Code == code)
             .Select(x => (int?)x.Id).FirstOrDefaultAsync(ct);
 
+    private async Task<int?> ResolveProcessStatusIdAsync(
+        string processName,
+        int? requestedStatusId,
+        IReadOnlyList<string> defaultStatusCodes,
+        CancellationToken ct)
+    {
+        var processStatuses = RoznamchaStatusCatalog.Query(_db, processName);
+        if (requestedStatusId.HasValue)
+        {
+            var allowed = await processStatuses.AnyAsync(x => x.Id == requestedStatusId.Value, ct);
+            return allowed ? requestedStatusId : null;
+        }
+
+        foreach (var code in defaultStatusCodes)
+        {
+            var match = await processStatuses.Where(x => x.Code == code)
+                .Select(x => (int?)x.Id)
+                .FirstOrDefaultAsync(ct);
+            if (match.HasValue)
+                return match;
+        }
+
+        return null;
+    }
+
+    private async Task<IActionResult> ProcessSelectedRozEntriesAsync(
+        ProcessReceiptRozRequest request,
+        int rozTypeId,
+        string processName,
+        string entryLabel,
+        CancellationToken ct)
+    {
+        var ids = request.Ids.Where(id => id > 0).Distinct().ToArray();
+        if (ids.Length == 0)
+            return BadRequest(ApiResponse<object?>.Fail($"Select at least one {entryLabel} row first."));
+
+        var statusId = await ResolveProcessStatusIdAsync(processName, request.EntryStatusId, ["APPROVED", "APPROVE"], ct);
+        if (!statusId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail($"Selected status is not configured for {processName} roznamcha."));
+
+        var statusMeta = await RoznamchaStatusCatalog.Query(_db, processName)
+            .FirstOrDefaultAsync(x => x.Id == statusId.Value, ct);
+        var marksApproved = statusMeta?.Code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase) == true;
+
+        var entries = await _db.RoznamchaEntries
+            .Where(x => ids.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == rozTypeId)
+            .ToListAsync(ct);
+        if (entries.Count == 0)
+            return BadRequest(ApiResponse<object?>.Fail($"None of the selected {entryLabel}s could be processed (deleted or wrong type)."));
+
+        var settled = entries.FirstOrDefault(x => x.IsSettled || !string.IsNullOrWhiteSpace(x.BankLtRef));
+        if (settled != null)
+            return BadRequest(ApiResponse<object?>.Fail(
+                $"{settled.Ref ?? settled.Id.ToString()} is already settled and cannot be processed again."));
+
+        var locked = entries.FirstOrDefault(x => x.IsLocked);
+        if (locked != null)
+            return BadRequest(ApiResponse<object?>.Fail(
+                $"{locked.Ref ?? locked.Id.ToString()} is locked and cannot be processed again. " +
+                "Approved entries stay locked and may proceed to bank settlement."));
+
+        var missing = ids.Except(entries.Select(x => x.Id)).Count();
+        foreach (var entry in entries)
+        {
+            await _transactions.UpdateStatusAsync(entry.Id, new UpdateRoznamchaStatusRequest
+            {
+                EntryStatusId = statusId,
+                Remarks = request.Comments
+            }, ct);
+            if (marksApproved)
+            {
+                await _transactions.ApproveAsync(entry.Id, ct);
+            }
+        }
+
+        var message = $"{entries.Count} {entryLabel}(s) processed successfully.";
+        if (missing > 0)
+            message += $" {missing} selected row(s) were skipped because they were not found.";
+
+        return Ok(ApiResponse<object>.Ok(new { processedCount = entries.Count, skippedCount = missing }, message));
+    }
+
+    private async Task<IActionResult> SettleRozEntriesAsync(
+        SettleReceiptRozRequest request,
+        int rozTypeId,
+        string processName,
+        string entryLabel,
+        CancellationToken ct)
+    {
+        var selectedIds = request.Ids.Where(id => id > 0).Distinct().ToList();
+        if (selectedIds.Count == 0 && request.DateTo < request.DateFrom)
+            return BadRequest(ApiResponse<object?>.Fail("Date To must be on or after Date From."));
+
+        var result = await _transactions.SettleWithBankMatchAsync(
+            rozTypeId,
+            processName,
+            selectedIds.Count > 0 ? selectedIds : null,
+            request.DateFrom,
+            request.DateTo,
+            request.Comments,
+            ct);
+
+        if (result.EligibleCount == 0)
+            return BadRequest(ApiResponse<object?>.Fail(result.Summary));
+
+        if (result.MatchedCount == 0)
+            return BadRequest(ApiResponse<object?>.Fail(result.Summary));
+
+        var scopeLabel = selectedIds.Count > 0 ? "selected" : "date range";
+        var message = $"{result.MatchedCount} {entryLabel}(s) settled with bank match ({scopeLabel}). {result.Summary}";
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            settledCount = result.MatchedCount,
+            eligibleCount = result.EligibleCount,
+            unmatchedCount = result.UnmatchedCount
+        }, message));
+    }
+
     private async Task<bool> HasActionAsync(string route, string action, CancellationToken ct)
     {
         if (TenantPermissionService.IsSuperAdmin(User)) return true;
-        var routes = route == ReceiptRozRoute
-            ? new[] { route, "/billing/receipt-roz" }
-            : (route == "/accounts/show-record" ? new[] { route, "/accounts/hidden-records", "Roznamcha/ShowHiddenRecords" } : new[] { route });
+        var routes = route == "/accounts/show-record"
+            ? new[] { route, "/accounts/hidden-records", "Roznamcha/ShowHiddenRecords" }
+            : new[] { route };
         if (TenantPermissionService.IsTenantAdmin(User))
             return await _tenantPermissions.HasMenuRouteAsync(User, routes, action, ct);
         if (!_tenant.TenantId.HasValue) return false;
@@ -1004,19 +1070,55 @@ public sealed class AccountsRoznamchaController : ControllerBase
         }
         return false;
     }
+
+    private async Task<IActionResult?> GuardPaymentReverseAuthorityAsync(string? pinCode, CancellationToken ct)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+        var staffId = await _db.Persons.AsNoTracking()
+            .Where(person => person.IdentityUserId == userId && person.Staff != null)
+            .Select(person => (Guid?)person.Staff!.StaffId)
+            .FirstOrDefaultAsync(ct);
+        if (!staffId.HasValue)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "No active staff profile is linked to this account." });
+
+        var authority = await _db.ProcessActionAuthorities.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.ProcessCode == "PAYMENT_ROZ_REVERSE" && row.ActionCode == "UNSETTLE" &&
+            row.StaffId == staffId.Value && row.IsActive, ct);
+        if (authority == null)
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                message = "You are not assigned to Payment Roz Reverse. Configure the CEO in HR > Process > Report > Workflow Authorities."
+            });
+        if (string.IsNullOrWhiteSpace(authority.PinHash))
+            return Conflict(new { message = "Configure your Payment Roz Reverse PIN in Workflow Authorities before continuing." });
+        return ProcessAuthorityPinHasher.Verify(pinCode?.Trim() ?? string.Empty, authority.PinHash)
+            ? null
+            : BadRequest(new { message = "Invalid Payment Roz Reverse security PIN." });
+    }
 }
 
 public sealed class ProcessReceiptRozRequest
 {
     public List<long> Ids { get; set; } = [];
+    public int? EntryStatusId { get; set; }
     public string? Comments { get; set; }
 }
 
 public sealed class SettleReceiptRozRequest
 {
+    public List<long> Ids { get; set; } = [];
     public DateOnly DateFrom { get; set; }
     public DateOnly DateTo { get; set; }
+    public int? EntryStatusId { get; set; }
     public string? Comments { get; set; }
+}
+
+public sealed class UnsettlePaymentRozRequest
+{
+    public List<long> Ids { get; set; } = [];
+    public string? PinCode { get; set; }
+    public string Reason { get; set; } = string.Empty;
 }
 
 public sealed class LinkLibraryDocumentsRequest

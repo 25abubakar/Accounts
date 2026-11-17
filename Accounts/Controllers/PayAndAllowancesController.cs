@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Accounts.Data;
 using Accounts.Idempotency;
 using Accounts.Models;
@@ -19,6 +20,8 @@ public sealed class PayAndAllowancesController(
     TenantPermissionService tenantPermissions,
     PayrollCalculationService payroll,
     PayrollDisbursementService payrollDisbursement,
+    PayrollLegacyStaffPayRollSyncService payrollLegacySync,
+    PayrollStaffPayRollService payrollStaffPayRoll,
     StaffMonthlyEobiService staffMonthlyEobi,
     StaffTaxService staffTax) : ControllerBase
 {
@@ -435,7 +438,7 @@ public sealed class PayAndAllowancesController(
         // Saved lines are authoritative. Live preview only when there is no run,
         // or a Draft run still has no lines (userculate pending).
         if (run != null && run.Lines.Count > 0)
-            return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+            return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
         if (run != null && !run.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase))
             return Ok(await PayrollResponseAsync(run, Array.Empty<PayrollLine>(), ct));
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -449,12 +452,13 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> CreatePayrollRun(PayrollRunSave dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
+        var authorityDenied = await GuardPayrollAuthority("CREATE", ct); if (authorityDenied != null) return authorityDenied;
         var error = await ValidatePayrollAsync(dto, ct); if (error != null) return BadRequest(new { message = error });
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier); if (string.IsNullOrWhiteSpace(userId)) return Forbid();
         try
         {
             var run = await PreparePayrollDraftAsync(dto, userId, ct);
-            return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+            return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
         }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
@@ -464,6 +468,7 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> UpdatePayrollRun(long id, PayrollRunSave dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
+        var authorityDenied = await GuardPayrollAuthority("CREATE", ct); if (authorityDenied != null) return authorityDenied;
         var row = await db.PayrollRuns.SingleOrDefaultAsync(x => x.Id == id, ct); if (row == null) return NotFound();
         if (!row.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase)) return Conflict(new { message = "Only a Draft payroll run can be edited." });
         var error = await ValidatePayrollAsync(dto, ct); if (error != null) return BadRequest(new { message = error });
@@ -472,7 +477,7 @@ public sealed class PayAndAllowancesController(
         try
         {
             var run = await PreparePayrollDraftAsync(dto, userId, ct);
-            return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+            return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
         }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
@@ -481,10 +486,25 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> UpdatePayrollLine(long id, PayrollLineSave dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
-        var line = await db.PayrollLines.Include(x => x.PayrollRun).SingleOrDefaultAsync(x => x.Id == id, ct);
+        PayrollLine? line = null;
+        StaffPayRoll? register = id <= int.MaxValue
+            ? await db.StaffPayRolls.SingleOrDefaultAsync(x => x.Id == (int)id, ct)
+            : null;
+        if (register != null)
+        {
+            line = await db.PayrollLines.Include(x => x.PayrollRun)
+                .SingleOrDefaultAsync(x =>
+                    x.TenantId == register.TenantId
+                    && x.EmployeeNumber == register.LTNO
+                    && x.Year == register.Year
+                    && x.Month == register.SalMonth, ct);
+        }
+
+        line ??= await db.PayrollLines.Include(x => x.PayrollRun).SingleOrDefaultAsync(x => x.Id == id, ct);
         if (line?.PayrollRun == null) return NotFound();
         if (!line.PayrollRun.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase))
             return Conflict(new { message = "Only a Draft payroll line can be edited." });
+        var oldAuditJson = PayrollAuditJson(line);
         if (new[] { dto.AllowanceAmount, dto.EmployerBenefitAmount, dto.StaffBenefitDeduction, dto.BonusAmount, dto.OvertimeAmount, dto.AttendanceDeduction, dto.TaxAmount, dto.EmployeeEobiAmount, dto.EmployerEobiAmount, dto.OtherDeduction }.Any(x => x < 0))
             return BadRequest(new { message = "Payroll amounts other than the attendance adjustment cannot be negative." });
         if (dto.AllowanceAmount != line.AllowanceAmount ||
@@ -548,9 +568,41 @@ public sealed class PayAndAllowancesController(
         PayrollCalculationService.Recalculate(line);
         await db.SaveChangesAsync(ct);
         await payroll.RecalculateRunTotalsAsync(line.PayrollRunId, ct);
+        await payrollLegacySync.SyncRunAsync(line.PayrollRunId, ct);
+        register ??= await db.StaffPayRolls.SingleOrDefaultAsync(x =>
+            x.TenantId == line.TenantId && x.LTNO == line.EmployeeNumber && x.SalMonth == line.Month && x.Year == line.Year, ct);
+        if (register != null)
+        {
+            register.PrdAdjustment = dto.PeriodAdjustmentAmount.HasValue
+                ? Convert.ToInt32(Math.Round(dto.PeriodAdjustmentAmount.Value, 0))
+                : null;
+            register.PrdRemarks = Clean(dto.PeriodAdjustmentRemarks);
+            register.Db_CrAmt = line.AttendanceAdjustment;
+            register.Remarks = line.Remarks;
+            register.UpdatedDate = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            await payrollLegacySync.SyncRunAsync(line.PayrollRunId, ct);
+        }
+
+        var newAuditJson = PayrollAuditJson(line);
+        if (!string.Equals(oldAuditJson, newAuditJson, StringComparison.Ordinal))
+        {
+            await AddPayrollAuditAsync(
+                line.PayrollRun,
+                line,
+                register,
+                "PayrollEdited",
+                oldAuditJson,
+                newAuditJson,
+                Clean(dto.Remarks) ?? Clean(dto.AttendanceAdjustmentRemarks) ?? Clean(dto.PeriodAdjustmentRemarks),
+                ct);
+            await db.SaveChangesAsync(ct);
+        }
+
+        var workspaceLine = (await WorkspaceLinesAsync(line.PayrollRun, ct)).FirstOrDefault(x => x.Id == (register?.Id ?? line.Id)) ?? line;
         return Ok(new
         {
-            line.Id,
+            workspaceLine.Id,
             line.PersonId,
             line.StaffId,
             line.EmployeeNumber,
@@ -622,7 +674,11 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> SavePayrollPeriodAdjustment(PayrollPeriodAdjustmentSave dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var validation = ValidatePeriodAdjustment(dto); if (validation != null) return BadRequest(new { message = validation });
         var tenantId = tenant.RequiredTenantId;
+        var actorUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(actorUserId)) return Forbid();
+        var actorName = await ActorNameAsync(ct);
         var row = new PayrollPeriodAdjustment
         {
             TenantId = tenantId,
@@ -634,10 +690,13 @@ public sealed class PayAndAllowancesController(
             EndDate = dto.EndDate,
             Remarks = Clean(dto.Remarks),
             IsActive = dto.IsActive,
+            CreatedByUserId = actorUserId,
+            CreatedByName = actorName,
             CreatedOnUtc = DateTime.UtcNow
         };
         db.PayrollPeriodAdjustments.Add(row);
         await db.SaveChangesAsync(ct);
+        await SyncPeriodAdjustmentsToDraftLinesAsync(dto.PersonId, ct);
         return Ok(row);
     }
 
@@ -645,6 +704,7 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> UpdatePayrollPeriodAdjustment(long id, PayrollPeriodAdjustmentSave dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var validation = ValidatePeriodAdjustment(dto); if (validation != null) return BadRequest(new { message = validation });
         var row = await db.PayrollPeriodAdjustments.SingleOrDefaultAsync(x => x.Id == id, ct);
         if (row == null) return NotFound();
         row.Amount = dto.Amount;
@@ -652,9 +712,12 @@ public sealed class PayAndAllowancesController(
         row.EndDate = dto.EndDate;
         row.Remarks = Clean(dto.Remarks);
         row.IsActive = dto.IsActive;
+        row.UpdatedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        row.UpdatedByName = await ActorNameAsync(ct);
         row.OrganizationId = dto.OrganizationId;
         row.UpdatedOnUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
+        await SyncPeriodAdjustmentsToDraftLinesAsync(row.PersonId, ct);
         return Ok(row);
     }
 
@@ -758,7 +821,7 @@ public sealed class PayAndAllowancesController(
 
     [HttpPost("payroll-runs/{id:long}/process")]
     [Idempotent]
-    public async Task<IActionResult> ProcessPayroll(long id, [FromBody] PayrollApprovalPinDto? dto, CancellationToken ct)
+    public async Task<IActionResult> ProcessPayroll(long id, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
         var authorityDenied = await GuardPayrollAuthority("VERIFY", ct); if (authorityDenied != null) return authorityDenied;
@@ -768,23 +831,15 @@ public sealed class PayAndAllowancesController(
             return Conflict(new { message = "Only a Draft payroll can be processed." });
         if (string.IsNullOrWhiteSpace(run.CreatedByUserId))
             return Conflict(new { message = "An authorized Payroll CREATE user must create/sign this Draft before it can be processed." });
-        if (run.Lines.Count == 0) return BadRequest(new { message = "Generate payroll lines before processing." });
-        var pendingFinalAssessments = await db.StaffAssessments.AsNoTracking().CountAsync(assessment =>
-            assessment.AssessmentYear == run.Year && assessment.AssessmentMonth == run.Month &&
-            assessment.IsLocked && assessment.Rating != null && assessment.Amount != null &&
-            (!assessment.IsFinalApproved || !assessment.IsPostedToPayroll), ct);
-        if (pendingFinalAssessments > 0)
-            return Conflict(new { message = $"Payroll cannot be processed: {pendingFinalAssessments} submitted assessment(s) still require Final Assessment approval and Pay." });
-        var pendingAdjustments = run.Lines.Count(x => x.AttendanceAdjustment != 0 && !x.IsAttendanceAdjustmentApproved);
+        var workspaceBeforeProcess = await WorkspaceLinesAsync(run, ct);
+        if (workspaceBeforeProcess.Count == 0) return BadRequest(new { message = "Generate payroll before processing." });
+        var pendingAdjustments = workspaceBeforeProcess.Count(x => x.AttendanceAdjustment != 0 && !x.IsAttendanceAdjustmentApproved);
         if (pendingAdjustments > 0)
             return Conflict(new { message = $"Payroll cannot be processed: {pendingAdjustments} monthly adjustment(s) still require approval." });
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (string.IsNullOrWhiteSpace(userId)) return Forbid();
         if (string.Equals(run.CreatedByUserId, userId, StringComparison.Ordinal))
             return Conflict(new { message = "The payroll creator cannot verify/process the same payroll. A different authorized finance supervisor must verify it." });
-        var pending = await payroll.CountPendingReviewEmployeesAsync(userId, run.Year, run.Month, ct);
-        if (pending > 0)
-            return Conflict(new { message = $"Payroll cannot be processed: {pending} employee(s) still have Pending Review attendance for this month." });
         // Final database-authoritative arithmetic before the Draft becomes read-only.
         await payroll.RecalculateRunTotalsAsync(run.Id, ct);
         run.Status = "In Review";
@@ -792,8 +847,10 @@ public sealed class PayAndAllowancesController(
         run.VerifiedByName = await ActorNameAsync(ct);
         run.VerifiedOnUtc = DateTime.UtcNow;
         run.UpdatedOnUtc = DateTime.UtcNow;
+        await AddRunAuditAsync(run, "PayrollVerified", "Draft", "In Review", "Payroll processed and verified.", ct);
         await db.SaveChangesAsync(ct);
-        return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+        await payrollLegacySync.SyncRunAsync(run.Id, ct);
+        return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
     }
 
     [HttpPost("payroll-runs/{id:long}/approve")]
@@ -807,8 +864,9 @@ public sealed class PayAndAllowancesController(
         if (run == null) return NotFound();
         if (!run.Status.Equals("In Review", StringComparison.OrdinalIgnoreCase))
             return Conflict(new { message = "Only an In Review payroll can be approved." });
-        if (run.Lines.Count == 0)
-            return BadRequest(new { message = "This payroll has no employee lines. Regenerate the Draft before approving." });
+        var workspaceBeforeApprove = await WorkspaceLinesAsync(run, ct);
+        if (workspaceBeforeApprove.Count == 0)
+            return BadRequest(new { message = "This payroll has no employee rows. Regenerate the Draft before approving." });
 
         var approverUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (string.IsNullOrWhiteSpace(approverUserId)) return Forbid();
@@ -829,8 +887,10 @@ public sealed class PayAndAllowancesController(
             line.UpdatedOnUtc = now;
         }
 
+        await AddRunAuditAsync(run, "PayrollApproved", "In Review", "Approved", "Payroll approved and locked.", ct);
         await db.SaveChangesAsync(ct);
-        return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+        await payrollLegacySync.SyncRunAsync(run.Id, ct);
+        return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
     }
 
     [HttpPost("payroll-runs/{id:long}/pay")]
@@ -844,16 +904,38 @@ public sealed class PayAndAllowancesController(
         if (run == null) return NotFound();
         if (!run.Status.Equals("Approved", StringComparison.OrdinalIgnoreCase))
             return Conflict(new { message = "Payroll must be approved by an authorized higher authority before payment." });
-        if (run.Lines.Count == 0)
-            return BadRequest(new { message = "This payroll has no employee lines to pay. Contact admin to reopen the month as Draft and regenerate." });
+        var workspaceBeforePay = await WorkspaceLinesAsync(run, ct);
+        if (workspaceBeforePay.Count == 0)
+            return BadRequest(new { message = "This payroll has no employee rows to pay. Regenerate the month as Draft first." });
         var payUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (string.IsNullOrWhiteSpace(payUserId)) return Forbid();
-        if (string.Equals(run.ApprovedByUserId, payUserId, StringComparison.Ordinal))
-            return Conflict(new { message = "The payroll approver cannot dispatch the same payroll. An authorized finance user must complete salary dispatch." });
-        var pendingPay = await payroll.CountPendingReviewEmployeesAsync(payUserId, run.Year, run.Month, ct);
-        if (pendingPay > 0)
-            return Conflict(new { message = $"Payroll cannot be paid: {pendingPay} employee(s) still have Pending Review attendance for this month." });
+
+        try
+        {
+            await payrollDisbursement.ValidateDisbursementReadyAsync(ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+
         var now = DateTime.UtcNow;
+        var paidPeople = workspaceBeforePay.Select(x => x.PersonId).Where(x => x != Guid.Empty).ToArray();
+        var approvedBonuses = await db.PayrollBonusLines.Include(x => x.BonusRun)
+            .Where(x => paidPeople.Contains(x.PersonId) && x.IsApproved && !x.IsInactive && !x.IsPaid
+                && x.BonusRun != null && x.BonusRun.Status == "Approved")
+            .ToListAsync(ct);
+
+        PayrollRoznamchaPostResult rozResult;
+        try
+        {
+            rozResult = await payrollDisbursement.PostPayrollSalariesAsync(run, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+
         run.Status = "Finalized";
         run.PaidByUserId = payUserId;
         run.PaidByName = await ActorNameAsync(ct);
@@ -866,17 +948,12 @@ public sealed class PayAndAllowancesController(
             line.PaidOnUtc = now;
             line.UpdatedOnUtc = now;
         }
-        var paidPeople = run.Lines.Select(x => x.PersonId).ToArray();
-        var approvedBonuses = await db.PayrollBonusLines.Include(x => x.BonusRun)
-            .Where(x => paidPeople.Contains(x.PersonId) && x.IsApproved && !x.IsInactive && !x.IsPaid
-                && x.BonusRun != null && x.BonusRun.Status == "Approved")
-            .ToListAsync(ct);
+
         foreach (var bonus in approvedBonuses)
         {
             var installments = Math.Max(1, bonus.Installment);
             var elapsed = (run.Year - bonus.Year) * 12 + run.Month - bonus.Month;
             var paid = Math.Max(0, bonus.PaidInstallmentCount);
-            // Catch-up: advance one installment when payroll month is on/after the next unpaid slot.
             if (elapsed < 0 || elapsed >= installments || elapsed < paid)
                 continue;
 
@@ -891,18 +968,81 @@ public sealed class PayAndAllowancesController(
                 bonus.PaidOnUtc = now;
             }
         }
-        PayrollRoznamchaPostResult? rozResult = null;
-        try
+
+        await AddRunAuditAsync(run, "PayrollPaid", "Approved", "Finalized", "Approved payroll dispatched to Roznamcha.", ct);
+        await db.SaveChangesAsync(ct);
+        await payrollLegacySync.SyncRunAsync(run.Id, ct);
+        return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct, rozResult));
+    }
+
+    [HttpPost("payroll-runs/{id:long}/reverse-approval")]
+    [Idempotent]
+    public async Task<IActionResult> ReversePayrollApproval(long id, [FromBody] PayrollReverseApprovalDto dto, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
+        var authorityDenied = await GuardPayrollAuthority("APPROVE", ct); if (authorityDenied != null) return authorityDenied;
+        var pinDenied = await GuardPayrollPin("APPROVE", dto.PinCode, ct); if (pinDenied != null) return pinDenied;
+        var reason = Clean(dto.Reason);
+        if (reason == null)
+            return BadRequest(new { message = "A reason is required to reverse payroll approval." });
+
+        var run = await db.PayrollRuns.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, ct);
+        if (run == null) return NotFound();
+        if (!run.Status.Equals("Approved", StringComparison.OrdinalIgnoreCase))
+            return Conflict(new { message = "Only an Approved, unpaid payroll can be unlocked." });
+        if (run.RoznamchaPostedOnUtc.HasValue || run.PaidOnUtc.HasValue || run.Lines.Any(x => x.IsPaid))
+            return Conflict(new { message = "Paid or Roznamcha-posted payroll cannot be unlocked. Use an adjustment entry instead." });
+
+        var now = DateTime.UtcNow;
+        run.Status = "Draft";
+        run.VerifiedByUserId = null;
+        run.VerifiedByName = null;
+        run.VerifiedOnUtc = null;
+        run.ApprovedByUserId = null;
+        run.ApprovedByName = null;
+        run.ApprovedOnUtc = null;
+        run.UpdatedOnUtc = now;
+        foreach (var line in run.Lines)
         {
-            rozResult = await payrollDisbursement.PostPayrollSalariesAsync(run, ct);
-        }
-        catch (InvalidOperationException ex)
-        {
-            return Conflict(new { message = ex.Message });
+            line.IsApproved = false;
+            line.UpdatedOnUtc = now;
         }
 
+        await AddRunAuditAsync(run, "ApprovalReversed", "Approved", "Draft", reason, ct);
         await db.SaveChangesAsync(ct);
-        return Ok(await PayrollResponseAsync(run, run.Lines, ct, rozResult));
+        await payrollLegacySync.SyncRunAsync(run.Id, ct);
+        return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
+    }
+
+    [HttpGet("payroll-runs/{id:long}/logs")]
+    public async Task<IActionResult> PayrollAuditLogs(long id, CancellationToken ct)
+    {
+        var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
+        var exists = await db.PayrollRuns.AsNoTracking().AnyAsync(x => x.Id == id, ct);
+        if (!exists) return NotFound();
+
+        return Ok(await db.StaffPayRollLogs.AsNoTracking()
+            .Where(x => x.PayrollRunId == id)
+            .OrderByDescending(x => x.ChangedOnUtc)
+            .ThenByDescending(x => x.Id)
+            .Select(x => new
+            {
+                x.Id,
+                x.StaffPayRollId,
+                x.PayrollLineId,
+                x.LTNO,
+                x.SalMonth,
+                x.Year,
+                x.Action,
+                x.ChangedFields,
+                x.OldValuesJson,
+                x.NewValuesJson,
+                x.Reason,
+                x.ChangedByUserId,
+                x.ChangedByName,
+                x.ChangedOnUtc
+            })
+            .ToListAsync(ct));
     }
 
     /// <summary>
@@ -920,7 +1060,7 @@ public sealed class PayAndAllowancesController(
         if (run.Lines.Count > 0)
             return Conflict(new { message = "This payroll still has employee lines. Finalized paid runs cannot be reopened for rewrite — use an adjustment workflow instead." });
         if (run.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase))
-            return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+            return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
 
         run.Status = "Draft";
         run.VerifiedByUserId = null;
@@ -934,7 +1074,7 @@ public sealed class PayAndAllowancesController(
         run.PaidOnUtc = null;
         run.UpdatedOnUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
-        return Ok(await PayrollResponseAsync(run, run.Lines, ct));
+        return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
     }
 
     [HttpDelete("payroll-runs/{id:long}")]
@@ -946,6 +1086,15 @@ public sealed class PayAndAllowancesController(
         if (deleteDenied != null && editDenied != null) return deleteDenied;
         var row = await db.PayrollRuns.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, ct); if (row == null) return NotFound();
         if (!row.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase)) return Conflict(new { message = "Only a Draft payroll run can be cleared." });
+        try
+        {
+            await payrollLegacySync.ClearDraftMonthAsync(row.Month, row.Year, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+
         db.PayrollLines.RemoveRange(row.Lines);
         db.Remove(row);
         await db.SaveChangesAsync(ct);
@@ -1754,41 +1903,22 @@ public sealed class PayAndAllowancesController(
         string userId,
         CancellationToken ct)
     {
-        var canSignCreate = await GuardPayrollAuthority("CREATE", ct) == null;
         var existing = await db.PayrollRuns
             .Include(run => run.Lines)
             .SingleOrDefaultAsync(run => run.Year == dto.Year && run.Month == dto.Month, ct);
 
-        // Legacy-compatible behavior: any user who can view Payroll may prepare or
-        // reload the monthly Draft. That does not advance the workflow. Once an
-        // assigned CREATE authority signs it, Created By becomes authoritative and
-        // VERIFY may continue. A non-creator cannot recalculate a signed Draft.
-        if (existing != null &&
-            !string.IsNullOrWhiteSpace(existing.CreatedByUserId) &&
-            !canSignCreate)
+        var creatorName = await ActorNameAsync(ct);
+        if (existing != null && string.IsNullOrWhiteSpace(existing.CreatedByUserId))
         {
-            return existing;
-        }
-
-        string? creatorUserId = null;
-        string? creatorName = null;
-        if (canSignCreate)
-        {
-            creatorUserId = userId;
-            creatorName = await ActorNameAsync(ct);
-
-            if (existing != null && string.IsNullOrWhiteSpace(existing.CreatedByUserId))
-            {
-                existing.CreatedByUserId = creatorUserId;
-                existing.CreatedByName = creatorName;
-                existing.CreatedOnUtc = DateTime.UtcNow;
-                existing.UpdatedOnUtc = DateTime.UtcNow;
-                await db.SaveChangesAsync(ct);
-            }
+            existing.CreatedByUserId = userId;
+            existing.CreatedByName = creatorName;
+            existing.CreatedOnUtc = DateTime.UtcNow;
+            existing.UpdatedOnUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
         }
 
         return await payroll.GenerateAsync(
-            creatorUserId,
+            userId,
             creatorName,
             dto.Year,
             dto.Month,
@@ -1871,10 +2001,52 @@ public sealed class PayAndAllowancesController(
     }
     private static string? ValidatePayroll(PayrollRunSave x) => x.Year is < 2000 or > 2200 || x.Month is < 1 or > 12 ? "Enter a valid payroll month and year." : null;
 
+    private static string? ValidatePeriodAdjustment(PayrollPeriodAdjustmentSave x)
+    {
+        if (x.PersonId == Guid.Empty) return "Employee is required.";
+        if (x.EndDate.HasValue && x.EndDate.Value < x.StartDate) return "Effective To cannot be before Effective From.";
+        if (string.IsNullOrWhiteSpace(x.Remarks)) return "Remarks are required for payroll adjustment audit.";
+        if (x.Remarks.Trim().Length > 1000) return "Remarks cannot exceed 1000 characters.";
+        return null;
+    }
+
+    private async Task SyncPeriodAdjustmentsToDraftLinesAsync(Guid personId, CancellationToken ct)
+    {
+        var adjustments = await db.PayrollPeriodAdjustments.AsNoTracking()
+            .Where(x => x.PersonId == personId && x.IsActive)
+            .OrderBy(x => x.StartDate)
+            .ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var lines = await db.PayrollLines.Include(x => x.PayrollRun)
+            .Where(x => x.PersonId == personId && x.PayrollRun != null && x.PayrollRun.Status == "Draft")
+            .ToListAsync(ct);
+
+        foreach (var line in lines)
+        {
+            var periodStart = new DateOnly(line.Year, line.Month, 1);
+            var periodEnd = periodStart.AddMonths(1).AddDays(-1);
+            var effective = adjustments.Where(x =>
+                x.StartDate <= periodEnd && (!x.EndDate.HasValue || x.EndDate.Value >= periodStart)).ToList();
+            line.PeriodAdjustmentAmount = effective.Count == 0 ? null : effective.Sum(x => x.Amount);
+            var remarks = string.Join("; ", effective.Select(x => x.Remarks?.Trim()).Where(x => !string.IsNullOrWhiteSpace(x)));
+            line.PeriodAdjustmentRemarks = string.IsNullOrWhiteSpace(remarks) ? null : remarks;
+            line.UpdatedOnUtc = DateTime.UtcNow;
+        }
+
+        await db.SaveChangesAsync(ct);
+        foreach (var runId in lines.Select(x => x.PayrollRunId).Distinct())
+            await payroll.RecalculateRunTotalsAsync(runId, ct);
+    }
+
     private async Task<string?> ValidatePayrollAsync(PayrollRunSave x, CancellationToken ct)
     {
         var basic = ValidatePayroll(x);
         if (basic != null) return basic;
+        var businessToday = DateOnly.FromDateTime(DateTime.UtcNow.AddHours(5));
+        var requestedMonth = new DateOnly(x.Year, x.Month, 1);
+        var currentMonth = new DateOnly(businessToday.Year, businessToday.Month, 1);
+        if (requestedMonth > currentMonth)
+            return "Future payroll months are preview-only. Create payroll when that month starts.";
         if (string.IsNullOrWhiteSpace(x.Status)) return null;
         var normalized = await NormalizeStatusAsync(x.Status, ct);
         return normalized == null ? "Select a valid payroll status." : null;
@@ -2163,6 +2335,18 @@ public sealed class PayAndAllowancesController(
             ?? "User";
     }
 
+    private async Task<IReadOnlyList<PayrollLine>> WorkspaceLinesAsync(PayrollRun run, CancellationToken ct)
+    {
+        var lines = await payrollStaffPayRoll.MapWorkspaceLinesAsync(run, ct);
+        if (lines.Count > 0)
+            return lines;
+        if (run.Lines is { Count: > 0 })
+            return run.Lines.ToList();
+        return await db.PayrollLines.AsNoTracking()
+            .Where(x => x.PayrollRunId == run.Id)
+            .ToListAsync(ct);
+    }
+
     private async Task<object> PayrollResponseAsync(
         PayrollRun? run,
         IEnumerable<PayrollLine> lines,
@@ -2196,6 +2380,103 @@ public sealed class PayAndAllowancesController(
         }
 
         return PayrollResponse(run, lines, roznamcha);
+    }
+
+    private static string PayrollAuditJson(PayrollLine line) => JsonSerializer.Serialize(new
+    {
+        line.AllowanceAmount,
+        line.EmployerBenefitAmount,
+        line.StaffBenefitDeduction,
+        line.BonusAmount,
+        line.OvertimeAmount,
+        line.AttendanceDeduction,
+        line.AttendanceAdjustment,
+        line.AttendanceAdjustmentRemarks,
+        line.PeriodAdjustmentAmount,
+        line.PeriodAdjustmentRemarks,
+        line.TaxAmount,
+        line.EmployeeEobiAmount,
+        line.EmployerEobiAmount,
+        line.OtherDeduction,
+        line.GrossPay,
+        line.TotalDeduction,
+        line.NetPay,
+        line.Remarks
+    });
+
+    private static string ChangedAuditFields(string? oldJson, string? newJson)
+    {
+        if (string.IsNullOrWhiteSpace(oldJson) || string.IsNullOrWhiteSpace(newJson))
+            return "Status";
+
+        using var oldDocument = JsonDocument.Parse(oldJson);
+        using var newDocument = JsonDocument.Parse(newJson);
+        var oldValues = oldDocument.RootElement.EnumerateObject()
+            .ToDictionary(x => x.Name, x => x.Value.GetRawText(), StringComparer.Ordinal);
+        return string.Join(", ", newDocument.RootElement.EnumerateObject()
+            .Where(x => !oldValues.TryGetValue(x.Name, out var oldValue) || oldValue != x.Value.GetRawText())
+            .Select(x => x.Name));
+    }
+
+    private async Task AddPayrollAuditAsync(
+        PayrollRun run,
+        PayrollLine? line,
+        StaffPayRoll? register,
+        string action,
+        string? oldValuesJson,
+        string? newValuesJson,
+        string? reason,
+        CancellationToken ct)
+    {
+        db.StaffPayRollLogs.Add(new StaffPayRollLog
+        {
+            TenantId = tenant.RequiredTenantId,
+            StaffPayRollId = register?.Id,
+            PayrollRunId = run.Id,
+            PayrollLineId = line?.Id,
+            LTNO = register?.LTNO ?? line?.EmployeeNumber,
+            SalMonth = register?.SalMonth ?? line?.Month ?? run.Month,
+            Year = register?.Year ?? line?.Year ?? run.Year,
+            Action = action,
+            ChangedFields = ChangedAuditFields(oldValuesJson, newValuesJson),
+            OldValuesJson = oldValuesJson,
+            NewValuesJson = newValuesJson,
+            Reason = reason,
+            ChangedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier),
+            ChangedByName = await ActorNameAsync(ct),
+            ChangedOnUtc = DateTime.UtcNow
+        });
+    }
+
+    private async Task AddRunAuditAsync(
+        PayrollRun run,
+        string action,
+        string oldStatus,
+        string newStatus,
+        string reason,
+        CancellationToken ct)
+    {
+        var registers = await db.StaffPayRolls
+            .Where(x => x.SalMonth == run.Month && x.Year == run.Year)
+            .ToListAsync(ct);
+        var linesByLogin = run.Lines
+            .Where(x => !string.IsNullOrWhiteSpace(x.EmployeeNumber))
+            .GroupBy(x => x.EmployeeNumber, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(x => x.Key, x => x.First(), StringComparer.OrdinalIgnoreCase);
+        var oldJson = JsonSerializer.Serialize(new { Status = oldStatus });
+        var newJson = JsonSerializer.Serialize(new { Status = newStatus });
+
+        if (registers.Count == 0)
+        {
+            await AddPayrollAuditAsync(run, null, null, action, oldJson, newJson, reason, ct);
+            return;
+        }
+
+        foreach (var register in registers)
+        {
+            linesByLogin.TryGetValue(register.LTNO ?? string.Empty, out var line);
+            await AddPayrollAuditAsync(run, line, register, action, oldJson, newJson, reason, ct);
+        }
     }
 
     private static object PayrollResponse(
@@ -2341,6 +2622,7 @@ public sealed record PayrollMonthlyAdjustmentSave(
     string? Remarks,
     bool IsApproved);
 public sealed record PayrollApprovalPinDto(string PinCode);
+public sealed record PayrollReverseApprovalDto(string PinCode, string Reason);
 public sealed record PayrollLineSave(decimal AllowanceAmount, decimal EmployerBenefitAmount, decimal StaffBenefitDeduction, decimal BonusAmount, decimal OvertimeAmount, decimal AttendanceDeduction, decimal AttendanceAdjustment, string? AttendanceAdjustmentRemarks, decimal TaxAmount, decimal EmployeeEobiAmount, decimal EmployerEobiAmount, decimal OtherDeduction, string? Remarks, decimal? PeriodAdjustmentAmount = null, string? PeriodAdjustmentRemarks = null);
 public sealed record PayrollGridStyleRuleDto(int Id, string Category, string ColumnKey, string Caption, string BackgroundColor, string FontColor, int DisplayOrder, bool IsActive);
 public sealed record PayrollGridStyleRuleSave(string? Caption, string BackgroundColor, string FontColor, int DisplayOrder, bool IsActive);

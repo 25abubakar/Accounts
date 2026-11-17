@@ -46,20 +46,19 @@ public sealed class OcrHealthNetController : ControllerBase
 
     [HttpPost]
     public async Task<ActionResult<List<HealthNetFileResult>>> UploadHealthNet(
-        [FromForm] IFormFileCollection? files,
-        [FromForm] IFormFile? file,
+        [FromForm] HealthNetUploadRequest request,
         CancellationToken ct)
     {
         if (!_tenantService.TenantId.HasValue || !await HasActionAsync("ADD", ct)) return Forbid();
 
         var fileList = new List<IFormFile>();
-        if (files != null && files.Count > 0)
+        if (request.Files is { Count: > 0 })
         {
-            fileList.AddRange(files);
+            fileList.AddRange(request.Files);
         }
-        else if (file != null)
+        else if (request.File != null)
         {
-            fileList.Add(file);
+            fileList.Add(request.File);
         }
 
         // Rule: Reject a missing file
@@ -105,7 +104,8 @@ public sealed class OcrHealthNetController : ControllerBase
 
     private async Task<bool> HasActionAsync(string action, CancellationToken ct)
     {
-        if (!_tenantService.TenantId.HasValue || TenantPermissionService.IsSuperAdmin(User)) return false;
+        if (!_tenantService.TenantId.HasValue) return false;
+        if (TenantPermissionService.IsSuperAdmin(User)) return true;
         if (TenantPermissionService.IsTenantAdmin(User))
             return await _tenantPermissions.HasMenuRouteAsync(User, [MenuRoute], action, ct);
 
@@ -124,5 +124,11 @@ public sealed class OcrHealthNetController : ControllerBase
         if (normalized == "VIEW" && await _rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId.Value}")) return true;
         return await _rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId.Value}_{normalized}");
     }
+}
+
+public sealed class HealthNetUploadRequest
+{
+    public List<IFormFile> Files { get; init; } = [];
+    public IFormFile? File { get; init; }
 }
 

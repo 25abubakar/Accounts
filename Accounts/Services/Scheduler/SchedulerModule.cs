@@ -16,7 +16,8 @@ public static class SchedulerModule
         services.AddSchedulerStorage(configuration);
         services.AddScoped<SchedulerAccessFilter>();
         services.AddHostedService<SchedulerRealtimeRelay>();
-        services.AddHostedService<SchedulerExecutionService>();
+        if (configuration.GetValue("Scheduler:RunInApiHost", true))
+            services.AddHostedService<SchedulerExecutionService>();
         services.AddAuthorization(options => options.AddPolicy("SchedulerAdmin", policy => policy.RequireAuthenticatedUser()
             .RequireAssertion(context => context.User.HasClaim("is_tenant_admin", "true") || context.User.IsInRole("TenantAdmin"))));
         return services;

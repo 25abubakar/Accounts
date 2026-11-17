@@ -10,6 +10,10 @@ public sealed class RoznamchaEntry : ITenantEntity
     [Key]
     public long Id { get; set; }
     public int TenantId { get; set; }
+    /// <summary>Source LTAccount organization, populated only for migrated rows.</summary>
+    public int? LegacyOrganizationId { get; set; }
+    /// <summary>Source LTAccount tblRoznamcha.Id, populated only for migrated rows.</summary>
+    public int? LegacyEntryId { get; set; }
     public int? SNo { get; set; }
     [MaxLength(80)] public string? Ref { get; set; }
     [MaxLength(80)] public string? OldRef { get; set; }
@@ -290,7 +294,11 @@ public sealed class RoznamchaEntryProcessLog : ITenantEntity
     [Key]
     public long Id { get; set; }
     public int TenantId { get; set; }
-    public long RoznamchaEntryId { get; set; }
+    /// <summary>
+    /// Canonical journal parent. It is nullable because LTAccount contains historical
+    /// audit rows whose original journal row was deleted before the migration.
+    /// </summary>
+    public long? RoznamchaEntryId { get; set; }
     [Required, MaxLength(60)] public string Action { get; set; } = string.Empty;
     [MaxLength(2000)] public string? Notes { get; set; }
     [MaxLength(100)] public string? OldCheckNo { get; set; }
@@ -299,6 +307,15 @@ public sealed class RoznamchaEntryProcessLog : ITenantEntity
     public int? StatusId { get; set; }
     [MaxLength(450)] public string? ProcessedByUserId { get; set; }
     public DateTime ProcessedOnUtc { get; set; } = DateTime.UtcNow;
+    public int? LegacyLogId { get; set; }
+    public int? LegacyOrganizationId { get; set; }
+    public int? LegacyEntryId { get; set; }
+    [MaxLength(80)] public string? LegacyEntryRef { get; set; }
+    public int? LegacyProcessId { get; set; }
+    [MaxLength(80)] public string? LegacySettledEntryRef { get; set; }
+    [MaxLength(450)] public string? LegacyUpdatedByUserId { get; set; }
+    public DateTime? LegacyCreatedOnUtc { get; set; }
+    public DateTime? LegacyUpdatedOnUtc { get; set; }
 }
 
 [Table("RoznamchaEntryAccesses")]
@@ -307,10 +324,13 @@ public sealed class RoznamchaEntryAccess : ITenantEntity
     [Key]
     public long Id { get; set; }
     public int TenantId { get; set; }
-    public long RoznamchaEntryId { get; set; }
+    /// <summary>Null only for a migrated legacy access row whose journal parent no longer exists.</summary>
+    public long? RoznamchaEntryId { get; set; }
     /// <summary>OrganizationTree node id (department / branch).</summary>
     public int DepartmentId { get; set; }
     public Guid? StaffId { get; set; }
+    public int? LegacyAccessId { get; set; }
+    public int? LegacyEntryId { get; set; }
 }
 
 [Table("AccountsEntryDocuments")]

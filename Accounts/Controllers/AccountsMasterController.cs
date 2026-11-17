@@ -163,6 +163,10 @@ public sealed class ChartAccountsController(IAccountService service) : Controlle
     public Task<IActionResult> Ledger(int id, [FromQuery] DateOnly? dateFrom, [FromQuery] DateOnly? dateTo, CancellationToken ct) =>
         Run(async () => ApiResponse<IReadOnlyList<AccountLedgerDto>>.Ok(await service.LedgerAsync(id, dateFrom, dateTo, false, ct)));
 
+    [HttpGet("{id:int}/ledger-workspace")]
+    public Task<IActionResult> LedgerWorkspace(int id, [FromQuery] DateOnly? dateFrom, [FromQuery] DateOnly? dateTo, CancellationToken ct) =>
+        Run(async () => ApiResponse<AccountLedgerWorkspaceDto>.Ok(await service.LedgerWorkspaceAsync(id, dateFrom, dateTo, false, ct)));
+
     [HttpGet("{id:int}/hidden-ledger")]
     public Task<IActionResult> HiddenLedger(int id, [FromQuery] DateOnly? dateFrom, [FromQuery] DateOnly? dateTo, CancellationToken ct) =>
         Run(async () => ApiResponse<IReadOnlyList<AccountLedgerDto>>.Ok(await service.LedgerAsync(id, dateFrom, dateTo, true, ct)));

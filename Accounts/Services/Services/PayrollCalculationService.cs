@@ -225,6 +225,20 @@ public sealed class PayrollCalculationService(
         var profiles = await db.PersonHrProfiles.AsNoTracking()
             .Where(x => personIds.Contains(x.PersonId))
             .ToDictionaryAsync(x => x.PersonId, cancellationToken);
+        var periodAdjustmentsByPerson = (await db.PayrollPeriodAdjustments.AsNoTracking()
+            .Where(x => personIds.Contains(x.PersonId) && x.IsActive &&
+                x.StartDate <= periodEnd && (x.EndDate == null || x.EndDate >= periodStart))
+            .OrderBy(x => x.StartDate)
+            .ThenBy(x => x.Id)
+            .ToListAsync(cancellationToken))
+            .GroupBy(x => x.PersonId)
+            .ToDictionary(
+                group => group.Key,
+                group => new
+                {
+                    Amount = group.Sum(x => x.Amount),
+                    Remarks = string.Join("; ", group.Select(x => x.Remarks?.Trim()).Where(x => !string.IsNullOrWhiteSpace(x)))
+                });
         var packageIds = profiles.Values
             .Where(x => x.SalaryPackageId.HasValue)
             .Select(x => x.SalaryPackageId!.Value)
@@ -341,6 +355,7 @@ public sealed class PayrollCalculationService(
         foreach (var employee in employees)
         {
             profiles.TryGetValue(employee.PersonId, out var profile);
+            periodAdjustmentsByPerson.TryGetValue(employee.PersonId, out var periodAdjustment);
             SalaryPackage? package = null;
             if (profile?.SalaryPackageId is int pkgId)
                 packages.TryGetValue(pkgId, out package);
@@ -504,7 +519,7 @@ public sealed class PayrollCalculationService(
 
             var remarks = new List<string>();
             if (basicSalary <= 0) remarks.Add("Review: missing salary configuration (current/basic pay is zero).");
-            if (pendingDays > 0) remarks.Add($"Pending Review attendance: {pendingDays} day(s) — blocks Process/Pay.");
+            if (pendingDays > 0) remarks.Add($"Pending Review attendance: {pendingDays} day(s).");
 
             var line = new PayrollLine
             {
@@ -526,8 +541,14 @@ public sealed class PayrollCalculationService(
                 IncrementSalary = incrementSalary,
                 MaxSalary = maxSalary,
                 CurrentPay = currentPay,
-                PeriodAdjustmentAmount = profile?.PeriodAdjustmentAmount,
-                PeriodAdjustmentRemarks = profile?.PeriodAdjustmentRemarks,
+                // Legacy Total_Increment is a monetary accumulated increment,
+                // not the number of completed service years.
+                ScaleIncrementCount = Convert.ToInt32(decimal.Round(
+                    Math.Max(0m, currentPay - scaleBasic),
+                    0,
+                    MidpointRounding.AwayFromZero)),
+                PeriodAdjustmentAmount = periodAdjustment?.Amount ?? profile?.PeriodAdjustmentAmount,
+                PeriodAdjustmentRemarks = periodAdjustment?.Remarks ?? profile?.PeriodAdjustmentRemarks,
                 BasicSalary = basicSalary,
                 GeneralAllowanceAmount = generalAllowance,
                 ApptAllowanceAmount = apptAllowance,

@@ -21,6 +21,9 @@ public sealed class BillingService : IBillingService
         DateOnly? dateTo,
         CancellationToken ct = default)
     {
+        if (!await BillingCategoryResolver.IsBillingRozEnabledAsync(_db, tenantId, ct))
+            return [];
+
         return await SpListQuery.ExecAsync<BillingReceiptRozListRow>(
             _db,
             "EXEC dbo.usp_Billing_ReceiptRoz_List @TenantId, @DateFrom, @DateTo",
@@ -36,8 +39,15 @@ public sealed class BillingService : IBillingService
         string? userId,
         CancellationToken ct = default)
     {
-        IQueryable<RoznamchaEntry> query = _db.RoznamchaEntries
-            .Where(x => x.TenantId == tenantId && !x.IsDeleted && !x.IsSettled);
+        var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
+        if (!billingCategoryId.HasValue)
+            return 0;
+
+        IQueryable<RoznamchaEntry> query = BillingCategoryResolver.ApplyBillingCategoryFilter(
+            _db.RoznamchaEntries.Where(x => x.TenantId == tenantId && !x.IsDeleted && !x.IsSettled),
+            _db,
+            tenantId,
+            billingCategoryId.Value);
 
         if (request.Ids.Count > 0)
         {
@@ -77,8 +87,15 @@ public sealed class BillingService : IBillingService
         CancellationToken ct = default)
     {
         if (ids.Count == 0) return 0;
-        var entries = await _db.RoznamchaEntries
-            .Where(x => x.TenantId == tenantId && ids.Contains(x.Id))
+        var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
+        if (!billingCategoryId.HasValue)
+            return 0;
+
+        var entries = await BillingCategoryResolver.ApplyBillingCategoryFilter(
+                _db.RoznamchaEntries.Where(x => x.TenantId == tenantId && ids.Contains(x.Id)),
+                _db,
+                tenantId,
+                billingCategoryId.Value)
             .ToListAsync(ct);
 
         foreach (var entry in entries)
@@ -98,8 +115,9 @@ public sealed class BillingService : IBillingService
         string? userId,
         CancellationToken ct = default)
     {
-        var entry = await _db.RoznamchaEntries.FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == id, ct);
-        if (entry == null) return false;
+        if (!await IsBillingScopedEntryAsync(tenantId, id, ct))
+            return false;
+        var entry = await _db.RoznamchaEntries.FirstAsync(x => x.TenantId == tenantId && x.Id == id, ct);
 
         entry.EnterStatusId = statusId;
         if (!string.IsNullOrWhiteSpace(remarks))
@@ -118,8 +136,9 @@ public sealed class BillingService : IBillingService
         string? userId,
         CancellationToken ct = default)
     {
-        var entry = await _db.RoznamchaEntries.FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == id, ct);
-        if (entry == null) return false;
+        if (!await IsBillingScopedEntryAsync(tenantId, id, ct))
+            return false;
+        var entry = await _db.RoznamchaEntries.FirstAsync(x => x.TenantId == tenantId && x.Id == id, ct);
 
         var targetAccount = await _db.AccountsChartAccounts
             .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == transferAccountId, ct);
@@ -141,8 +160,9 @@ public sealed class BillingService : IBillingService
         string? userId,
         CancellationToken ct = default)
     {
-        var entry = await _db.RoznamchaEntries.FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == request.EntryId, ct);
-        if (entry == null) return false;
+        if (!await IsBillingScopedEntryAsync(tenantId, request.EntryId, ct))
+            return false;
+        var entry = await _db.RoznamchaEntries.FirstAsync(x => x.TenantId == tenantId && x.Id == request.EntryId, ct);
 
         if (request.StatusId.HasValue)
         {
@@ -173,6 +193,20 @@ public sealed class BillingService : IBillingService
 
         await _db.SaveChangesAsync(ct);
         return true;
+    }
+
+    private async Task<bool> IsBillingScopedEntryAsync(int tenantId, long entryId, CancellationToken ct)
+    {
+        var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
+        if (!billingCategoryId.HasValue)
+            return false;
+
+        return await BillingCategoryResolver.ApplyBillingCategoryFilter(
+                _db.RoznamchaEntries.Where(x => x.TenantId == tenantId && x.Id == entryId),
+                _db,
+                tenantId,
+                billingCategoryId.Value)
+            .AnyAsync(ct);
     }
 }
 

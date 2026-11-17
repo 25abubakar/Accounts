@@ -221,7 +221,7 @@ namespace Accounts.Controllers
 
             var identityUserId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? string.Empty;
             var scope = await _dataScope.ResolveAsync(identityUserId, HttpContext.RequestAborted);
-            return Ok(await _service.GetFormerAsync(scope.IsTenantWide, scope.OrganizationIds));
+            return Ok(await _service.GetFormerAsync(scope.IsTenantWide, scope.OrganizationIds, HttpContext.RequestAborted));
         }
 
         [HttpGet("unassigned")]

@@ -239,6 +239,10 @@ public sealed class PayrollPeriodAdjustment : ITenantEntity
     public DateOnly? EndDate { get; set; }
     [MaxLength(1000)] public string? Remarks { get; set; }
     public bool IsActive { get; set; } = true;
+    [MaxLength(450)] public string? CreatedByUserId { get; set; }
+    [MaxLength(150)] public string? CreatedByName { get; set; }
+    [MaxLength(450)] public string? UpdatedByUserId { get; set; }
+    [MaxLength(150)] public string? UpdatedByName { get; set; }
     public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedOnUtc { get; set; }
 }
@@ -341,7 +345,7 @@ public sealed class PayrollLine : ITenantEntity
     [Column(TypeName = "decimal(18,2)")] public decimal IncrementSalary { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal MaxSalary { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal CurrentPay { get; set; }
-    /// <summary>Legacy Total_Increment snapshot (completed increment steps).</summary>
+    /// <summary>Legacy Total_Increment monetary amount. The property name is retained for schema compatibility.</summary>
     public int ScaleIncrementCount { get; set; }
     /// <summary>Payroll pay basis (CurrentPay → Basic → Scale Current → Scale Basic).</summary>
     [Column(TypeName = "decimal(18,2)")] public decimal BasicSalary { get; set; }
@@ -388,6 +392,28 @@ public sealed class PayrollLine : ITenantEntity
     public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedOnUtc { get; set; }
     public PayrollRun? PayrollRun { get; set; }
+}
+
+/// <summary>Immutable audit history for payroll register values and workflow transitions.</summary>
+[Table("tblStaffPayRollLogs")]
+public sealed class StaffPayRollLog : ITenantEntity
+{
+    [Key] public long Id { get; set; }
+    public int TenantId { get; set; }
+    public int? StaffPayRollId { get; set; }
+    public long? PayrollRunId { get; set; }
+    public long? PayrollLineId { get; set; }
+    [MaxLength(50)] public string? LTNO { get; set; }
+    public int? SalMonth { get; set; }
+    public int? Year { get; set; }
+    [Required, MaxLength(50)] public string Action { get; set; } = string.Empty;
+    [MaxLength(1000)] public string? ChangedFields { get; set; }
+    public string? OldValuesJson { get; set; }
+    public string? NewValuesJson { get; set; }
+    [MaxLength(1000)] public string? Reason { get; set; }
+    [MaxLength(450)] public string? ChangedByUserId { get; set; }
+    [MaxLength(150)] public string? ChangedByName { get; set; }
+    public DateTime ChangedOnUtc { get; set; } = DateTime.UtcNow;
 }
 
 [Table("EobiSettings")]

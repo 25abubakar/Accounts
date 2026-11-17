@@ -43,7 +43,7 @@ internal static class RoznamchaListSql
             FROM dbo.AccountsModuleSettings WHERE TenantId=@TenantId;
             SELECT e.Id, e.SNo, e.Ref, e.OldRef, rt.Name AS TypeName,
                 p.Name AS Project, e.ProjectId, toMap.ToCategoryId,
-                fromCat.Name AS CategoryName, fromAcct.AccountName AS AccountName, e.ToAccountId,
+                fromCat.Name AS CategoryName, e.FromAccountId, fromAcct.AccountName AS AccountName, e.ToAccountId,
                 fromAcct.AccountNumber AS FromAccountNumber, toMap.ToCategoryName,
                 toMap.ToAccountName, toMap.ToAccountNumber,
                 tt.Name AS TransTypeName, tm.Name AS TransModeName, e.CreatedOnUtc AS CreatedDate,
@@ -92,7 +92,7 @@ internal static class RoznamchaListSql
             FROM dbo.AccountsModuleSettings WHERE TenantId=@TenantId;
             SELECT e.Id, e.SNo, e.Ref, e.OldRef, rt.Name AS TypeName,
                 p.Name AS Project, e.ProjectId, toMap.ToCategoryId,
-                fromCat.Name AS CategoryName, fromAcct.AccountName AS AccountName, e.ToAccountId,
+                fromCat.Name AS CategoryName, e.FromAccountId, fromAcct.AccountName AS AccountName, e.ToAccountId,
                 fromAcct.AccountNumber AS FromAccountNumber, toMap.ToCategoryName,
                 toMap.ToAccountName, toMap.ToAccountNumber,
                 tt.Name AS TransTypeName, tm.Name AS TransModeName, e.CreatedOnUtc AS CreatedDate,
@@ -163,7 +163,7 @@ internal static class RoznamchaListSql
             SELECT @BillingCategoryId=BillingCategoryId FROM dbo.AccountsModuleSettings WHERE TenantId=@TenantId;
             SELECT e.Id, e.SNo, e.Ref, e.OldRef, rt.Name AS TypeName, p.Name AS Project,
                 e.ProjectId, toMap.ToCategoryId, fromCat.Name AS CategoryName,
-                fromAcct.AccountName AS AccountName, e.ToAccountId,
+                e.FromAccountId, fromAcct.AccountName AS AccountName, e.ToAccountId,
                 fromAcct.AccountNumber AS FromAccountNumber, toMap.ToCategoryName,
                 toMap.ToAccountName, toMap.ToAccountNumber,
                 tt.Name AS TransTypeName, tm.Name AS TransModeName, e.CreatedOnUtc AS CreatedDate,

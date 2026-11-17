@@ -8,9 +8,16 @@ public sealed class SchedulerExecutionService(SchedulerQueue queue, IServiceScop
     {
         var pollSeconds = Math.Clamp(configuration.GetValue("Scheduler:PollSeconds", 5), 2, 60);
         var concurrency = Math.Clamp(configuration.GetValue("Scheduler:Concurrency", 4), 1, 16);
+        var startupDelaySeconds = Math.Clamp(
+            configuration.GetValue("Scheduler:StartupDelaySeconds", 60), 0, 300);
         logger.LogInformation("Accounts Scheduler worker started. SQL queue polling: {Seconds}s; concurrency: {Concurrency}.", pollSeconds, concurrency);
         try
         {
+            // IIS must become responsive before missed/due jobs start their
+            // potentially large attendance/payroll SQL workloads.
+            if (startupDelaySeconds > 0)
+                await Task.Delay(TimeSpan.FromSeconds(startupDelaySeconds), stoppingToken);
+
             while (!stoppingToken.IsCancellationRequested)
             {
                 try

@@ -60,6 +60,7 @@ public interface IAccountService
     Task DeleteAsync(int id, CancellationToken ct = default);
     Task<AccountDto> UpdateBudgetAsync(int id, UpdateAccountBudgetRequest request, CancellationToken ct = default);
     Task<IReadOnlyList<AccountLedgerDto>> LedgerAsync(int id, DateOnly? from, DateOnly? to, bool hidden, CancellationToken ct = default);
+    Task<AccountLedgerWorkspaceDto> LedgerWorkspaceAsync(int id, DateOnly? from, DateOnly? to, bool hidden, CancellationToken ct = default);
     Task TransferLedgerAsync(LedgerTransferRequest request, CancellationToken ct = default);
     Task<IReadOnlyList<HiddenCategoryRowDto>> ListHiddenCategoriesAsync(CancellationToken ct = default);
     Task<IReadOnlyList<HiddenAccountRowDto>> ListHiddenAccountsAsync(int? categoryId, int? parentAccountId, CancellationToken ct = default);
@@ -77,6 +78,19 @@ public interface IRoznamchaService
     Task SoftDeleteAsync(long id, string? remarks = null, CancellationToken ct = default);
     Task<RoznamchaEntryDto> UpdateStatusAsync(long id, UpdateRoznamchaStatusRequest request, CancellationToken ct = default);
     Task<RoznamchaEntryDto> ApproveAsync(long id, CancellationToken ct = default);
+    Task<RoznamchaBankSettlementResult> SettleWithBankMatchAsync(
+        int roznamchaTypeId,
+        string processName,
+        IReadOnlyList<long>? entryIds,
+        DateOnly dateFrom,
+        DateOnly dateTo,
+        string? comments,
+        CancellationToken ct = default);
+    Task<int> ReversePaymentSettlementAsync(
+        int roznamchaTypeId,
+        IReadOnlyList<long> entryIds,
+        string reason,
+        CancellationToken ct = default);
     Task<EntryAttachmentDto> AddAttachmentAsync(long id, IFormFile file, string? remarks, CancellationToken ct = default);
     Task<IReadOnlyList<EntryAttachmentDto>> ListAttachmentsAsync(long id, CancellationToken ct = default);
     Task DeleteAttachmentAsync(long attachmentId, CancellationToken ct = default);
