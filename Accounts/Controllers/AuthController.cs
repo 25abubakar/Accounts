@@ -1,4 +1,5 @@
 using Accounts.Data;
+using Accounts.Configuration;
 using Accounts.Models;
 using Accounts.Services.Interfaces;
 using Accounts.Services.Services;
@@ -6,6 +7,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
+using Microsoft.Extensions.Options;
 
 namespace Accounts.Controllers
 {
@@ -19,19 +21,25 @@ namespace Accounts.Controllers
         private readonly RbacService            _rbac;
         private readonly IPersonAccessService   _personAccess;
         private readonly ApplicationDbContext   _db;
+        private readonly JwtOptions             _jwt;
+        private readonly IWebHostEnvironment    _environment;
 
         public AuthController(
             IAuthService service,
             IUserSessionService session,
             RbacService rbac,
             IPersonAccessService personAccess,
-            ApplicationDbContext db)
+            ApplicationDbContext db,
+            IOptions<JwtOptions> jwt,
+            IWebHostEnvironment environment)
         {
             _service       = service;
             _session       = session;
             _rbac          = rbac;
             _personAccess  = personAccess;
             _db            = db;
+            _jwt           = jwt.Value;
+            _environment   = environment;
         }
 
         [HttpPost("register")]
@@ -57,6 +65,32 @@ namespace Accounts.Controllers
             if (!success)
                 return StatusCode(statusCode, response);
 
+            WriteRefreshCookie(response);
+            return Ok(response);
+        }
+
+        [HttpPost("refresh")]
+        [AllowAnonymous]
+        public async Task<IActionResult> Refresh()
+        {
+            // A custom header forces an untrusted cross-site caller through a
+            // CORS preflight, preventing blind refresh requests with cookies.
+            if (!string.Equals(Request.Headers["X-LTMS-Client"], "web", StringComparison.Ordinal))
+                return BadRequest(new { success = false, message = "Invalid refresh request." });
+
+            var cookieName = RefreshCookieName();
+            if (!Request.Cookies.TryGetValue(cookieName, out var refreshToken) ||
+                string.IsNullOrWhiteSpace(refreshToken))
+                return Unauthorized(new { success = false, message = "Refresh session is missing." });
+
+            var (success, statusCode, response) = await _service.RefreshAsync(refreshToken);
+            if (!success)
+            {
+                DeleteRefreshCookie();
+                return StatusCode(statusCode, response);
+            }
+
+            WriteRefreshCookie(response);
             return Ok(response);
         }
 
@@ -64,9 +98,48 @@ namespace Accounts.Controllers
         [Authorize]
         public async Task<IActionResult> Logout()
         {
-            await _service.LogoutAsync();
+            Request.Cookies.TryGetValue(RefreshCookieName(), out var refreshToken);
+            await _service.LogoutAsync(refreshToken);
+            DeleteRefreshCookie();
             return Ok(new { success = true, message = "Logged out successfully." });
         }
+
+        private void WriteRefreshCookie(AuthResponseDto response)
+        {
+            if (string.IsNullOrWhiteSpace(response.RefreshToken) ||
+                !response.RefreshTokenExpiresUtc.HasValue)
+                return;
+
+            Response.Cookies.Append(
+                RefreshCookieName(),
+                response.RefreshToken,
+                RefreshCookieOptions(response.RefreshTokenExpiresUtc.Value));
+        }
+
+        private void DeleteRefreshCookie() =>
+            Response.Cookies.Delete(RefreshCookieName(), RefreshCookieOptions(DateTime.UtcNow.AddDays(-1)));
+
+        private string RefreshCookieName()
+        {
+            // A browser profile has one cookie jar for every tab. Using one fixed
+            // refresh-cookie name meant that signing in on tab B silently replaced
+            // tab A's session. Keep each tab/session isolated while preserving the
+            // legacy cookie for non-browser clients that do not send this header.
+            var value = Request.Headers["X-LTMS-Session"].ToString();
+            return Guid.TryParse(value, out var sessionId)
+                ? $"{_jwt.RefreshCookieName}.{sessionId:N}"
+                : _jwt.RefreshCookieName;
+        }
+
+        private CookieOptions RefreshCookieOptions(DateTime expiresUtc) => new()
+        {
+            HttpOnly = true,
+            Secure = !_environment.IsDevelopment(),
+            SameSite = _environment.IsDevelopment() ? SameSiteMode.Lax : SameSiteMode.None,
+            Path = "/api/auth",
+            Expires = new DateTimeOffset(DateTime.SpecifyKind(expiresUtc, DateTimeKind.Utc)),
+            IsEssential = true
+        };
 
         [HttpPost("login-sessions/close-current")]
         [Authorize]

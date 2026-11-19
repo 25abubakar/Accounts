@@ -15,17 +15,20 @@ namespace Accounts.Services.Services
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly IWebHostEnvironment       _env;
         private readonly ITenantService            _tenantService;
+        private readonly IAccountScopeAccessService _scopeAccess;
 
         public PersonService(
             ApplicationDbContext         db,
             UserManager<ApplicationUser> userManager,
             IWebHostEnvironment          env,
-            ITenantService               tenantService)
+            ITenantService               tenantService,
+            IAccountScopeAccessService   scopeAccess)
         {
             _db            = db;
             _userManager   = userManager;
             _env           = env;
             _tenantService = tenantService;
+            _scopeAccess   = scopeAccess;
         }
 
         public async Task<IEnumerable<PersonDto>> GetAllAsync() =>
@@ -773,9 +776,11 @@ namespace Accounts.Services.Services
                 if (File.Exists(fp)) File.Delete(fp);
             }
 
+            var identityUserId = person.IdentityUserId;
             _db.Persons.Remove(person);
             await _db.SaveChangesAsync();
             await transaction.CommitAsync();
+            _scopeAccess.InvalidateUser(identityUserId);
             return (true, $"Person '{person.FullName}' deleted.");
         }
 
@@ -796,6 +801,8 @@ namespace Accounts.Services.Services
             }
 
             await _db.SaveChangesAsync();
+            if (!string.IsNullOrWhiteSpace(person.IdentityUserId))
+                _scopeAccess.InvalidateUser(person.IdentityUserId);
             return (true, $"Person '{person.FullName}' is now {(isActive ? "active" : "inactive")}.", isActive);
         }
 

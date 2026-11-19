@@ -369,7 +369,7 @@ public sealed partial class ProcessWorkflowController : ControllerBase
             command.Transaction = (SqlTransaction?)_db.Database.CurrentTransaction?.GetDbTransaction();
             command.CommandText = procedure;
             command.CommandType = CommandType.StoredProcedure;
-            command.CommandTimeout = 30;
+            command.CommandTimeout = 180;
             await execute(command);
         }
         catch (SqlException ex) when (ex.Number is >= 51200 and <= 51299)
@@ -399,7 +399,7 @@ public sealed partial class ProcessWorkflowController : ControllerBase
             command.Transaction = (SqlTransaction?)_db.Database.CurrentTransaction?.GetDbTransaction();
             command.CommandText = procedure;
             command.CommandType = CommandType.StoredProcedure;
-            command.CommandTimeout = 30;
+            command.CommandTimeout = 180;
             await execute(command);
             return null;
         }

@@ -49,6 +49,12 @@ namespace Accounts.Services.Services
             items?.Remove($"rbac:effective-ids:{staffId:D}");
         }
 
+        private async Task SaveStaffAccessChangesAsync(Guid staffId)
+        {
+            await _db.SaveChangesAsync();
+            InvalidateStaff(staffId);
+        }
+
         private sealed record TenantCeiling(bool View, bool Add, bool Edit, bool Delete);
         private sealed record StaffAccessContext(int TenantId, string? JobTitle, int? DeptId);
 
@@ -309,10 +315,11 @@ namespace Accounts.Services.Services
             var staffIds = staff.Select(s => s.StaffId).ToArray();
             if (staffIds.Length == 0) return new Dictionary<Guid, IReadOnlyCollection<string>>();
 
-            var grants = await _db.StaffMenuAccesses.AsNoTracking()
-                .Where(g => staffIds.Contains(g.StaffId) && g.IsAllow)
-                .Select(g => new { g.Id, g.StaffId, g.MenuId }).ToListAsync();
-            var grantIds = grants.Select(g => g.Id).ToArray();
+            var allGrants = await _db.StaffMenuAccesses.AsNoTracking()
+                .Where(g => staffIds.Contains(g.StaffId))
+                .Select(g => new { g.Id, g.StaffId, g.MenuId, g.IsAllow }).ToListAsync();
+            var grants = allGrants.Where(grant => grant.IsAllow).ToList();
+            var grantIds = allGrants.Select(g => g.Id).ToArray();
             var accessFeatures = await _db.AccessFeatures.AsNoTracking()
                 .Where(f => grantIds.Contains(f.StaffMenuAccessId))
                 .Select(f => new { f.StaffMenuAccessId, f.PermissionId, f.IsAllow }).ToListAsync();
@@ -360,6 +367,8 @@ namespace Accounts.Services.Services
 
             var grantFeatures = accessFeatures.ToLookup(f => f.StaffMenuAccessId);
             var grantsByStaff = grants.ToLookup(g => g.StaffId);
+            var deniedMenusByStaff = allGrants.Where(grant => !grant.IsAllow)
+                .ToLookup(grant => grant.StaffId, grant => grant.MenuId);
             var tenantRolesByTenant = tenantRoleRows.ToLookup(r => r.TenantId);
             var roleByTitle = roleRows.ToLookup(r => r.JobTitle, StringComparer.OrdinalIgnoreCase);
             var matrixByStaff = matrixRows.ToLookup(m => m.StaffId);
@@ -368,6 +377,10 @@ namespace Accounts.Services.Services
             foreach (var employee in staff)
             {
                 var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var deniedMenuIds = deniedMenusByStaff[employee.StaffId].ToHashSet();
+                bool IsDenied(string key) =>
+                    TenantPermissionService.TryParseMenuFeature(key, out var menuId, out _) &&
+                    deniedMenuIds.Contains(menuId);
                 if (!ceilings.TryGetValue(employee.TenantId, out var employeeCeiling))
                 {
                     result[employee.StaffId] = keys;
@@ -381,20 +394,27 @@ namespace Accounts.Services.Services
                     .Select(g => g.OrderByDescending(r => r.DeptId.HasValue).First())
                     .Where(r => r.IsAllowed))
                 {
-                    if (features.TryGetValue(role.PermissionId, out var key) && IsAllowedByCeiling(key, employeeCeiling, semanticMenus))
+                    if (features.TryGetValue(role.PermissionId, out var key) && !IsDenied(key) &&
+                        IsAllowedByCeiling(key, employeeCeiling, semanticMenus))
                         keys.Add(key);
                 }
 
                 var employeeGrants = grantsByStaff[employee.StaffId].ToList();
                 foreach (var grant in employeeGrants)
                 {
-                    if (employeeCeiling.TryGetValue(grant.MenuId, out var menuCeiling) && menuCeiling.View)
+                    if (!deniedMenuIds.Contains(grant.MenuId) &&
+                        employeeCeiling.TryGetValue(grant.MenuId, out var menuCeiling) && menuCeiling.View)
                     {
                         keys.Add($"MENU_{grant.MenuId}");
                         keys.Add($"MENU_{grant.MenuId}_VIEW");
                     }
-                    foreach (var feature in grantFeatures[grant.Id].Where(f => f.IsAllow))
-                        if (features.TryGetValue(feature.PermissionId, out var key) && IsAllowedByCeiling(key, employeeCeiling, semanticMenus)) keys.Add(key);
+                    foreach (var feature in grantFeatures[grant.Id])
+                    {
+                        if (!features.TryGetValue(feature.PermissionId, out var key) || IsDenied(key) ||
+                            !IsAllowedByCeiling(key, employeeCeiling, semanticMenus)) continue;
+                        if (feature.IsAllow) keys.Add(key);
+                        else keys.Remove(key);
+                    }
                 }
 
                 if (keys.Count == 0 && employeeGrants.Count == 0)
@@ -404,15 +424,18 @@ namespace Accounts.Services.Services
                         .GroupBy(r => r.PermissionId)
                         .Select(group => group.OrderByDescending(r => r.DeptId.HasValue).First());
                     foreach (var role in effectiveRoles.Where(r => r.IsAllowed))
-                        if (features.TryGetValue(role.PermissionId, out var key) && IsAllowedByCeiling(key, employeeCeiling, semanticMenus)) keys.Add(key);
+                        if (features.TryGetValue(role.PermissionId, out var key) && !IsDenied(key) &&
+                            IsAllowedByCeiling(key, employeeCeiling, semanticMenus)) keys.Add(key);
                     foreach (var matrix in matrixByStaff[employee.StaffId])
-                        if (features.TryGetValue(matrix.PermissionId, out var key) && IsAllowedByCeiling(key, employeeCeiling, semanticMenus)) keys.Add(key);
+                        if (features.TryGetValue(matrix.PermissionId, out var key) && !IsDenied(key) &&
+                            IsAllowedByCeiling(key, employeeCeiling, semanticMenus)) keys.Add(key);
                 }
 
                 // Inject MENU_ visibility for role-granted MENU_* keys
                 foreach (var key in keys.ToList())
                 {
                     if (TenantPermissionService.TryParseMenuFeature(key, out var menuId, out _) &&
+                        !deniedMenuIds.Contains(menuId) &&
                         employeeCeiling.TryGetValue(menuId, out var bits) && bits.View)
                     {
                         keys.Add($"MENU_{menuId}");
@@ -509,19 +532,21 @@ namespace Accounts.Services.Services
                 {
                     ma.MenuId,
                     Features = ma.AccessFeatures
-                        .Where(af => af.IsAllow)
-                        .Select(af => af.PermissionId)
+                        .Select(af => new { af.PermissionId, af.IsAllow })
                         .ToList()
                 })
                 .ToListAsync();
 
             foreach (var grant in menuGrants)
             {
-                foreach (var permissionId in grant.Features)
+                foreach (var feature in grant.Features)
                 {
-                    if (featureKeys.TryGetValue(permissionId, out var key) &&
-                        IsAllowedByCeiling(key, ceiling, semanticMenus))
-                        result.Add(permissionId);
+                    if (!featureKeys.TryGetValue(feature.PermissionId, out var key) ||
+                        !IsAllowedByCeiling(key, ceiling, semanticMenus))
+                        continue;
+
+                    if (feature.IsAllow) result.Add(feature.PermissionId);
+                    else result.Remove(feature.PermissionId);
                 }
             }
 
@@ -1102,7 +1127,8 @@ namespace Accounts.Services.Services
 
             // Seed Feature rows for MENU_* keys that are ALLOW and reference real menus
             var allowedMenuKeys = overrides
-                .Where(kv => kv.Value.Trim().Equals("ALLOW", StringComparison.OrdinalIgnoreCase))
+                .Where(kv => kv.Value.Trim().Equals("ALLOW", StringComparison.OrdinalIgnoreCase) ||
+                             kv.Value.Trim().Equals("DENY", StringComparison.OrdinalIgnoreCase))
                 .Select(kv => kv.Key.Trim())
                 .Where(k => k.StartsWith("MENU_", StringComparison.OrdinalIgnoreCase))
                 .Where(k => IsAllowedByCeiling(k, ceiling))
@@ -1125,6 +1151,12 @@ namespace Accounts.Services.Services
             var now     = DateTime.UtcNow;
             int saved   = 0;
             int skipped = 0;
+            var deniedMenuIds = overrides
+                .Where(pair => pair.Value.Trim().Equals("DENY", StringComparison.OrdinalIgnoreCase))
+                .Select(pair => pair.Key.Trim().Split('_'))
+                .Where(parts => parts.Length == 2 && int.TryParse(parts[1], out _))
+                .Select(parts => int.Parse(parts[1]))
+                .ToHashSet();
 
             foreach (var (rawKey, statusStr) in overrides)
             {
@@ -1132,7 +1164,7 @@ namespace Accounts.Services.Services
                 var upperStatus = statusStr.Trim().ToUpperInvariant();
 
                 // Only process explicit ALLOW entries — skip INHERIT, DENY, empty
-                if (upperStatus != "ALLOW") { skipped++; continue; }
+                if (upperStatus != "ALLOW" && upperStatus != "DENY") { skipped++; continue; }
 
                 // Only handle MENU_* keys — non-MENU semantic keys are not stored
                 // in StaffMenuAccess and can safely be ignored here
@@ -1175,16 +1207,25 @@ namespace Accounts.Services.Services
                         {
                             StaffId     = staffId,
                             MenuId      = menuId,
-                            IsAllow     = true,
+                            IsAllow     = upperStatus == "ALLOW",
                             GrantedDate = now
                         };
                         _db.StaffMenuAccesses.Add(grant);
                         newGrantsByMenuId[menuId] = grant;
                     }
+                    else
+                    {
+                        newGrantsByMenuId[menuId].IsAllow = upperStatus == "ALLOW";
+                    }
                     saved++;
                 }
                 else
                 {
+                    if (deniedMenuIds.Contains(menuId))
+                    {
+                        skipped++;
+                        continue;
+                    }
                     // Feature-level key (e.g. "MENU_8_VIEW")
                     // Ensure the parent grant exists first
                     if (!newGrantsByMenuId.TryGetValue(menuId, out var grant))
@@ -1204,14 +1245,14 @@ namespace Accounts.Services.Services
                     grant.AccessFeatures.Add(new AccessFeature
                     {
                         PermissionId = feature.PermissionId,
-                        IsAllow      = true
+                        IsAllow      = upperStatus == "ALLOW"
                     });
                     saved++;
                 }
             }
 
             // ── Step 4: Persist everything in one round-trip ─────────────────
-            await _db.SaveChangesAsync();
+            await SaveStaffAccessChangesAsync(staffId);
             return (saved, skipped, $"{saved} permission(s) saved, {skipped} skipped.");
         }
 
@@ -1257,27 +1298,35 @@ namespace Accounts.Services.Services
                 .Where(m => m.IsActive && ceiling.Keys.Contains(m.Id))
                 .Select(m => new { m.Id, m.Title }).ToListAsync();
             var menuById = menus.ToDictionary(m => m.Id);
-            var allowedKeys = overrides
-                .Where(pair => pair.Value.Trim().Equals("ALLOW", StringComparison.OrdinalIgnoreCase))
-                .Select(pair => pair.Key.Trim().ToUpperInvariant())
-                .Where(key => key.StartsWith("MENU_", StringComparison.Ordinal))
-                .Where(key => IsAllowedByCeiling(key, ceiling))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+            var requestedKeys = overrides
+                .Where(pair => pair.Value.Trim().Equals("ALLOW", StringComparison.OrdinalIgnoreCase) ||
+                               pair.Value.Trim().Equals("DENY", StringComparison.OrdinalIgnoreCase))
+                .Select(pair => new
+                {
+                    Key = pair.Key.Trim().ToUpperInvariant(),
+                    IsAllow = pair.Value.Trim().Equals("ALLOW", StringComparison.OrdinalIgnoreCase)
+                })
+                .Where(item => item.Key.StartsWith("MENU_", StringComparison.Ordinal))
+                .Where(item => IsAllowedByCeiling(item.Key, ceiling))
+                .GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.Last())
                 .ToArray();
+            var requestedKeyNames = requestedKeys.Select(item => item.Key).ToArray();
 
-            var parsed = new List<(string Key, int MenuId, bool IsTopLevel)>();
-            var skippedPerUser = overrides.Count - allowedKeys.Length;
-            foreach (var key in allowedKeys)
+            var parsed = new List<(string Key, int MenuId, bool IsTopLevel, bool IsAllow)>();
+            var skippedPerUser = overrides.Count - requestedKeys.Length;
+            foreach (var item in requestedKeys)
             {
+                var key = item.Key;
                 var parts = key.Split('_');
                 if (parts.Length < 2 || !int.TryParse(parts[1], out var menuId) || !menuById.ContainsKey(menuId))
                 { skippedPerUser++; continue; }
-                parsed.Add((key, menuId, parts.Length == 2));
+                parsed.Add((key, menuId, parts.Length == 2, item.IsAllow));
             }
 
             // Seed any missing MENU_* features in a single save, not once per key/user.
             var featureIds = await _db.Features.AsNoTracking()
-                .Where(f => allowedKeys.Contains(f.FeatureKey))
+                .Where(f => requestedKeyNames.Contains(f.FeatureKey))
                 .ToDictionaryAsync(f => f.FeatureKey, f => f.PermissionId, StringComparer.OrdinalIgnoreCase);
             var missingFeatures = parsed.Where(item => !featureIds.ContainsKey(item.Key))
                 .GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase).Select(group => group.First())
@@ -1298,7 +1347,7 @@ namespace Accounts.Services.Services
 
             var permissionRows = parsed
                 .Where(item => featureIds.ContainsKey(item.Key))
-                .Select(item => new { item.MenuId, PermissionId = featureIds[item.Key], item.IsTopLevel })
+                .Select(item => new { item.MenuId, PermissionId = featureIds[item.Key], item.IsTopLevel, item.IsAllow })
                 .Distinct()
                 .ToArray();
             var saved = validStaffIds.Length * permissionRows.Length;
@@ -1308,6 +1357,8 @@ namespace Accounts.Services.Services
                 new SqlParameter("@PermissionsJson", JsonSerializer.Serialize(permissionRows)),
                 new SqlParameter("@GrantedBy", (object?)setBy ?? DBNull.Value));
             await transaction.CommitAsync();
+            foreach (var staffId in validStaffIds)
+                InvalidateStaff(staffId);
             var skipped = skippedPerUser * validStaffIds.Length;
             return (validStaffIds.Length, saved, skipped, $"Access updated for {validStaffIds.Length} user(s).");
             });
@@ -1320,10 +1371,14 @@ namespace Accounts.Services.Services
                 .Where(ma => ma.StaffId == staffId)
                 .ToListAsync();
 
-            if (rows.Count == 0) return 0;
+            if (rows.Count == 0)
+            {
+                InvalidateStaff(staffId);
+                return 0;
+            }
 
             _db.StaffMenuAccesses.RemoveRange(rows); // CASCADE deletes AccessFeatures
-            await _db.SaveChangesAsync();
+            await SaveStaffAccessChangesAsync(staffId);
             return rows.Count;
         }
 
@@ -1451,6 +1506,8 @@ namespace Accounts.Services.Services
             }
 
             await _db.SaveChangesAsync();
+            foreach (var staffId in staffIds)
+                InvalidateStaff(staffId);
             return (staffIds.Length, grantsAdded);
         }
 
@@ -1478,16 +1535,45 @@ namespace Accounts.Services.Services
                 throw new ArgumentException("Selected staff must all belong to the same tenant.");
 
             var targetMenus = menuIds.Where(id => id > 0).Distinct().ToArray();
+            var validMenus = await _db.TenantMenuPermissions.IgnoreQueryFilters().AsNoTracking()
+                .Where(permission => permission.TenantId == expectedTenantId &&
+                                     permission.IsAllow && targetMenus.Contains(permission.MenuId))
+                .Select(permission => permission.MenuId)
+                .ToHashSetAsync();
+            if (validMenus.Count != targetMenus.Length)
+                throw new ArgumentException("One or more selected menus are outside the tenant access ceiling.");
+
             var rows = await _db.StaffMenuAccesses
                 .IgnoreQueryFilters()
-                .Where(ma => staffIds.Contains(ma.StaffId) && targetMenus.Contains(ma.MenuId) && ma.IsAllow)
+                .Include(ma => ma.AccessFeatures)
+                .Where(ma => staffIds.Contains(ma.StaffId) && targetMenus.Contains(ma.MenuId))
                 .ToListAsync();
 
-            foreach (var row in rows)
-                row.IsAllow = false;
+            var existing = rows.ToDictionary(row => (row.StaffId, row.MenuId));
+            foreach (var staffId in staffIds)
+            foreach (var menuId in targetMenus)
+            {
+                if (existing.TryGetValue((staffId, menuId), out var row))
+                {
+                    row.IsAllow = false;
+                    row.AccessFeatures.Clear();
+                }
+                else
+                {
+                    _db.StaffMenuAccesses.Add(new StaffMenuAccess
+                    {
+                        StaffId = staffId,
+                        MenuId = menuId,
+                        IsAllow = false,
+                        GrantedDate = DateTime.UtcNow
+                    });
+                }
+            }
 
-            if (rows.Count > 0)
-                await _db.SaveChangesAsync();
+            await _db.SaveChangesAsync();
+
+            foreach (var staffId in staffIds)
+                InvalidateStaff(staffId);
 
             return staffIds.Length;
         }
@@ -1545,7 +1631,7 @@ namespace Accounts.Services.Services
                         if (grant != null)
                         {
                             _db.StaffMenuAccesses.Remove(grant); // CASCADE deletes AccessFeatures
-                            await _db.SaveChangesAsync();
+                            await SaveStaffAccessChangesAsync(staffId);
                         }
                         return (true, $"Menu grant removed — '{featureKey}' reverted to no access.");
                     }
@@ -1562,7 +1648,7 @@ namespace Accounts.Services.Services
                     {
                         grant.IsAllow = isAllow;
                     }
-                    await _db.SaveChangesAsync();
+                    await SaveStaffAccessChangesAsync(staffId);
                     return (true, $"Menu grant set: '{featureKey}' = {status} for staff {staffId}.");
                 }
                 else
@@ -1593,7 +1679,7 @@ namespace Accounts.Services.Services
                         else
                             af.IsAllow = isAllow;
                     }
-                    await _db.SaveChangesAsync();
+                    await SaveStaffAccessChangesAsync(staffId);
                     return (true, $"Feature override set: '{featureKey}' = {status} for staff {staffId}.");
                 }
             }
@@ -1631,7 +1717,7 @@ namespace Accounts.Services.Services
                     else
                         af.IsAllow = isAllow;
                 }
-                await _db.SaveChangesAsync();
+                await SaveStaffAccessChangesAsync(staffId);
                 return (true, $"Feature override set: '{featureKey}' = {status} for staff {staffId}.");
             }
         }
@@ -1662,7 +1748,7 @@ namespace Accounts.Services.Services
                 if (af == null) return (false, "Feature override not found.");
                 _db.AccessFeatures.Remove(af);
             }
-            await _db.SaveChangesAsync();
+            await SaveStaffAccessChangesAsync(staffId);
             return (true, $"Override removed — '{featureKey}' reverted.");
         }
 

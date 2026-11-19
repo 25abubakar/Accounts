@@ -85,6 +85,7 @@ namespace Accounts.Services.Services
             }
 
             await _db.SaveChangesAsync(ct);
+            _rbac.InvalidateStaff(staff.StaffId);
 
             // Collect feature keys for return value
             var permissionIds = await CollectPermissionIdsForMenusAsync(menuIds, ct);
@@ -117,6 +118,8 @@ namespace Accounts.Services.Services
                 _db.StaffMenuAccesses.RemoveRange(grants);
                 await _db.SaveChangesAsync(ct);
             }
+
+            _rbac.InvalidateStaff(staff.StaffId);
 
             return (true, $"Revoked {grants.Count} menu grant(s) for menu subtree.");
         }

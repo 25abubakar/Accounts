@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Accounts.Data;
+using Accounts.Diagnostics;
 using Accounts.Models;
 using Accounts.Services.Interfaces;
 using Accounts.Authorization;
@@ -17,6 +19,7 @@ namespace Accounts.Services.Services
         private readonly ApplicationDbContext           _db;
         private readonly IAccountScopeAccessService     _scopeAccess;
         private readonly IHttpContextAccessor           _httpContextAccessor;
+        private readonly IJwtTokenService               _tokens;
 
         private static readonly string[] AllowedRoles =
             ["Manager", "Developer", "AssistantManager", "SuperAdmin", "Admin", "TenantAdmin"];
@@ -27,7 +30,8 @@ namespace Accounts.Services.Services
             RoleManager<IdentityRole>      roleManager,
             ApplicationDbContext           db,
             IAccountScopeAccessService     scopeAccess,
-            IHttpContextAccessor           httpContextAccessor)
+            IHttpContextAccessor           httpContextAccessor,
+            IJwtTokenService               tokens)
         {
             _userManager   = userManager;
             _signInManager = signInManager;
@@ -35,6 +39,7 @@ namespace Accounts.Services.Services
             _db            = db;
             _scopeAccess   = scopeAccess;
             _httpContextAccessor = httpContextAccessor;
+            _tokens = tokens;
         }
 
         // ── Register ──────────────────────────────────────────────────────────
@@ -114,33 +119,55 @@ namespace Accounts.Services.Services
             }
 
             if (user == null)
+            {
+                RequestTrace.Confirm(_httpContextAccessor.HttpContext, FailureClassifier.Authentication);
                 return (false, 401, new AuthResponseDto
                 {
                     Success = false,
                     Message = "Invalid username or password."
                 });
+            }
 
             // Step 2: Ensure tenant claims are up-to-date before signing in
 
             // Step 3: Sign in — cookie will carry the claims stamped above
             await EnsureAdministrativeAccountIsNotAttendanceLockedAsync(user);
 
+            var passwordWatch = Stopwatch.StartNew();
             var result = await _signInManager.CheckPasswordSignInAsync(
                 user, dto.Password, lockoutOnFailure: true);
+            passwordWatch.Stop();
+            RequestTrace.AddStage(_httpContextAccessor.HttpContext, "password", passwordWatch.ElapsedMilliseconds);
 
             if (result.Succeeded)
             {
+                var scopeWatch = Stopwatch.StartNew();
                 var access = await _scopeAccess.ValidateAsync(user.Id);
+                scopeWatch.Stop();
+                RequestTrace.AddStage(_httpContextAccessor.HttpContext, "scope", scopeWatch.ElapsedMilliseconds);
                 if (!access.IsAllowed)
+                {
+                    RequestTrace.Confirm(_httpContextAccessor.HttpContext, FailureClassifier.Authentication);
                     return (false, 403, new AuthResponseDto
                     {
                         Success = false,
                         Message = access.Message
                     });
+                }
 
-                await StampTenantClaimsAsync(user);
-                await _signInManager.SignInAsync(user, dto.RememberMe);
+                // Login must remain read-only after credential validation.
+                // Rewriting AspNetUserClaims here caused concurrent sign-ins for
+                // the same account to race on Identity's ConcurrencyStamp: one
+                // login succeeded while the other returned HTTP 500. JWT claims
+                // are assembled from the current user/staff rows by JwtTokenService.
+                var tokenWatch = Stopwatch.StartNew();
+                var tokenPair = await _tokens.IssueAsync(user, dto.RememberMe);
+                tokenWatch.Stop();
+                RequestTrace.AddStage(_httpContextAccessor.HttpContext, "token", tokenWatch.ElapsedMilliseconds);
+                var sessionWatch = Stopwatch.StartNew();
                 await OpenApplicationLoginSessionAsync(user);
+                sessionWatch.Stop();
+                RequestTrace.AddStage(_httpContextAccessor.HttpContext, "session", sessionWatch.ElapsedMilliseconds);
                 var roles = await _userManager.GetRolesAsync(user);
                 return (true, 200, new AuthResponseDto
                 {
@@ -151,10 +178,15 @@ namespace Accounts.Services.Services
                     Roles        = roles,
                     TenantId     = user.TenantId,
                     IsSuperAdmin = user.IsSuperAdmin,
-                    IsTenantAdmin = user.IsTenantAdmin
+                    IsTenantAdmin = user.IsTenantAdmin,
+                    AccessToken = tokenPair.AccessToken,
+                    AccessTokenExpiresUtc = tokenPair.AccessTokenExpiresUtc,
+                    RefreshToken = tokenPair.RefreshToken,
+                    RefreshTokenExpiresUtc = tokenPair.RefreshTokenExpiresUtc
                 });
             }
 
+            RequestTrace.Confirm(_httpContextAccessor.HttpContext, FailureClassifier.Authentication);
             if (result.IsLockedOut)
                 return (false, 423, new AuthResponseDto
                 {
@@ -176,21 +208,19 @@ namespace Accounts.Services.Services
             if (!await IsAdministrativeIdentityAsync(user))
                 return;
 
-            var changed = false;
-            if (user.LockoutEnd.HasValue)
-            {
-                user.LockoutEnd = null;
-                changed = true;
-            }
+            if (!user.LockoutEnd.HasValue && user.AccessFailedCount == 0)
+                return;
 
-            if (user.AccessFailedCount != 0)
-            {
-                user.AccessFailedCount = 0;
-                changed = true;
-            }
-
-            if (changed)
-                await _userManager.UpdateAsync(user);
+            // Do not use UserManager.UpdateAsync here. Two simultaneous admin
+            // logins would both update the same ConcurrencyStamp and one would
+            // fail. This narrow idempotent update is safe under concurrency.
+            await _db.Users
+                .Where(candidate => candidate.Id == user.Id)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(candidate => candidate.LockoutEnd, (DateTimeOffset?)null)
+                    .SetProperty(candidate => candidate.AccessFailedCount, 0));
+            user.LockoutEnd = null;
+            user.AccessFailedCount = 0;
         }
 
         private async Task<bool> IsAdministrativeIdentityAsync(ApplicationUser user)
@@ -203,13 +233,70 @@ namespace Accounts.Services.Services
                    await _userManager.IsInRoleAsync(user, "TenantAdmin");
         }
 
-        public async Task LogoutAsync()
+        public async Task<(bool Success, int StatusCode, AuthResponseDto Response)> RefreshAsync(
+            string refreshToken)
         {
+            var refreshWatch = Stopwatch.StartNew();
+            var (user, tokenPair) = await _tokens.RefreshAsync(refreshToken);
+            refreshWatch.Stop();
+            RequestTrace.AddStage(_httpContextAccessor.HttpContext, "refresh", refreshWatch.ElapsedMilliseconds);
+            if (user == null || tokenPair == null)
+            {
+                RequestTrace.Confirm(_httpContextAccessor.HttpContext, FailureClassifier.TokenRefresh);
+                return (false, 401, new AuthResponseDto
+                {
+                    Success = false,
+                    Message = "The refresh session is invalid or expired. Please sign in again."
+                });
+            }
+
+            var accessWatch = Stopwatch.StartNew();
+            var access = await _scopeAccess.ValidateAsync(user.Id);
+            accessWatch.Stop();
+            RequestTrace.AddStage(_httpContextAccessor.HttpContext, "scope", accessWatch.ElapsedMilliseconds);
+            if (!access.IsAllowed)
+            {
+                RequestTrace.Confirm(_httpContextAccessor.HttpContext, FailureClassifier.Authentication);
+                await _tokens.RevokeAsync(tokenPair.RefreshToken, "Account scope disabled");
+                return (false, 403, new AuthResponseDto
+                {
+                    Success = false,
+                    Message = access.Message
+                });
+            }
+
+            var roles = await _userManager.GetRolesAsync(user);
+            return (true, 200, new AuthResponseDto
+            {
+                Success = true,
+                Message = "Token refreshed.",
+                Username = user.UserName,
+                Email = user.Email,
+                Roles = roles,
+                TenantId = user.TenantId,
+                IsSuperAdmin = user.IsSuperAdmin,
+                IsTenantAdmin = user.IsTenantAdmin,
+                AccessToken = tokenPair.AccessToken,
+                AccessTokenExpiresUtc = tokenPair.AccessTokenExpiresUtc,
+                RefreshToken = tokenPair.RefreshToken,
+                RefreshTokenExpiresUtc = tokenPair.RefreshTokenExpiresUtc
+            });
+        }
+
+        public async Task LogoutAsync(string? refreshToken)
+        {
+            var logoutWatch = Stopwatch.StartNew();
             var identityUserId = _httpContextAccessor.HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!string.IsNullOrWhiteSpace(identityUserId))
                 await CloseApplicationLoginSessionAsync(identityUserId);
 
+            if (!string.IsNullOrWhiteSpace(refreshToken))
+                await _tokens.RevokeAsync(refreshToken, "User logout");
+
+            // Remove a legacy Identity cookie if an older deployment left one.
             await _signInManager.SignOutAsync();
+            logoutWatch.Stop();
+            RequestTrace.AddStage(_httpContextAccessor.HttpContext, "logout", logoutWatch.ElapsedMilliseconds);
         }
 
         // ── Assign Role ───────────────────────────────────────────────────────

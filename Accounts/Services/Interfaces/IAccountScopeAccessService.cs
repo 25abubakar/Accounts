@@ -10,5 +10,7 @@ namespace Accounts.Services.Interfaces
     public interface IAccountScopeAccessService
     {
         Task<AccountScopeAccessResult> ValidateAsync(string userId, CancellationToken cancellationToken = default);
+        void InvalidateUser(string userId);
+        void InvalidateAll();
     }
 }

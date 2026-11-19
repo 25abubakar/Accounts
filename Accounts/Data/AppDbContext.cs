@@ -118,6 +118,7 @@ namespace Accounts.Data
         public DbSet<AttendanceDailyReportRow> AttendanceDailyReportRows => Set<AttendanceDailyReportRow>();
         public DbSet<AttendanceDeductionReportRow> AttendanceDeductionReportRows => Set<AttendanceDeductionReportRow>();
         public DbSet<ApplicationLoginSession>  ApplicationLoginSessions => Set<ApplicationLoginSession>();
+        public DbSet<JwtRefreshToken>          JwtRefreshTokens         => Set<JwtRefreshToken>();
         public DbSet<AttendancePolicy> AttendancePolicies => Set<AttendancePolicy>();
         public DbSet<StaffAssessment> StaffAssessments => Set<StaffAssessment>();
         public DbSet<AssessmentBonusRule> AssessmentBonusRules => Set<AssessmentBonusRule>();
@@ -790,6 +791,25 @@ namespace Accounts.Data
                 e.Property(u => u.IsSuperAdmin).HasDefaultValue(false);
                 e.Property(u => u.IsTenantAdmin).HasDefaultValue(false);
                 e.HasIndex(u => u.TenantId);
+            });
+
+            builder.Entity<JwtRefreshToken>(e =>
+            {
+                e.ToTable("JwtRefreshTokens");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.TokenHash).HasMaxLength(64).IsRequired();
+                e.Property(x => x.UserId).HasMaxLength(450).IsRequired();
+                e.Property(x => x.CreatedByIp).HasMaxLength(45);
+                e.Property(x => x.RevokedByIp).HasMaxLength(45);
+                e.Property(x => x.UserAgent).HasMaxLength(300);
+                e.Property(x => x.ReplacedByTokenHash).HasMaxLength(64);
+                e.Property(x => x.RevocationReason).HasMaxLength(100);
+                e.HasIndex(x => x.TokenHash).IsUnique();
+                e.HasIndex(x => new { x.UserId, x.ExpiresOnUtc, x.RevokedOnUtc });
+                e.HasOne(x => x.User)
+                    .WithMany()
+                    .HasForeignKey(x => x.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
             });
 
             // ——— Tenants table ——————————————————————————————————————————————————

@@ -30,19 +30,22 @@ namespace Accounts.Controllers
         private readonly RoleManager<IdentityRole>   _roleManager;
         private readonly IOrganizationService _orgService;
         private readonly PlatformSettingsProvisioningService _provisioning;
+        private readonly IAccountScopeAccessService _scopeAccess;
 
         public TenantController(
             ApplicationDbContext db,
             UserManager<ApplicationUser> userManager,
             RoleManager<IdentityRole> roleManager,
             IOrganizationService orgService,
-            PlatformSettingsProvisioningService provisioning)
+            PlatformSettingsProvisioningService provisioning,
+            IAccountScopeAccessService scopeAccess)
         {
             _db = db;
             _userManager = userManager;
             _roleManager = roleManager;
             _orgService = orgService;
             _provisioning = provisioning;
+            _scopeAccess = scopeAccess;
         }
 
         // ── GET /api/tenants ──────────────────────────────────────────────────
@@ -437,6 +440,7 @@ namespace Accounts.Controllers
             }
 
             await _db.SaveChangesAsync();
+            _scopeAccess.InvalidateAll();
 
             return Ok(new
             {

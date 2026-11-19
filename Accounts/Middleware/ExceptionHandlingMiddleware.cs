@@ -22,7 +22,12 @@ namespace Accounts.Middleware
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "An unhandled exception occurred.");
+                var category = Accounts.Diagnostics.FailureClassifier.FromException(ex);
+                Accounts.Diagnostics.RequestTrace.Confirm(context, category);
+                _logger.LogError(
+                    "Unhandled {ExceptionType} category {Category}.",
+                    ex.GetType().Name,
+                    category);
                 await HandleExceptionAsync(context, ex);
             }
         }

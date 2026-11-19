@@ -15,7 +15,19 @@ namespace Accounts.Services.Services
     public class StaffMenuAccessService
     {
         private readonly ApplicationDbContext _db;
-        public StaffMenuAccessService(ApplicationDbContext db) => _db = db;
+        private readonly RbacService _rbac;
+
+        public StaffMenuAccessService(ApplicationDbContext db, RbacService rbac)
+        {
+            _db = db;
+            _rbac = rbac;
+        }
+
+        private async Task SaveAndInvalidateAsync(Guid staffId)
+        {
+            await _db.SaveChangesAsync();
+            _rbac.InvalidateStaff(staffId);
+        }
 
         private async Task<Dictionary<int, (bool View, bool Add, bool Edit, bool Delete)>> LoadCeilingForStaffAsync(Guid staffId)
         {
@@ -189,7 +201,7 @@ namespace Accounts.Services.Services
             }
 
             // Save to get the Id if it's new (needed for AccessFeature FK)
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
 
             // Upsert AccessFeature rows — all in memory, one SaveChanges at the end
             var existingFeatureMap = existing.AccessFeatures.ToDictionary(af => af.PermissionId);
@@ -219,7 +231,7 @@ namespace Accounts.Services.Services
                 if (featureIsAllow) grantedKeys.Add(feature.FeatureKey);
             }
 
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
 
             return (true,
                 $"Granted menu '{menu.Title}' with {features.Count} feature(s) to staff {staffId}.",
@@ -306,7 +318,7 @@ namespace Accounts.Services.Services
             }
 
             // Save to get generated Ids for new StaffMenuAccess rows
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
 
             // Now upsert AccessFeature rows in-memory
             foreach (var (menuId, isAllow) in menuGrants)
@@ -338,7 +350,7 @@ namespace Accounts.Services.Services
                 }
             }
 
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
             return (saved, skipped, $"{saved} menu access(es) saved, {skipped} skipped.");
         }
 
@@ -360,7 +372,7 @@ namespace Accounts.Services.Services
                 return (false, $"No access grant found for staff {staffId}, menu {menuId}.");
 
             _db.StaffMenuAccesses.Remove(row);
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
             return (true, $"Revoked menu {menuId} access (and all child features) for staff {staffId}.");
         }
 
@@ -372,7 +384,7 @@ namespace Accounts.Services.Services
                 .ToListAsync();
             if (rows.Count == 0) return 0;
             _db.StaffMenuAccesses.RemoveRange(rows);
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
             return rows.Count;
         }
 
@@ -411,7 +423,7 @@ namespace Accounts.Services.Services
                 });
             }
 
-            await _db.SaveChangesAsync();
+            await SaveAndInvalidateAsync(staffId);
             return (true, $"Feature {permissionId} set to {(isAllow ? "ALLOW" : "DENY")} for staff {staffId}, menu {menuId}.");
         }
     }

@@ -7,6 +7,7 @@ using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Accounts.Controllers;
 
@@ -28,6 +29,9 @@ public sealed class AccountsRoznamchaController : ControllerBase
     private readonly IRoznamchaService _transactions;
     private readonly ILibraryService _library;
     private readonly IAccountService _accounts;
+    private readonly IMemoryCache _cache;
+
+    private static readonly TimeSpan RozLookupsCacheTtl = TimeSpan.FromMinutes(5);
 
     public AccountsRoznamchaController(
         ApplicationDbContext db,
@@ -37,7 +41,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
         IAccountsRoznamchaService roznamcha,
         IRoznamchaService transactions,
         ILibraryService library,
-        IAccountService accounts)
+        IAccountService accounts,
+        IMemoryCache cache)
     {
         _db = db;
         _tenant = tenant;
@@ -47,6 +52,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
         _transactions = transactions;
         _library = library;
         _accounts = accounts;
+        _cache = cache;
     }
 
     /// <summary>Payment (ROZ) list for the selected date range. Empty DB → empty array.</summary>
@@ -413,6 +419,10 @@ public sealed class AccountsRoznamchaController : ControllerBase
 
     private async Task<object> LoadRoznamchaLookupsAsync(CancellationToken ct, string processName)
     {
+        var tenantId = _tenant.TenantId ?? 0;
+        var cacheKey = $"roz-lookups:v1:{tenantId}:{processName}";
+        if (_cache.TryGetValue(cacheKey, out object? cached) && cached != null)
+            return cached;
 
         var categories = await _db.AccountsCategories.AsNoTracking().Where(x => x.IsActive).OrderBy(x => x.Name)
             .Select(x => new { x.Id, x.Name, x.Code }).ToListAsync(ct);
@@ -462,7 +472,13 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 x.CurrencyId
             }).ToListAsync(ct);
 
-        return new { categories, accounts, transactionTypes, projects, currencies, transactionModes, taxTypes, statuses, libraryDocuments, products };
+        var payload = new { categories, accounts, transactionTypes, projects, currencies, transactionModes, taxTypes, statuses, libraryDocuments, products };
+        _cache.Set(cacheKey, payload, new MemoryCacheEntryOptions
+        {
+            AbsoluteExpirationRelativeToNow = RozLookupsCacheTtl,
+            Size = 1
+        });
+        return payload;
     }
 
     [HttpPost("payment-roz")]

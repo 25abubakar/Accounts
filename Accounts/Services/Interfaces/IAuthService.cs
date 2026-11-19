@@ -6,7 +6,8 @@ namespace Accounts.Services.Interfaces
     {
         Task<(bool Success, string Message, AuthResponseDto Response)> RegisterAsync(RegisterDto dto);
         Task<(bool Success, int StatusCode, AuthResponseDto Response)> LoginAsync(LoginDto dto);
-        Task LogoutAsync();
+        Task<(bool Success, int StatusCode, AuthResponseDto Response)> RefreshAsync(string refreshToken);
+        Task LogoutAsync(string? refreshToken);
         Task<(bool Success, string Message, AuthResponseDto Response)> AssignRoleAsync(AssignRoleDto dto);
         Task<IEnumerable<object>> GetUsersAsync();
     }

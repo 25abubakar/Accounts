@@ -8,6 +8,7 @@ public static class RealtimeEventTypes
     public const string StaffChanged = "staff.changed";
     public const string InstructionChanged = "instruction.changed";
     public const string DashboardChanged = "dashboard.changed";
+    public const string RbacChanged = "rbac.changed";
 }
 
 public sealed record RealtimeEventDto(

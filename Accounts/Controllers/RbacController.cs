@@ -1,4 +1,5 @@
 using Accounts.Data;
+using Accounts.DTOs;
 using Accounts.Models;
 using Accounts.Services.Interfaces;
 using Accounts.Services.Services;
@@ -18,13 +19,29 @@ namespace Accounts.Controllers
         private readonly RbacService          _rbac;
         private readonly ApplicationDbContext _db;
         private readonly IPersonAccessService _personAccess;
+        private readonly IRealtimePublisher    _realtime;
 
-        public RbacController(RbacService rbac, ApplicationDbContext db, IPersonAccessService personAccess)
+        public RbacController(
+            RbacService rbac,
+            ApplicationDbContext db,
+            IPersonAccessService personAccess,
+            IRealtimePublisher realtime)
         {
             _rbac          = rbac;
             _db            = db;
             _personAccess  = personAccess;
+            _realtime      = realtime;
         }
+
+        private Task NotifyAccessChangedAsync(Guid staffId, int tenantId) =>
+            _realtime.PublishEventToStaffAsync(
+                staffId,
+                RealtimeEventDto.Create(
+                    RealtimeEventTypes.RbacChanged,
+                    "rbac",
+                    "permissions-updated",
+                    tenantId,
+                    staffId.ToString()));
 
         private string? CurrentUserId =>
             User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -61,6 +78,25 @@ namespace Accounts.Controllers
                 .Where(person => person.IdentityUserId == identityUserId && person.Staff != null)
                 .Select(person => (Guid?)person.Staff!.StaffId)
                 .FirstOrDefaultAsync();
+        }
+
+        private async Task<int?> AuthorizedTenantForStaffAsync(IEnumerable<Guid> staffIds)
+        {
+            var ids = staffIds.Where(id => id != Guid.Empty).Distinct().ToArray();
+            if (ids.Length == 0) return null;
+
+            var tenantIds = await _db.StaffVacancies.IgnoreQueryFilters().AsNoTracking()
+                .Where(staff => ids.Contains(staff.StaffId))
+                .Select(staff => staff.TenantId)
+                .Distinct()
+                .ToArrayAsync();
+            if (tenantIds.Length != 1) return null;
+
+            if (IsSuperAdminUser) return tenantIds[0];
+            var currentTenantId = await CurrentTenantIdAsync();
+            return currentTenantId.HasValue && currentTenantId.Value == tenantIds[0]
+                ? currentTenantId
+                : null;
         }
 
         private async Task<bool> HasAccessControlPermissionAsync(params string[] actions)
@@ -417,6 +453,8 @@ namespace Accounts.Controllers
         {
             if (!await HasAccessControlPermissionAsync("VIEW"))
                 return Forbid();
+            if (!(await AuthorizedTenantForStaffAsync(new[] { staffId })).HasValue)
+                return Forbid();
 
             var effectiveKeys = (await _rbac.GetEffectivePermissionsAsync(staffId))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -481,12 +519,17 @@ namespace Accounts.Controllers
 
             if (overrides == null || overrides.Count == 0)
                 return BadRequest(new { message = "No overrides provided." });
+            var targetTenantId = await AuthorizedTenantForStaffAsync(new[] { staffId });
+            if (!targetTenantId.HasValue)
+                return Forbid();
 
             var (saved, skipped, message) = await _rbac.BulkApplyOverridesAsync(
                 staffId, overrides, CurrentUserId);
 
             if (message == "Staff not found.")
                 return NotFound(new { message });
+
+            await NotifyAccessChangedAsync(staffId, targetTenantId.Value);
 
             return Ok(new { message, saved, skipped });
         }
@@ -501,8 +544,13 @@ namespace Accounts.Controllers
                 return BadRequest(new { message = "Select at least one staff member." });
             if (request.Overrides == null || request.Overrides.Count == 0)
                 return BadRequest(new { message = "No overrides provided." });
+            var targetTenantId = await AuthorizedTenantForStaffAsync(request.StaffIds);
+            if (!targetTenantId.HasValue)
+                return Forbid();
             var result = await _rbac.BulkApplyOverridesToStaffAsync(request.StaffIds, request.Overrides, CurrentUserId);
             if (result.UsersUpdated == 0) return BadRequest(new { message = result.Message });
+            await Task.WhenAll(request.StaffIds.Where(id => id != Guid.Empty).Distinct()
+                .Select(staffId => NotifyAccessChangedAsync(staffId, targetTenantId.Value)));
 
             // Return the authoritative committed permission keys with the save response.
             // This prevents a browser-cached GET /overrides response from reporting a
@@ -549,8 +597,12 @@ namespace Accounts.Controllers
 
             try
             {
+                var tenantId = await AuthorizedTenantForStaffAsync(request.StaffIds);
+                if (!tenantId.HasValue) return Forbid();
                 var (usersUpdated, grantsAdded) = await _rbac.BulkGrantToStaffAsync(
-                    request.StaffIds, request.FeatureKeys, CurrentUserId);
+                    request.StaffIds, request.FeatureKeys, CurrentUserId, tenantId.Value);
+                await Task.WhenAll(request.StaffIds.Where(id => id != Guid.Empty).Distinct()
+                    .Select(staffId => NotifyAccessChangedAsync(staffId, tenantId.Value)));
                 return Ok(new
                 {
                     message = $"Granted access for {usersUpdated} user(s).",
@@ -584,16 +636,14 @@ namespace Accounts.Controllers
 
             try
             {
-                var firstStaff = request.StaffIds[0];
-                var tenantId = await _db.StaffVacancies.IgnoreQueryFilters().AsNoTracking()
-                    .Where(s => s.StaffId == firstStaff)
-                    .Select(s => (int?)s.TenantId)
-                    .FirstOrDefaultAsync();
+                var tenantId = await AuthorizedTenantForStaffAsync(request.StaffIds);
                 if (!tenantId.HasValue)
-                    return BadRequest(new { message = "Staff not found." });
+                    return Forbid();
 
                 var usersUpdated = await _rbac.BulkRemoveStaffMenusAsync(
                     request.StaffIds, request.MenuIds, tenantId.Value);
+                await Task.WhenAll(request.StaffIds.Where(id => id != Guid.Empty).Distinct()
+                    .Select(staffId => NotifyAccessChangedAsync(staffId, tenantId.Value)));
                 return Ok(new
                 {
                     message = $"Revoked selected menus for {usersUpdated} user(s).",
@@ -614,8 +664,12 @@ namespace Accounts.Controllers
 
             if (!await _db.StaffVacancies.AsNoTracking().AnyAsync(s => s.StaffId == staffId))
                 return NotFound(new { message = "Staff not found." });
+            var targetTenantId = await AuthorizedTenantForStaffAsync(new[] { staffId });
+            if (!targetTenantId.HasValue)
+                return Forbid();
 
             var cleared = await _rbac.ClearStaffOverridesAsync(staffId);
+            await NotifyAccessChangedAsync(staffId, targetTenantId.Value);
             return Ok(new { message = $"Cleared {cleared} override(s).", cleared });
         }
 
@@ -634,6 +688,11 @@ namespace Accounts.Controllers
         [HttpGet("staff/{staffId:guid}/effective-permissions")]
         public async Task<IActionResult> GetEffectivePermissions(Guid staffId)
         {
+            if (!await HasAccessControlPermissionAsync("VIEW"))
+                return Forbid();
+            if (!(await AuthorizedTenantForStaffAsync(new[] { staffId })).HasValue)
+                return Forbid();
+
             var centrallyResolvedKeys = (await _rbac.GetEffectivePermissionsAsync(staffId))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var centrallyResolvedSet = centrallyResolvedKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -776,6 +835,8 @@ namespace Accounts.Controllers
         public async Task<IActionResult> GetOverrides(Guid staffId)
         {
             if (!await HasAccessControlPermissionAsync("VIEW"))
+                return Forbid();
+            if (!(await AuthorizedTenantForStaffAsync(new[] { staffId })).HasValue)
                 return Forbid();
 
             var grants = await _db.StaffMenuAccesses

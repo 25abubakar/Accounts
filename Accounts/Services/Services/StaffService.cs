@@ -11,15 +11,18 @@ namespace Accounts.Services.Services
         private readonly ApplicationDbContext _db;
         private readonly IWebHostEnvironment  _env;
         private readonly ITenantService       _tenantService;
+        private readonly IAccountScopeAccessService _scopeAccess;
 
         public StaffService(
             ApplicationDbContext db,
             IWebHostEnvironment  env,
-            ITenantService       tenantService)
+            ITenantService       tenantService,
+            IAccountScopeAccessService scopeAccess)
         {
             _db            = db;
             _env           = env;
             _tenantService = tenantService;
+            _scopeAccess   = scopeAccess;
         }
 
         public async Task<IEnumerable<StaffDto>> GetAllAsync()
@@ -174,6 +177,12 @@ namespace Accounts.Services.Services
             staff.VacancyId     = dto.NewVacancyId;
             newVacancy.IsFilled = true;
             await _db.SaveChangesAsync();
+            var transferredUserId = await _db.Persons.AsNoTracking()
+                .Where(person => person.Staff != null && person.Staff.StaffId == id)
+                .Select(person => person.IdentityUserId)
+                .FirstOrDefaultAsync();
+            if (!string.IsNullOrWhiteSpace(transferredUserId))
+                _scopeAccess.InvalidateUser(transferredUserId);
 
             var updated = await WithIncludes().FirstOrDefaultAsync(s => s.StaffId == id);
             return (MapToDto(updated!), null);
@@ -260,6 +269,8 @@ namespace Accounts.Services.Services
 
             await PreserveEmploymentEndingAsync(staff.Person, staff, vacancy?.VacancyId);
             await _db.SaveChangesAsync(cancellationToken);
+            if (!string.IsNullOrWhiteSpace(staff.Person.IdentityUserId))
+                _scopeAccess.InvalidateUser(staff.Person.IdentityUserId);
             return (true, $"{staff.Person.FullName} marked as {normalizedStatus}. The position is now vacant.");
         }
 

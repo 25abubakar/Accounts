@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 
 namespace Accounts.Models
 {
@@ -61,5 +62,14 @@ namespace Accounts.Models
         public int?  TenantId      { get; set; }
         public bool  IsSuperAdmin  { get; set; }
         public bool  IsTenantAdmin { get; set; }
+
+        public string? AccessToken { get; set; }
+        public DateTime? AccessTokenExpiresUtc { get; set; }
+
+        [JsonIgnore]
+        public string? RefreshToken { get; set; }
+
+        [JsonIgnore]
+        public DateTime? RefreshTokenExpiresUtc { get; set; }
     }
 }

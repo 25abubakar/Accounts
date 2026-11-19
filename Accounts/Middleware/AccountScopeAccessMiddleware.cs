@@ -31,7 +31,6 @@ namespace Accounts.Middleware
                     }
                     if (!decision.IsAllowed)
                     {
-                        await context.SignOutAsync();
                         context.Response.StatusCode = StatusCodes.Status403Forbidden;
                         await context.Response.WriteAsJsonAsync(new
                         {
