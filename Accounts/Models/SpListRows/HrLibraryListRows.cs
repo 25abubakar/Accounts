@@ -125,6 +125,10 @@ public sealed class HrPersonListRow
 public sealed class LibraryDocumentListRow
 {
     public string? AttachmentReference { get; set; }
+    public string? CategoryName { get; set; }
+    public string? AccountName { get; set; }
+    public string? DocumentType { get; set; }
+    public string? Remarks { get; set; }
     public long Id { get; set; }
     public int TenantId { get; set; }
     public string? DocumentReference { get; set; }

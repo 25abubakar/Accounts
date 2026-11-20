@@ -52,7 +52,7 @@ public sealed class LibraryDocument : ITenantEntity
     [Required, MaxLength(200)] public string Title { get; set; } = string.Empty;
     [MaxLength(1000)] public string? Description { get; set; }
     [Required, MaxLength(260)] public string OriginalFileName { get; set; } = string.Empty;
-    [Required, MaxLength(100)] public string StoredFileName { get; set; } = string.Empty;
+    [Required, MaxLength(260)] public string StoredFileName { get; set; } = string.Empty;
     [Required, MaxLength(150)] public string ContentType { get; set; } = "application/octet-stream";
     [Required, MaxLength(20)] public string FileExtension { get; set; } = string.Empty;
     public long FileSizeBytes { get; set; }

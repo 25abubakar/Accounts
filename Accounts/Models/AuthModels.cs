@@ -72,4 +72,25 @@ namespace Accounts.Models
         [JsonIgnore]
         public DateTime? RefreshTokenExpiresUtc { get; set; }
     }
+
+    public class TabHandoffRequestDto
+    {
+        [Required]
+        public string SessionId { get; set; } = string.Empty;
+
+        [Required]
+        [MaxLength(128)]
+        public string Proof { get; set; } = string.Empty;
+    }
+
+    public class TabRedeemDto
+    {
+        [Required]
+        [MaxLength(128)]
+        public string Code { get; set; } = string.Empty;
+
+        [Required]
+        [MaxLength(128)]
+        public string Proof { get; set; } = string.Empty;
+    }
 }

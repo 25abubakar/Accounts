@@ -20,6 +20,7 @@ namespace Accounts.Services.Services
         private readonly IAccountScopeAccessService     _scopeAccess;
         private readonly IHttpContextAccessor           _httpContextAccessor;
         private readonly IJwtTokenService               _tokens;
+        private readonly TabHandoffService              _tabHandoff;
 
         private static readonly string[] AllowedRoles =
             ["Manager", "Developer", "AssistantManager", "SuperAdmin", "Admin", "TenantAdmin"];
@@ -31,7 +32,8 @@ namespace Accounts.Services.Services
             ApplicationDbContext           db,
             IAccountScopeAccessService     scopeAccess,
             IHttpContextAccessor           httpContextAccessor,
-            IJwtTokenService               tokens)
+            IJwtTokenService               tokens,
+            TabHandoffService              tabHandoff)
         {
             _userManager   = userManager;
             _signInManager = signInManager;
@@ -40,6 +42,7 @@ namespace Accounts.Services.Services
             _scopeAccess   = scopeAccess;
             _httpContextAccessor = httpContextAccessor;
             _tokens = tokens;
+            _tabHandoff = tabHandoff;
         }
 
         // ── Register ──────────────────────────────────────────────────────────
@@ -270,6 +273,67 @@ namespace Accounts.Services.Services
             {
                 Success = true,
                 Message = "Token refreshed.",
+                Username = user.UserName,
+                Email = user.Email,
+                Roles = roles,
+                TenantId = user.TenantId,
+                IsSuperAdmin = user.IsSuperAdmin,
+                IsTenantAdmin = user.IsTenantAdmin,
+                AccessToken = tokenPair.AccessToken,
+                AccessTokenExpiresUtc = tokenPair.AccessTokenExpiresUtc,
+                RefreshToken = tokenPair.RefreshToken,
+                RefreshTokenExpiresUtc = tokenPair.RefreshTokenExpiresUtc
+            });
+        }
+
+        public async Task<(bool Success, int StatusCode, AuthResponseDto Response)> RedeemTabAsync(string code, string sessionId, string proof)
+        {
+            if (!_tabHandoff.TryConsume(code, sessionId, proof, out var userId))
+            {
+                return (false, 401, new AuthResponseDto
+                {
+                    Success = false,
+                    Message = "This tab sign-in expired. Open the menu again or sign in."
+                });
+            }
+
+            var user = await _userManager.FindByIdAsync(userId);
+            if (user == null)
+            {
+                return (false, 401, new AuthResponseDto
+                {
+                    Success = false,
+                    Message = "This tab sign-in expired. Open the menu again or sign in."
+                });
+            }
+
+            if (user.LockoutEnd.HasValue && user.LockoutEnd.Value.UtcDateTime > DateTime.UtcNow)
+            {
+                return (false, 423, new AuthResponseDto
+                {
+                    Success = false,
+                    Message = "Account is locked out."
+                });
+            }
+
+            var access = await _scopeAccess.ValidateAsync(user.Id);
+            if (!access.IsAllowed)
+            {
+                return (false, 403, new AuthResponseDto
+                {
+                    Success = false,
+                    Message = access.Message
+                });
+            }
+
+            // A new tab gets its own refresh token. Do not open another
+            // attendance login row; the person is already signed in.
+            var tokenPair = await _tokens.IssueAsync(user, rememberMe: true);
+            var roles = await _userManager.GetRolesAsync(user);
+            return (true, 200, new AuthResponseDto
+            {
+                Success = true,
+                Message = "Tab signed in.",
                 Username = user.UserName,
                 Email = user.Email,
                 Roles = roles,

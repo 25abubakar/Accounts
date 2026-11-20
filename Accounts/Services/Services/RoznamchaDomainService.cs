@@ -825,9 +825,14 @@ public sealed class RoznamchaService(
 
     public async Task<IReadOnlyList<EntryAttachmentDto>> ListAttachmentsAsync(long id, CancellationToken ct = default)
     {
-        if (!await db.RoznamchaEntries.AsNoTracking().AnyAsync(x => x.Id == id, ct))
+        var entry = await db.RoznamchaEntries.AsNoTracking()
+            .Where(x => x.Id == id)
+            .Select(x => new { x.Id, x.Ref, x.Attachment, x.CreatedOnUtc })
+            .FirstOrDefaultAsync(ct);
+        if (entry == null)
             throw new KeyNotFoundException("Transaction was not found.");
-        return await db.AccountsEntryDocuments.AsNoTracking().Where(x => x.RoznamchaEntryId == id)
+
+        var rows = await db.AccountsEntryDocuments.AsNoTracking().Where(x => x.RoznamchaEntryId == id)
             .OrderByDescending(x => x.UploadedOnUtc)
             .Select(x => new EntryAttachmentDto
             {
@@ -835,10 +840,28 @@ public sealed class RoznamchaService(
                 ContentType = x.ContentType, FileSizeBytes = x.FileSizeBytes, UploadedOnUtc = x.UploadedOnUtc,
                 DocumentReference = x.DocumentReference, Remarks = x.Remarks
             }).ToListAsync(ct);
+
+        if (!string.IsNullOrWhiteSpace(entry.Attachment) && !rows.Any(r => string.Equals(r.FileName, entry.Attachment, StringComparison.OrdinalIgnoreCase)))
+        {
+            rows.Insert(0, new EntryAttachmentDto
+            {
+                Id = -entry.Id,
+                EntryId = entry.Id,
+                FileName = entry.Attachment,
+                ContentType = GetAttachmentMimeType(entry.Attachment),
+                FileSizeBytes = 0,
+                UploadedOnUtc = entry.CreatedOnUtc,
+                DocumentReference = entry.Ref,
+                Remarks = "Attachment"
+            });
+        }
+
+        return rows;
     }
 
     public async Task DeleteAttachmentAsync(long attachmentId, CancellationToken ct = default)
     {
+        if (attachmentId < 0) return;
         var row = await db.AccountsEntryDocuments.FirstOrDefaultAsync(x => x.Id == attachmentId, ct)
             ?? throw new KeyNotFoundException("Attachment was not found.");
         db.AccountsEntryDocuments.Remove(row);
@@ -848,10 +871,50 @@ public sealed class RoznamchaService(
 
     public async Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentAsync(long attachmentId, CancellationToken ct = default)
     {
+        if (attachmentId < 0)
+        {
+            var entryId = -attachmentId;
+            var entry = await db.RoznamchaEntries.AsNoTracking().FirstOrDefaultAsync(x => x.Id == entryId, ct);
+            if (entry == null || string.IsNullOrWhiteSpace(entry.Attachment)) return null;
+            var stored = await files.OpenAccountsFileAsync(entry.Attachment, ct);
+            return stored == null ? null : (stored.Value.Stream, GetAttachmentMimeType(entry.Attachment), entry.Attachment);
+        }
+
         var row = await db.AccountsEntryDocuments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == attachmentId, ct);
-        if (row == null) return null;
-        var stored = await files.OpenAccountsFileAsync(row.StoredPath, ct);
-        return stored == null ? null : (stored.Value.Stream, row.ContentType ?? stored.Value.ContentType, row.FileName);
+        if (row != null)
+        {
+            var stored = await files.OpenAccountsFileAsync(row.StoredPath, ct);
+            if (stored != null)
+                return (stored.Value.Stream, row.ContentType ?? stored.Value.ContentType, row.FileName);
+        }
+
+        var directEntry = await db.RoznamchaEntries.AsNoTracking().FirstOrDefaultAsync(x => x.Id == attachmentId, ct);
+        if (directEntry != null && !string.IsNullOrWhiteSpace(directEntry.Attachment))
+        {
+            var stored = await files.OpenAccountsFileAsync(directEntry.Attachment, ct);
+            if (stored != null)
+                return (stored.Value.Stream, GetAttachmentMimeType(directEntry.Attachment), directEntry.Attachment);
+        }
+
+        return null;
+    }
+
+    private static string GetAttachmentMimeType(string fileName)
+    {
+        var ext = Path.GetExtension(fileName).ToLowerInvariant();
+        return ext switch
+        {
+            ".pdf" => "application/pdf",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xls" => "application/vnd.ms-excel",
+            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".doc" => "application/msword",
+            _ => "application/octet-stream"
+        };
     }
 
     public async Task<IReadOnlyList<RoznamchaProcessLogDto>> ListProcessLogsAsync(long id, CancellationToken ct = default)

@@ -10,7 +10,7 @@ namespace Accounts.Controllers;
 [Authorize]
 [Produces("application/json")]
 [Route("api/roznamcha")]
-public sealed class RoznamchaApiController(IRoznamchaService service) : ControllerBase
+public sealed class RoznamchaApiController(IRoznamchaService service, ILibraryService library) : ControllerBase
 {
     [HttpGet("payments")]
     public async Task<IActionResult> Payments([FromQuery] DateOnly? dateFrom, [FromQuery] DateOnly? dateTo, CancellationToken ct) =>
@@ -61,15 +61,58 @@ public sealed class RoznamchaApiController(IRoznamchaService service) : Controll
     public Task<IActionResult> AddAttachment(long id, [FromForm] UploadAccountsFileRequest request, CancellationToken ct) =>
         Run(async () => ApiResponse<EntryAttachmentDto>.Ok(await service.AddAttachmentAsync(id, request.File, request.Remarks, ct), "Attachment uploaded successfully."));
 
+    [HttpPost("entry/{id:long}/attachments")]
+    [Consumes("multipart/form-data")]
+    public Task<IActionResult> AddEntryAttachment(long id, [FromForm] UploadAccountsFileRequest request, CancellationToken ct) =>
+        Run(async () => ApiResponse<EntryAttachmentDto>.Ok(await service.AddAttachmentAsync(id, request.File, request.Remarks, ct), "Attachment uploaded successfully."));
+
     [HttpGet("{id:long}/attachments")]
     public Task<IActionResult> Attachments(long id, CancellationToken ct) =>
         Run(async () => ApiResponse<IReadOnlyList<EntryAttachmentDto>>.Ok(await service.ListAttachmentsAsync(id, ct)));
 
+    [HttpGet("entry/{id:long}/attachments")]
+    public Task<IActionResult> EntryAttachments(long id, CancellationToken ct) =>
+        Run(async () => ApiResponse<IReadOnlyList<EntryAttachmentDto>>.Ok(await service.ListAttachmentsAsync(id, ct)));
+
+    [HttpGet("entry/{id:long}/library-documents")]
+    public Task<IActionResult> ListLibraryDocuments(long id, CancellationToken ct) =>
+        Run(async () => ApiResponse<IReadOnlyList<LibraryDocumentLinkDto>>.Ok(await service.ListLibraryDocumentsAsync(id, ct)));
+
+    [HttpGet("entry/{id:long}/library-documents/picker")]
+    public async Task<IActionResult> PickerLibraryDocuments(
+        long id, [FromQuery] string? search, [FromQuery] int? typeId, [FromQuery] int? subTypeId,
+        [FromQuery] int take = 30, CancellationToken ct = default) =>
+        Ok(ApiResponse<IReadOnlyList<LibraryPickerItemDto>>.Ok(
+            await library.SearchDocumentsAsync(search, typeId, subTypeId, take, ct)));
+
+    [HttpPost("entry/{id:long}/library-documents")]
+    public Task<IActionResult> LinkLibraryDocuments(long id, [FromBody] LinkLibraryDocumentsRequest request, CancellationToken ct) =>
+        Run(async () => ApiResponse<IReadOnlyList<LibraryDocumentLinkDto>>.Ok(
+            await service.LinkLibraryDocumentsAsync(id, request.LibraryDocumentIds, ct), "Library document(s) linked successfully."));
+
+    [HttpDelete("entry/{id:long}/library-documents/{documentId:long}")]
+    public Task<IActionResult> UnlinkLibraryDocument(long id, long documentId, CancellationToken ct) =>
+        Run(async () => { await service.UnlinkLibraryDocumentAsync(id, documentId, ct); return ApiResponse<object?>.Ok(null, "Library document unlinked successfully."); });
+
+    [HttpGet("entry/{id:long}/library-documents/{documentId:long}/download")]
+    public async Task<IActionResult> DownloadLibraryDocument(long id, long documentId, [FromQuery] bool inline = false, CancellationToken ct = default)
+    {
+        var file = await library.GetDocumentFileAsync(documentId, activeOnly: true, ct);
+        if (file == null || !System.IO.File.Exists(file.Value.Path))
+            return NotFound(ApiResponse<object?>.Fail("Library document file was not found."));
+        return inline
+            ? PhysicalFile(file.Value.Path, file.Value.ContentType, enableRangeProcessing: true)
+            : PhysicalFile(file.Value.Path, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
+    }
+
     [HttpGet("attachments/{attachmentId:long}/download")]
-    public async Task<IActionResult> Download(long attachmentId, CancellationToken ct)
+    public async Task<IActionResult> Download(long attachmentId, [FromQuery] bool inline = false, CancellationToken ct = default)
     {
         var file = await service.OpenAttachmentAsync(attachmentId, ct);
-        return file == null ? NotFound(ApiResponse<object?>.Fail("Attachment was not found.")) : File(file.Value.Stream, file.Value.ContentType, file.Value.FileName);
+        if (file == null) return NotFound(ApiResponse<object?>.Fail("Attachment was not found."));
+        return inline
+            ? File(file.Value.Stream, file.Value.ContentType)
+            : File(file.Value.Stream, file.Value.ContentType, file.Value.FileName);
     }
 
     [HttpDelete("attachments/{attachmentId:long}")]

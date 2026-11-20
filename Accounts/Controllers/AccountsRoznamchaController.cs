@@ -671,6 +671,24 @@ public sealed class AccountsRoznamchaController : ControllerBase
         catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object?>.Fail(ex.Message)); }
     }
 
+    [HttpPost("entry/{id:long}/attachments")]
+    [Consumes("multipart/form-data")]
+    [RequestSizeLimit(10 * 1024 * 1024)]
+    public async Task<IActionResult> AddEntryAttachment(long id, [FromForm] UploadAccountsFileRequest request, CancellationToken ct)
+    {
+        var route = await ResolveEntryRouteAsync(id, ct);
+        if (route is null) return NotFound(ApiResponse<object?>.Fail("Transaction was not found."));
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || (!await HasActionAsync(route, "ADD", ct) && !await HasActionAsync(route, "EDIT", ct)))
+            return Forbid();
+        try
+        {
+            var row = await _transactions.AddAttachmentAsync(id, request.File, request.Remarks, ct);
+            return Ok(ApiResponse<EntryAttachmentDto>.Ok(row, "Attachment uploaded successfully."));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object?>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
+    }
+
     [HttpGet("entry/{id:long}/process-log")]
     public async Task<IActionResult> ListEntryProcessLog(long id, CancellationToken ct)
     {
@@ -749,7 +767,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     }
 
     [HttpGet("entry/{id:long}/library-documents/{documentId:long}/download")]
-    public async Task<IActionResult> DownloadLibraryDocument(long id, long documentId, CancellationToken ct)
+    public async Task<IActionResult> DownloadLibraryDocument(long id, long documentId, [FromQuery] bool inline = false, CancellationToken ct = default)
     {
         var route = await ResolveEntryRouteAsync(id, ct);
         if (route is null) return NotFound(ApiResponse<object?>.Fail("Transaction was not found."));
@@ -760,11 +778,13 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var file = await _library.GetDocumentFileAsync(documentId, activeOnly: true, ct);
         if (file == null || !System.IO.File.Exists(file.Value.Path))
             return NotFound(ApiResponse<object?>.Fail("Library document file was not found."));
-        return PhysicalFile(file.Value.Path, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
+        return inline
+            ? PhysicalFile(file.Value.Path, file.Value.ContentType, enableRangeProcessing: true)
+            : PhysicalFile(file.Value.Path, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
     }
 
     [HttpGet("attachments/{attachmentId:long}/download")]
-    public async Task<IActionResult> DownloadEntryAttachment(long attachmentId, CancellationToken ct)
+    public async Task<IActionResult> DownloadEntryAttachment(long attachmentId, [FromQuery] bool inline = false, CancellationToken ct = default)
     {
         var entryId = await _db.AccountsEntryDocuments.AsNoTracking()
             .Where(x => x.Id == attachmentId && x.RoznamchaEntryId != null)
@@ -773,7 +793,10 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var route = await ResolveEntryRouteAsync(entryId.Value, ct);
         if (route is null || _tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "VIEW", ct)) return Forbid();
         var file = await _transactions.OpenAttachmentAsync(attachmentId, ct);
-        return file is null ? NotFound(ApiResponse<object?>.Fail("Attachment file was not found.")) : File(file.Value.Stream, file.Value.ContentType, file.Value.FileName);
+        if (file is null) return NotFound(ApiResponse<object?>.Fail("Attachment file was not found."));
+        return inline
+            ? File(file.Value.Stream, file.Value.ContentType)
+            : File(file.Value.Stream, file.Value.ContentType, file.Value.FileName);
     }
 
     [HttpDelete("attachments/{attachmentId:long}")]

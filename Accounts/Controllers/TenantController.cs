@@ -31,6 +31,8 @@ namespace Accounts.Controllers
         private readonly IOrganizationService _orgService;
         private readonly PlatformSettingsProvisioningService _provisioning;
         private readonly IAccountScopeAccessService _scopeAccess;
+        private readonly TenantPermissionService _tenantPermissions;
+        private readonly RbacService _rbac;
 
         public TenantController(
             ApplicationDbContext db,
@@ -38,7 +40,9 @@ namespace Accounts.Controllers
             RoleManager<IdentityRole> roleManager,
             IOrganizationService orgService,
             PlatformSettingsProvisioningService provisioning,
-            IAccountScopeAccessService scopeAccess)
+            IAccountScopeAccessService scopeAccess,
+            TenantPermissionService tenantPermissions,
+            RbacService rbac)
         {
             _db = db;
             _userManager = userManager;
@@ -46,6 +50,8 @@ namespace Accounts.Controllers
             _orgService = orgService;
             _provisioning = provisioning;
             _scopeAccess = scopeAccess;
+            _tenantPermissions = tenantPermissions;
+            _rbac = rbac;
         }
 
         // ── GET /api/tenants ──────────────────────────────────────────────────
@@ -187,18 +193,14 @@ namespace Accounts.Controllers
                     t.OrganizationTreeId,
                     OrgNodeName = t.OrganizationNode != null ? t.OrganizationNode.Name : null,
                     t.BrandingAssetType, t.BrandingFileName, t.BrandingUpdatedOnUtc,
-                    HasBranding = t.BrandingContent != null,
-                    GrantedMenus = t.MenuPermissions.Select(mp => new
-                    {
-                        menuId = mp.MenuId,
-                        menuTitle = mp.Menu != null ? mp.Menu.Title : null,
-                        mp.IsAllow, mp.CanView, mp.CanAdd, mp.CanEdit, mp.CanDelete
-                    }).ToList()
+                    HasBranding = t.BrandingContent != null
                 })
                 .FirstOrDefaultAsync();
 
             if (tenant == null)
                 return NotFound(new { message = $"Tenant {id} not found." });
+
+            var grantedMenus = await ReadTenantMenuAccessAsync(id);
 
             var staffCount = await _db.StaffVacancies
                 .AsNoTracking()
@@ -220,7 +222,7 @@ namespace Accounts.Controllers
                     ? $"/api/tenant-branding/{tenant.Id}/content?v={tenant.BrandingUpdatedOnUtc?.Ticks ?? 0}"
                     : null,
                 staffCount,
-                grantedMenus = tenant.GrantedMenus
+                grantedMenus
             });
         }
 
@@ -525,6 +527,8 @@ namespace Accounts.Controllers
                 await transaction.CommitAsync();
             });
 
+            await InvalidateTenantAccessAsync(id);
+
             return Ok(new
             {
                 message      = $"Menus updated for tenant '{tenant.TenantName}'.",
@@ -620,22 +624,43 @@ namespace Accounts.Controllers
                 await transaction.CommitAsync();
             });
 
+            await InvalidateTenantAccessAsync(id);
+            var persisted = await ReadTenantMenuAccessAsync(id);
+
             return Ok(new
             {
                 message = $"Menu access updated for tenant '{tenant.TenantName}'.",
-                grantedCount = requested.Count,
-                grantedMenus = requested.Values
-                    .OrderBy(g => g.MenuId)
-                    .Select(g => new
-                    {
-                        menuId = g.MenuId,
-                        isAllow = true,
-                        canView = g.CanView,
-                        canAdd = g.CanAdd,
-                        canEdit = g.CanEdit,
-                        canDelete = g.CanDelete
-                    })
+                grantedCount = persisted.Count,
+                grantedMenus = persisted
             });
+        }
+
+        private Task<List<TenantMenuAccessResponseDto>> ReadTenantMenuAccessAsync(int tenantId) =>
+            _db.TenantMenuPermissions
+                .AsNoTracking()
+                .Where(permission => permission.TenantId == tenantId && permission.IsAllow)
+                .OrderBy(permission => permission.MenuId)
+                .Select(permission => new TenantMenuAccessResponseDto
+                {
+                    MenuId = permission.MenuId,
+                    MenuTitle = permission.Menu != null ? permission.Menu.Title : null,
+                    IsAllow = permission.IsAllow,
+                    CanView = permission.CanView,
+                    CanAdd = permission.CanAdd,
+                    CanEdit = permission.CanEdit,
+                    CanDelete = permission.CanDelete
+                })
+                .ToListAsync();
+
+        private async Task InvalidateTenantAccessAsync(int tenantId)
+        {
+            _tenantPermissions.InvalidateTenant(tenantId);
+            var staffIds = await _db.StaffVacancies.AsNoTracking()
+                .Where(staff => staff.TenantId == tenantId)
+                .Select(staff => staff.StaffId)
+                .ToListAsync();
+            foreach (var staffId in staffIds)
+                _rbac.InvalidateStaff(staffId);
         }
 
         private async Task InsertTenantMenuGrantsAsync(
@@ -737,6 +762,17 @@ namespace Accounts.Controllers
     public sealed class TenantMenuAccessDto
     {
         public int MenuId { get; set; }
+        public bool CanView { get; set; }
+        public bool CanAdd { get; set; }
+        public bool CanEdit { get; set; }
+        public bool CanDelete { get; set; }
+    }
+
+    public sealed class TenantMenuAccessResponseDto
+    {
+        public int MenuId { get; set; }
+        public string? MenuTitle { get; set; }
+        public bool IsAllow { get; set; }
         public bool CanView { get; set; }
         public bool CanAdd { get; set; }
         public bool CanEdit { get; set; }

@@ -119,8 +119,31 @@ public sealed class LibraryService(
         if (row == null) return null;
         var safeName = Path.GetFileName(row.StoredFileName);
         if (!string.Equals(safeName, row.StoredFileName, StringComparison.Ordinal)) return null;
-        return (Path.Combine(environment.ContentRootPath, "App_Data", "library",
-            tenant.RequiredTenantId.ToString(), safeName), row.ContentType, row.OriginalFileName);
+
+        var appDataTenant = Path.Combine(environment.ContentRootPath, "App_Data", "library",
+            tenant.RequiredTenantId.ToString(), safeName);
+        if (File.Exists(appDataTenant))
+            return (appDataTenant, row.ContentType, row.OriginalFileName);
+
+        var appDataGlobal = Path.Combine(environment.ContentRootPath, "App_Data", "library", safeName);
+        if (File.Exists(appDataGlobal))
+            return (appDataGlobal, row.ContentType, row.OriginalFileName);
+
+        var wwwroot = environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot");
+        if (!Directory.Exists(wwwroot))
+        {
+            var candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "wwwroot"));
+            if (Directory.Exists(candidate)) wwwroot = candidate;
+        }
+
+        foreach (var sub in new[] { "Photos", "EmailDocuments", "uploads", "ExcelFiles", "" })
+        {
+            var testPath = string.IsNullOrEmpty(sub) ? Path.Combine(wwwroot, safeName) : Path.Combine(wwwroot, sub, safeName);
+            if (File.Exists(testPath))
+                return (testPath, row.ContentType, row.OriginalFileName);
+        }
+
+        return (appDataTenant, row.ContentType, row.OriginalFileName);
     }
 
     public Task<bool> HasRoznamchaLinksAsync(long documentId, CancellationToken ct = default) =>

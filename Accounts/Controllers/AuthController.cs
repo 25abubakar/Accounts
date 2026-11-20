@@ -75,7 +75,7 @@ namespace Accounts.Controllers
         {
             // A custom header forces an untrusted cross-site caller through a
             // CORS preflight, preventing blind refresh requests with cookies.
-            if (!string.Equals(Request.Headers["X-LTMS-Client"], "web", StringComparison.Ordinal))
+            if (!IsWebClient())
                 return BadRequest(new { success = false, message = "Invalid refresh request." });
 
             var cookieName = RefreshCookieName();
@@ -104,6 +104,59 @@ namespace Accounts.Controllers
             return Ok(new { success = true, message = "Logged out successfully." });
         }
 
+        [HttpPost("tab-handoff")]
+        [Authorize]
+        public IActionResult CreateTabHandoff([FromServices] TabHandoffService handoff, [FromBody] TabHandoffRequestDto dto)
+        {
+            if (!IsWebClient())
+                return BadRequest(new { success = false, message = "Invalid tab sign-in request." });
+
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "Not authenticated." });
+
+            if (!ModelState.IsValid || !Guid.TryParse(dto.SessionId, out _))
+                return BadRequest(new { success = false, message = "A destination tab session is required." });
+
+            if (!handoff.TryCreate(userId, dto.SessionId, dto.Proof, out var code))
+            {
+                return StatusCode(429, new
+                {
+                    success = false,
+                    message = "Too many tab sign-in requests. Wait a moment and try again."
+                });
+            }
+
+            return Ok(new { success = true, code, expiresInSeconds = TabHandoffService.LifetimeSeconds });
+        }
+
+        [HttpPost("tab-redeem")]
+        [AllowAnonymous]
+        public async Task<IActionResult> RedeemTab([FromBody] TabRedeemDto dto)
+        {
+            if (!IsWebClient())
+                return BadRequest(new { success = false, message = "Invalid tab sign-in request." });
+
+            // Refuse the legacy shared cookie name. A redeem without a new
+            // session id would overwrite another tab's refresh cookie.
+            var sessionId = Request.Headers["X-LTMS-Session"].ToString();
+            if (!Guid.TryParse(sessionId, out _))
+                return BadRequest(new { success = false, message = "A new tab session is required." });
+
+            if (!ModelState.IsValid || string.IsNullOrWhiteSpace(dto.Code) || string.IsNullOrWhiteSpace(dto.Proof))
+                return BadRequest(new { success = false, message = "A tab sign-in code is required." });
+
+            var (success, statusCode, response) = await _service.RedeemTabAsync(dto.Code, sessionId, dto.Proof);
+            if (!success)
+                return StatusCode(statusCode, response);
+
+            WriteRefreshCookie(response);
+            return Ok(response);
+        }
+
+        private bool IsWebClient() =>
+            string.Equals(Request.Headers["X-LTMS-Client"], "web", StringComparison.Ordinal);
+
         private void WriteRefreshCookie(AuthResponseDto response)
         {
             if (string.IsNullOrWhiteSpace(response.RefreshToken) ||
@@ -121,14 +174,12 @@ namespace Accounts.Controllers
 
         private string RefreshCookieName()
         {
-            // A browser profile has one cookie jar for every tab. Using one fixed
-            // refresh-cookie name meant that signing in on tab B silently replaced
-            // tab A's session. Keep each tab/session isolated while preserving the
-            // legacy cookie for non-browser clients that do not send this header.
-            var value = Request.Headers["X-LTMS-Session"].ToString();
-            return Guid.TryParse(value, out var sessionId)
-                ? $"{_jwt.RefreshCookieName}.{sessionId:N}"
-                : _jwt.RefreshCookieName;
+            // One cookie jar is shared by every tab. The session header selects
+            // exactly one cookie name. It is not an authentication secret, and a
+            // missing header must not fall back to some other tab's cookie.
+            return RefreshCookieNames.ForSession(
+                Request.Headers["X-LTMS-Session"].ToString(),
+                _jwt.RefreshCookieName);
         }
 
         private CookieOptions RefreshCookieOptions(DateTime expiresUtc) => new()

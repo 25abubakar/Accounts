@@ -23,11 +23,6 @@ public sealed class LibraryController : ControllerBase
     private const string PictureKind = "Picture";
     private const long MaximumFileSize = 50L * 1024 * 1024;
     private const int MaximumTemplateLength = 200_000;
-    private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-        ".txt", ".csv", ".json", ".png", ".jpg", ".jpeg", ".webp", ".zip"
-    };
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".webp"
@@ -292,10 +287,29 @@ public sealed class LibraryController : ControllerBase
             SpListQuery.NVarChar("@AssetKind", DocumentKind),
             SpListQuery.IntNullable("@TypeId", typeId));
         return Ok(rows.Select(row => new LibraryDocumentDto(
-            row.Id, row.DocumentReference ?? $"Doc-{row.Id}", row.LibraryTypeId, row.LibraryTypeName ?? string.Empty,
-            row.LibrarySubTypeId, row.LibrarySubTypeName, row.Title, row.Description,
-            row.OriginalFileName, row.ContentType, row.FileExtension, row.FileSizeBytes, row.IsActive,
-            row.CreatedOnUtc, $"/api/library/documents/{row.Id}/download", row.AttachmentReference)));
+            Id: row.Id,
+            DocumentReference: row.DocumentReference ?? $"Doc-{row.Id}",
+            LibraryTypeId: row.LibraryTypeId,
+            LibraryTypeName: row.LibraryTypeName ?? string.Empty,
+            LibrarySubTypeId: row.LibrarySubTypeId,
+            LibrarySubTypeName: row.LibrarySubTypeName,
+            Title: row.Title,
+            Description: row.Description,
+            OriginalFileName: row.OriginalFileName,
+            ContentType: row.ContentType,
+            FileExtension: row.FileExtension,
+            FileSizeBytes: row.FileSizeBytes,
+            IsActive: row.IsActive,
+            CreatedOnUtc: row.CreatedOnUtc,
+            DownloadUrl: $"/api/library/documents/{row.Id}/download",
+            AttachmentReference: row.AttachmentReference,
+            StoredFileName: row.StoredFileName,
+            DocPath: row.StoredFileName,
+            Type: row.LibraryTypeName,
+            CategoryName: row.CategoryName,
+            AccountName: row.AccountName,
+            DocumentType: row.LibrarySubTypeName ?? row.DocumentType,
+            Remarks: row.Remarks)));
     }
 
     [HttpGet("documents/picker")]
@@ -343,21 +357,23 @@ public sealed class LibraryController : ControllerBase
     [RequestSizeLimit(MaximumFileSize + 1024 * 1024)]
     public async Task<IActionResult> CreateDocument([FromForm] SaveLibraryDocumentForm form, CancellationToken ct)
     {
-        if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "ADD", ct)) return Forbid();
+        if (!_tenant.TenantId.HasValue) return Forbid();
+        if (!await HasActionAsync(DocumentsRoute, "ADD", ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Library document Add access is required." });
         var validation = await ValidateDocumentAsync(form, requireFile: true, ct);
         if (validation != null) return BadRequest(new { message = validation });
 
         var storedFileName = await SaveFileAsync(form.File!, ct);
         try
         {
-            var extension = Path.GetExtension(form.File!.FileName).ToLowerInvariant();
+            var extension = SafeExtension(form.File!.FileName);
             var row = await SaveNewAssetAsync(() => new LibraryDocument
             {
                 TenantId = _tenant.RequiredTenantId,
                 LibraryTypeId = form.LibraryTypeId,
                 LibrarySubTypeId = form.LibrarySubTypeId,
                 AssetKind = DocumentKind,
-                Title = form.Title.Trim(),
+                Title = form.Title?.Trim() ?? string.Empty,
                 Description = Clean(form.Description),
                 OriginalFileName = Path.GetFileName(form.File.FileName),
                 StoredFileName = storedFileName,
@@ -397,12 +413,12 @@ public sealed class LibraryController : ControllerBase
                 row.OriginalFileName = Path.GetFileName(form.File.FileName);
                 row.StoredFileName = newStoredFileName;
                 row.ContentType = CleanContentType(form.File.ContentType);
-                row.FileExtension = Path.GetExtension(form.File.FileName).ToLowerInvariant();
+                row.FileExtension = SafeExtension(form.File.FileName);
                 row.FileSizeBytes = form.File.Length;
             }
             row.LibraryTypeId = form.LibraryTypeId;
             row.LibrarySubTypeId = form.LibrarySubTypeId;
-            row.Title = form.Title.Trim();
+            row.Title = form.Title?.Trim() ?? string.Empty;
             row.Description = Clean(form.Description);
             row.IsActive = form.IsActive;
             row.UpdatedOnUtc = DateTime.UtcNow;
@@ -754,17 +770,13 @@ public sealed class LibraryController : ControllerBase
 
     private async Task<string?> ValidateDocumentAsync(SaveLibraryDocumentForm form, bool requireFile, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(form.Title)) return "Document title is required.";
-        if (form.Title.Trim().Length > 200) return "Document title must be 200 characters or less.";
+        if (!string.IsNullOrWhiteSpace(form.Title) && form.Title.Trim().Length > 200) return "Document title must be 200 characters or less.";
         if (!string.IsNullOrWhiteSpace(form.Description) && form.Description.Trim().Length > 1000) return "Description must be 1000 characters or less.";
         var hierarchyError = await _library.ValidateHierarchyAsync(form.LibraryTypeId, form.LibrarySubTypeId, null, ct);
         if (hierarchyError != null) return hierarchyError;
         if (requireFile && (form.File == null || form.File.Length == 0)) return "Select a file to upload.";
         if (form.File is not { Length: > 0 }) return null;
         if (form.File.Length > MaximumFileSize) return "The selected file is larger than the 50 MB limit.";
-        var extension = Path.GetExtension(form.File.FileName);
-        if (string.IsNullOrWhiteSpace(extension) || !AllowedExtensions.Contains(extension))
-            return $"File type {extension} is not supported.";
         return null;
     }
 
@@ -832,7 +844,7 @@ public sealed class LibraryController : ControllerBase
 
     private async Task<string> SaveFileAsync(IFormFile file, CancellationToken ct)
     {
-        var extension = Path.GetExtension(file.FileName).ToLowerInvariant();
+        var extension = SafeExtension(file.FileName);
         var storedFileName = $"{Guid.NewGuid():N}{extension}";
         var path = GetStoredPath(storedFileName);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -841,13 +853,39 @@ public sealed class LibraryController : ControllerBase
         return storedFileName;
     }
 
+    private static string SafeExtension(string fileName)
+    {
+        var extension = Path.GetExtension(Path.GetFileName(fileName)).ToLowerInvariant();
+        return extension.Length <= 20 ? extension : string.Empty;
+    }
+
     private string GetStoredPath(string storedFileName)
     {
         if (!_tenant.TenantId.HasValue) throw new InvalidOperationException("A tenant context is required for library storage.");
         var safeName = Path.GetFileName(storedFileName);
         if (!string.Equals(safeName, storedFileName, StringComparison.Ordinal))
             throw new InvalidOperationException("Invalid stored library file name.");
-        return Path.Combine(_environment.ContentRootPath, "App_Data", "library", _tenant.RequiredTenantId.ToString(), safeName);
+
+        var appData = Path.Combine(_environment.ContentRootPath, "App_Data", "library", _tenant.RequiredTenantId.ToString(), safeName);
+        if (System.IO.File.Exists(appData)) return appData;
+
+        var appDataGlobal = Path.Combine(_environment.ContentRootPath, "App_Data", "library", safeName);
+        if (System.IO.File.Exists(appDataGlobal)) return appDataGlobal;
+
+        var wwwroot = _environment.WebRootPath ?? Path.Combine(_environment.ContentRootPath, "wwwroot");
+        if (!Directory.Exists(wwwroot))
+        {
+            var candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "wwwroot"));
+            if (Directory.Exists(candidate)) wwwroot = candidate;
+        }
+
+        foreach (var sub in new[] { "Photos", "EmailDocuments", "uploads", "ExcelFiles", "" })
+        {
+            var testPath = string.IsNullOrEmpty(sub) ? Path.Combine(wwwroot, safeName) : Path.Combine(wwwroot, sub, safeName);
+            if (System.IO.File.Exists(testPath)) return testPath;
+        }
+
+        return appData;
     }
 
     private void DeleteStoredFile(string storedFileName)
@@ -971,10 +1009,27 @@ public sealed class LibraryController : ControllerBase
     }
 
     private static LibraryDocumentDto ToDocumentDto(LibraryDocument row, string? attachmentReference = null) => new(
-        row.Id, row.DocumentReference ?? $"Doc-{row.Id}", row.LibraryTypeId, row.LibraryType?.Name ?? string.Empty,
-        row.LibrarySubTypeId, row.LibrarySubType?.Name, row.Title, row.Description,
-        row.OriginalFileName, row.ContentType, row.FileExtension, row.FileSizeBytes, row.IsActive,
-        row.CreatedOnUtc, $"/api/library/documents/{row.Id}/download", attachmentReference);
+        Id: row.Id,
+        DocumentReference: row.DocumentReference ?? $"Doc-{row.Id}",
+        LibraryTypeId: row.LibraryTypeId,
+        LibraryTypeName: row.LibraryType?.Name ?? string.Empty,
+        LibrarySubTypeId: row.LibrarySubTypeId,
+        LibrarySubTypeName: row.LibrarySubType?.Name,
+        Title: row.Title,
+        Description: row.Description,
+        OriginalFileName: row.OriginalFileName,
+        ContentType: row.ContentType,
+        FileExtension: row.FileExtension,
+        FileSizeBytes: row.FileSizeBytes,
+        IsActive: row.IsActive,
+        CreatedOnUtc: row.CreatedOnUtc,
+        DownloadUrl: $"/api/library/documents/{row.Id}/download",
+        AttachmentReference: attachmentReference,
+        StoredFileName: row.StoredFileName,
+        DocPath: row.StoredFileName,
+        Type: row.LibraryType?.Name,
+        DocumentType: row.LibrarySubType?.Name,
+        Remarks: row.Description);
 
     private static LibraryTemplateDto ToTemplateDto(LibraryTemplate row) => new(
         row.Id, row.LibraryTypeId, row.LibraryType?.Name ?? string.Empty, row.LibrarySubTypeId,
@@ -1023,7 +1078,8 @@ public sealed class SaveLibraryDocumentForm
 
 public sealed record LibraryDocumentDto(long Id, string DocumentReference, int LibraryTypeId, string LibraryTypeName,
     int? LibrarySubTypeId, string? LibrarySubTypeName, string Title, string? Description,
-    string OriginalFileName, string ContentType, string FileExtension, long FileSizeBytes, bool IsActive, DateTime CreatedOnUtc, string DownloadUrl, string? AttachmentReference = null);
+    string OriginalFileName, string ContentType, string FileExtension, long FileSizeBytes, bool IsActive, DateTime CreatedOnUtc, string DownloadUrl, string? AttachmentReference = null, string? StoredFileName = null, string? DocPath = null, string? Type = null,
+    string? CategoryName = null, string? AccountName = null, string? DocumentType = null, string? Remarks = null);
 
 public sealed record SaveLibraryTemplateDto(int LibraryTypeId, string Name, string? Description, string Content, bool IsActive = true, int? LibrarySubTypeId = null);
 public sealed record LibraryTemplateDto(long Id, int LibraryTypeId, string LibraryTypeName, int? LibrarySubTypeId,

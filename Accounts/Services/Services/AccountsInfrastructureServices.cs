@@ -174,10 +174,69 @@ public sealed class AccountsFileStorageService(IWebHostEnvironment environment) 
 
     public Task<(Stream Stream, string ContentType, string FileName)?> OpenAccountsFileAsync(string storedPath, CancellationToken ct = default)
     {
-        var absolute = Resolve(storedPath);
-        if (!File.Exists(absolute)) return Task.FromResult<(Stream, string, string)?>(null);
-        var stream = (Stream)File.OpenRead(absolute);
-        return Task.FromResult<(Stream, string, string)?>(new(stream, "application/octet-stream", Path.GetFileName(absolute)));
+        if (string.IsNullOrWhiteSpace(storedPath)) return Task.FromResult<(Stream, string, string)?>(null);
+
+        // 1. Try App_Data
+        try
+        {
+            var absolute = Resolve(storedPath);
+            if (File.Exists(absolute))
+            {
+                var stream = (Stream)File.OpenRead(absolute);
+                return Task.FromResult<(Stream, string, string)?>(new(stream, GetContentType(absolute), Path.GetFileName(absolute)));
+            }
+        }
+        catch
+        {
+            // If storedPath has a custom format outside App_Data (e.g. Photos/...), fallback below
+        }
+
+        // 2. Try wwwroot
+        var wwwroot = environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot");
+        if (!Directory.Exists(wwwroot))
+        {
+            var candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "wwwroot"));
+            if (Directory.Exists(candidate)) wwwroot = candidate;
+        }
+
+        var normalized = storedPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+        var directWwwroot = Path.Combine(wwwroot, normalized);
+        if (File.Exists(directWwwroot))
+        {
+            var stream = (Stream)File.OpenRead(directWwwroot);
+            return Task.FromResult<(Stream, string, string)?>(new(stream, GetContentType(directWwwroot), Path.GetFileName(directWwwroot)));
+        }
+
+        var safeName = Path.GetFileName(storedPath);
+        foreach (var sub in new[] { "Photos", "EmailDocuments", "uploads", "ExcelFiles", "chat-uploads" })
+        {
+            var candidate = Path.Combine(wwwroot, sub, safeName);
+            if (File.Exists(candidate))
+            {
+                var stream = (Stream)File.OpenRead(candidate);
+                return Task.FromResult<(Stream, string, string)?>(new(stream, GetContentType(candidate), safeName));
+            }
+        }
+
+        return Task.FromResult<(Stream, string, string)?>(null);
+    }
+
+    private static string GetContentType(string filePath)
+    {
+        var ext = Path.GetExtension(filePath).ToLowerInvariant();
+        return ext switch
+        {
+            ".pdf" => "application/pdf",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xls" => "application/vnd.ms-excel",
+            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".doc" => "application/msword",
+            _ => "application/octet-stream"
+        };
     }
 
     private string Resolve(string storedPath)
