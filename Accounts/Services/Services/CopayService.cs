@@ -2252,13 +2252,14 @@ public sealed class CopayService(
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".xlsx", ".xls", ".csv", ".pdf", ".png", ".jpg", ".jpeg" };
         if (!allowed.Contains(extension)) throw new InvalidOperationException("Unsupported Copay attachment type.");
         if (file.Length > 20 * 1024 * 1024) throw new InvalidOperationException("Copay attachment cannot exceed 20 MB.");
-        var folder = Path.Combine(environment.ContentRootPath, "App_Data", "accounts", tenantId.ToString(CultureInfo.InvariantCulture), "copay");
+        var webRoot = environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot");
+        var folder = Path.Combine(webRoot, "uploads", "accounts", tenantId.ToString(CultureInfo.InvariantCulture), "copay");
         Directory.CreateDirectory(folder);
         var storedName = $"{Guid.NewGuid():N}{extension}";
         var fullPath = Path.Combine(folder, storedName);
         await using var output = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
         await file.CopyToAsync(output, ct);
-        return Path.Combine("App_Data", "accounts", tenantId.ToString(CultureInfo.InvariantCulture), "copay", storedName).Replace('\\', '/');
+        return Path.Combine("uploads", "accounts", tenantId.ToString(CultureInfo.InvariantCulture), "copay", storedName).Replace('\\', '/');
     }
 
     private static CopayImportRow NewImportRow(CopayImportBatch batch, int tenantId, int rowNumber,

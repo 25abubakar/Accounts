@@ -24,7 +24,8 @@ public sealed class AccountsReportsApiController(
     TenantPermissionService tenantPermissions,
     RbacService rbac,
     IReferenceGeneratorService references,
-    IFileStorageService files) : ControllerBase
+    IFileStorageService files,
+    ILibraryService library) : ControllerBase
 {
     [HttpGet("monthly")]
     public async Task<IActionResult> Monthly(
@@ -83,6 +84,64 @@ public sealed class AccountsReportsApiController(
     {
         if (!await HasActionAsync("/accounts/reports", "VIEW", ct)) return Forbid();
         return Ok(ApiResponse<IReadOnlyList<EntryAttachmentDto>>.Ok(await reports.GetAttachmentsByEntryIdAsync(id, ct)));
+    }
+
+    [HttpGet("entries/{id:long}/attachment")]
+    public async Task<IActionResult> OpenEntryAttachment(long id, CancellationToken ct)
+    {
+        if (!await HasActionAsync("/accounts/reports", "VIEW", ct)) return Forbid();
+        var tenantId = RequiredTenant();
+        var entryPaths = await db.RoznamchaEntries.AsNoTracking()
+            .Where(x => x.Id == id && x.TenantId == tenantId)
+            .Select(x => new { x.Attachment, x.ImagePath })
+            .SingleOrDefaultAsync(ct);
+        if (entryPaths == null)
+            return NotFound(ApiResponse<object?>.Fail("This report entry was not found."));
+
+        var attachment = LooksLikeStoredFilePath(entryPaths.Attachment)
+            ? entryPaths.Attachment
+            : LooksLikeStoredFilePath(entryPaths.ImagePath) ? entryPaths.ImagePath : null;
+        if (string.IsNullOrWhiteSpace(attachment))
+        {
+            attachment = await db.AccountsEntryDocuments.AsNoTracking()
+                .Where(x => x.RoznamchaEntryId == id)
+                .OrderBy(x => x.Id)
+                .Select(x => x.StoredPath)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        if (!string.IsNullOrWhiteSpace(attachment))
+        {
+            var stored = await files.OpenAccountsFileAsync(attachment, ct);
+            if (stored != null)
+                return File(stored.Value.Stream, stored.Value.ContentType, stored.Value.FileName, enableRangeProcessing: true);
+        }
+
+        var libraryDocumentId = await db.RoznamchaLibraryDocuments.AsNoTracking()
+            .Where(x => x.RoznamchaEntryId == id)
+            .OrderBy(x => x.Id)
+            .Select(x => x.LibraryDocumentId)
+            .FirstOrDefaultAsync(ct);
+        if (libraryDocumentId > 0)
+        {
+            var libraryFile = await library.GetDocumentFileAsync(libraryDocumentId, activeOnly: true, assetKind: "Document", ct);
+            if (libraryFile != null && System.IO.File.Exists(libraryFile.Value.Path))
+                return PhysicalFile(libraryFile.Value.Path, libraryFile.Value.ContentType, libraryFile.Value.FileName, enableRangeProcessing: true);
+        }
+
+        return NotFound(ApiResponse<object?>.Fail(
+            string.IsNullOrWhiteSpace(entryPaths.Attachment) && string.IsNullOrWhiteSpace(entryPaths.ImagePath)
+                ? "This report entry has no attachment."
+                : "The attachment file was not found on the server."));
+    }
+
+    private static bool LooksLikeStoredFilePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        return trimmed.Contains('/', StringComparison.Ordinal) ||
+               trimmed.Contains('\\', StringComparison.Ordinal) ||
+               trimmed.Contains('.', StringComparison.Ordinal);
     }
 
     [HttpGet("accounts-by-category")]

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Models;
@@ -101,51 +102,95 @@ public sealed class PayableReceivableService(
     public async Task<RecurringTransactionDto> SettleAsync(int id, string kind, SettleRecurringTransactionRequest request, CancellationToken ct = default)
     {
         kind = NormalizeKind(kind);
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+        await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
         var currentRow = await GetAsync(id, kind, ct) ?? throw new KeyNotFoundException("Recurring entry was not found.");
         if (currentRow.IsInactive) throw new InvalidOperationException("Inactive recurring entry cannot be settled.");
+        if (currentRow.PaidOn.HasValue)
+            throw new InvalidOperationException("This recurring entry is already paid. It cannot be posted twice.");
+        var amount = request.Amount ?? currentRow.Amount;
+        var fromAccountId = request.FromAccountId ?? currentRow.FromAccountId;
+        var toAccountId = request.ToAccountId ?? currentRow.ToAccountId;
+        var categoryId = request.CategoryId ?? currentRow.CategoryId;
+        var toCategoryId = request.ToCategoryId ?? currentRow.ToCategoryId;
+        var currencyId = request.CurrencyId ?? currentRow.CurrencyId;
+        var transactionTypeId = request.TransactionTypeId ?? currentRow.TransactionTypeId ?? (kind == "payable" ? 1 : 2);
+        if (amount <= 0)
+            throw new InvalidOperationException("A positive amount is required before settlement.");
         var settledOn = request.PaidOn ?? DateOnly.FromDateTime(DateTime.UtcNow);
-
-        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var libraryDocumentIds = request.LibraryDocumentIds?.Where(x => x > 0).Distinct().ToList() ?? [];
+        if (libraryDocumentIds.Count == 0 && !string.IsNullOrWhiteSpace(currentRow.Attachment))
+            libraryDocumentIds = await ResolveLibraryIdsFromAttachmentAsync(currentRow.Attachment, ct);
         if (!currentRow.IsNotRoznamcha)
         {
-            if (!currentRow.FromAccountId.HasValue || !currentRow.ToAccountId.HasValue)
+            if (!fromAccountId.HasValue || !toAccountId.HasValue)
                 throw new InvalidOperationException("From and To accounts are required before settlement.");
+            if (fromAccountId == toAccountId)
+                throw new InvalidOperationException("From and To accounts cannot be the same.");
             await roznamcha.CreateAsync(kind == "payable" ? 1 : 2, new SaveRoznamchaEntryRequest
             {
-                CategoryId = currentRow.CategoryId,
-                FromAccountId = currentRow.FromAccountId.Value,
-                ToAccountId = currentRow.ToAccountId.Value,
-                TransactionTypeId = kind == "payable" ? 1 : 2,
+                CategoryId = categoryId,
+                FromAccountId = fromAccountId.Value,
+                ToAccountId = toAccountId.Value,
+                TransactionTypeId = transactionTypeId,
                 TransactionModeId = request.TransactionModeId,
-                CurrencyId = currentRow.CurrencyId,
-                Description = $"Recurring {kind}: {currentRow.ReferenceNo}",
-                Amount = currentRow.Amount,
+                CurrencyId = currencyId,
+                Description = string.IsNullOrWhiteSpace(currentRow.Remarks)
+                    ? $"Recurring {kind}: {currentRow.ReferenceNo}"
+                    : currentRow.Remarks,
+                Amount = amount,
                 TransactionDate = settledOn,
                 Remarks = request.Remarks,
-                IsSettled = true
+                IsFromLibrary = libraryDocumentIds.Count > 0,
+                LibraryDocumentIds = libraryDocumentIds,
+                // Legacy reminder settlement posts the voucher to Roznamcha. Bank
+                // reconciliation is a separate operation and is the only place
+                // that may mark the voucher as bank-settled.
+                IsSettled = false
             }, ct);
         }
 
         if (kind == "payable")
         {
             var row = await db.ReminderPayables.FirstAsync(x => x.Id == id, ct);
+            row.CategoryId = categoryId;
+            row.FromAccountId = fromAccountId;
+            row.ToCategoryId = toCategoryId;
+            row.ToAccountId = toAccountId;
+            row.TransTypeId = transactionTypeId;
+            row.CurrencyId = currencyId;
+            row.Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
             row.LastPaidDate = settledOn;
             row.PaidOn = settledOn;
+            // Attachments belong on the posted roznamcha voucher, not the reminder row.
+            row.Attachment = null;
             row.UpdatedByUserId = current.UserId;
             row.UpdatedOnUtc = DateTime.UtcNow;
         }
         else
         {
             var row = await db.ReminderReceivables.FirstAsync(x => x.Id == id, ct);
+            row.CategoryId = categoryId;
+            row.FromAccountId = fromAccountId;
+            row.ToCategoryId = toCategoryId;
+            row.ToAccountId = toAccountId;
+            row.TransTypeId = transactionTypeId;
+            row.CurrencyId = currencyId;
+            row.Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
             row.LastPaidDate = settledOn;
             row.PaidOn = settledOn;
+            row.Attachment = null;
             row.UpdatedByUserId = current.UserId;
             row.UpdatedOnUtc = DateTime.UtcNow;
         }
         await db.SaveChangesAsync(ct);
-        if (request.GenerateNext) await GenerateNextInternalAsync(id, kind, ct);
+        if (request.GenerateNext && currentRow.DueDate.HasValue && currentRow.FrequencyId.HasValue)
+            await GenerateNextInternalAsync(id, kind, ct);
         await transaction.CommitAsync(ct);
         return await GetAsync(id, kind, ct) ?? throw new InvalidOperationException("Settled recurring entry could not be reloaded.");
+        });
     }
 
     public async Task<RecurringTransactionDto> GenerateNextAsync(int id, string kind, CancellationToken ct = default) =>
@@ -155,15 +200,20 @@ public sealed class PayableReceivableService(
     {
         var source = await GetAsync(id, kind, ct) ?? throw new KeyNotFoundException("Recurring entry was not found.");
         if (!source.DueDate.HasValue) throw new InvalidOperationException("Due date is required to generate the next entry.");
-        var frequency = (source.Frequency ?? string.Empty).Trim().ToUpperInvariant();
-        var months = frequency switch
-        {
-            "MONTHLY" or "PM" => 1,
-            "QUARTERLY" => 3,
-            "YEARLY" or "ANNUALLY" or "PY" => 12,
-            _ => throw new InvalidOperationException("Only monthly, quarterly and yearly frequencies can generate a next entry.")
-        };
+        var months = await ResolveFrequencyMonthsAsync(source, ct);
         var nextDue = source.DueDate.Value.AddMonths(months);
+        var asBilled = source.InvoiceTypeId == 2;
+        var nextAmount = asBilled && source.FrequencyId != 2 ? 0m : source.Amount;
+        var duplicateExists = kind == "payable"
+            ? await db.ReminderPayables.AsNoTracking().AnyAsync(x =>
+                x.Id != id && x.DueDate == nextDue && x.FromAccountId == source.FromAccountId &&
+                x.ToAccountId == source.ToAccountId && x.Amount == nextAmount, ct)
+            : await db.ReminderReceivables.AsNoTracking().AnyAsync(x =>
+                x.Id != id && x.DueDate == nextDue && x.FromAccountId == source.FromAccountId &&
+                x.ToAccountId == source.ToAccountId && x.Amount == nextAmount, ct);
+        if (duplicateExists)
+            throw new InvalidOperationException("The next recurring cycle already exists.");
+
         var created = await CreateAsync(new CreateRecurringTransactionRequest
         {
             Kind = kind,
@@ -176,17 +226,55 @@ public sealed class PayableReceivableService(
             ToCategoryId = source.ToCategoryId,
             ToAccountId = source.ToAccountId,
             FrequencyId = source.FrequencyId,
-            TransactionTypeId = kind == "payable" ? 1 : 2,
+            TransactionTypeId = source.TransactionTypeId ?? (kind == "payable" ? 1 : 2),
             DueDate = nextDue,
             ReminderDays = source.ReminderDays,
-            Amount = source.Amount,
+            Amount = nextAmount,
             CurrencyId = source.CurrencyId,
             StatusId = source.StatusId,
-            Attachment = source.Attachment,
-            Remarks = source.Remarks,
+            LastPaidDate = source.PaidOn ?? source.LastPaidDate,
+            Attachment = null,
+            Remarks = RollPeriodText(source.Remarks, source.DueDate.Value, nextDue),
             IsNotRoznamcha = source.IsNotRoznamcha
         }, ct);
         return created;
+    }
+
+    private async Task<int> ResolveFrequencyMonthsAsync(RecurringTransactionDto source, CancellationToken ct)
+    {
+        var frequencyLabel = (source.Frequency ?? string.Empty).Trim().ToUpperInvariant();
+        if (source.FrequencyId.HasValue)
+        {
+            var frequency = await db.FrequencyTypes.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == source.FrequencyId.Value, ct);
+            if (frequency != null)
+            {
+                var code = (frequency.Code ?? frequency.Name ?? string.Empty).Trim().ToUpperInvariant();
+                if (code is "ONE_TIME" or "ONE TIME" or "ONETIME")
+                    throw new InvalidOperationException("One-time reminders cannot generate the next cycle.");
+                if (code is "PM" or "PD" or "MONTHLY" or "PER MONTH")
+                    return 1;
+                if (code is "PQ" or "QUARTERLY")
+                    return 3;
+                if (code is "PY" or "YEARLY" or "ANNUALLY" or "PER YEAR")
+                    return 12;
+                frequencyLabel = code;
+            }
+        }
+
+        return source.FrequencyId switch
+        {
+            2 or 12 => 1,
+            9 => 3,
+            1 or 10 => 12,
+            _ => frequencyLabel switch
+            {
+                "MONTHLY" or "PER MONTH" or "PM" => 1,
+                "QUARTERLY" or "PQ" => 3,
+                "YEARLY" or "ANNUALLY" or "PER YEAR" or "PY" => 12,
+                _ => throw new InvalidOperationException("Only monthly, quarterly and yearly frequencies can generate the next entry.")
+            }
+        };
     }
 
     private async Task ValidateAsync(CreateRecurringTransactionRequest request, CancellationToken ct)
@@ -209,7 +297,7 @@ public sealed class PayableReceivableService(
             Id = row.Id, Kind = "payable", ReferenceNo = row.Ref, AccountTypeId = row.AccountTypeId,
             TypeId = row.ReminderTypeId, InvoiceTypeId = row.InvoiceTypeId, CategoryId = row.CategoryId,
             FromAccountId = row.FromAccountId, ToCategoryId = row.ToCategoryId, ToAccountId = row.ToAccountId,
-            FrequencyId = row.FrequencyTypeId, Frequency = frequency == null ? null : frequency.Name,
+            FrequencyId = row.FrequencyTypeId, TransactionTypeId = row.TransTypeId, Frequency = frequency == null ? null : frequency.Name,
             DueDate = row.DueDate, LastPaidDate = row.LastPaidDate, PaidOn = row.PaidOn,
             RemindDate = row.RemindDate, ReminderDays = row.RemindDay ?? 0, Amount = row.Amount,
             CurrencyId = row.CurrencyId, StatusId = row.StatusId, Attachment = row.Attachment, Remarks = row.Remarks,
@@ -225,7 +313,7 @@ public sealed class PayableReceivableService(
             Id = row.Id, Kind = "receivable", ReferenceNo = row.Ref, AccountTypeId = row.AccountTypeId,
             TypeId = row.ReminderTypeId, InvoiceTypeId = row.InvoiceTypeId, CategoryId = row.CategoryId,
             FromAccountId = row.FromAccountId, ToCategoryId = row.ToCategoryId, ToAccountId = row.ToAccountId,
-            FrequencyId = row.FrequencyTypeId, Frequency = frequency == null ? null : frequency.Name,
+            FrequencyId = row.FrequencyTypeId, TransactionTypeId = row.TransTypeId, Frequency = frequency == null ? null : frequency.Name,
             DueDate = row.DueDate, LastPaidDate = row.LastPaidDate, PaidOn = row.PaidOn,
             RemindDate = row.RemindDate, ReminderDays = row.RemindDay ?? 0, Amount = row.Amount,
             CurrencyId = row.CurrencyId, StatusId = row.StatusId, Attachment = row.Attachment, Remarks = row.Remarks,
@@ -295,6 +383,112 @@ public sealed class PayableReceivableService(
         throw new InvalidOperationException("Kind must be 'payable' or 'receivable'.");
     }
 
+    private async Task<List<long>> ResolveLibraryIdsFromAttachmentAsync(string attachment, CancellationToken ct)
+    {
+        var tokens = attachment.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var ids = new List<long>();
+        foreach (var token in tokens)
+        {
+            if (token.StartsWith("Doc-", StringComparison.OrdinalIgnoreCase) &&
+                long.TryParse(token.AsSpan(4), out var docId) && docId > 0)
+            {
+                ids.Add(docId);
+                continue;
+            }
+
+            var id = await db.LibraryDocuments.AsNoTracking()
+                .Where(x => x.DocumentReference == token)
+                .Select(x => x.Id)
+                .FirstOrDefaultAsync(ct);
+            if (id > 0) ids.Add(id);
+        }
+
+        return ids.Distinct().ToList();
+    }
+
+    private async Task<string?> BuildAttachmentFromLibraryIdsAsync(IReadOnlyList<long> libraryDocumentIds, CancellationToken ct)
+    {
+        if (libraryDocumentIds.Count == 0) return null;
+        var refs = await db.LibraryDocuments.AsNoTracking()
+            .Where(x => libraryDocumentIds.Contains(x.Id))
+            .OrderBy(x => x.Id)
+            .Select(x => x.DocumentReference ?? ("Doc-" + x.Id))
+            .ToListAsync(ct);
+        var combined = string.Join(", ", refs);
+        return combined.Length <= 500 ? combined : combined[..500];
+    }
+
     private static string? Clean(string? value, int max) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim()[..Math.Min(value.Trim().Length, max)];
+
+    private static string? RollPeriodText(string? value, DateOnly from, DateOnly to)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return value;
+
+        var monthsToAdvance = ((to.Year - from.Year) * 12) + (to.Month - from.Month);
+        if (monthsToAdvance <= 0) monthsToAdvance = 1;
+
+        var rolled = RollLegacyMonthPeriodToken(value, monthsToAdvance);
+        if (!string.Equals(rolled, value, StringComparison.Ordinal))
+            return rolled;
+
+        return value
+            .Replace(from.ToString("MMMM yyyy"), to.ToString("MMMM yyyy"), StringComparison.OrdinalIgnoreCase)
+            .Replace(from.ToString("MMM yyyy"), to.ToString("MMM yyyy"), StringComparison.OrdinalIgnoreCase)
+            .Replace(from.ToString("MMM-yyyy"), to.ToString("MMM-yyyy"), StringComparison.OrdinalIgnoreCase)
+            .Replace(from.ToString("MMM-yy"), to.ToString("MMM-yy"), StringComparison.OrdinalIgnoreCase)
+            .Replace(from.ToString("MMM"), to.ToString("MMM"), StringComparison.OrdinalIgnoreCase)
+            .Replace(from.ToString("yy"), to.ToString("yy"), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Advances legacy reminder period tokens such as "Oct-2026" / "Nov-26" embedded in remarks.
+    /// DueDate may be later than the billed month; rolling must follow the remark text, not DueDate.
+    /// </summary>
+    private static string RollLegacyMonthPeriodToken(string value, int monthsToAdvance)
+    {
+        return System.Text.RegularExpressions.Regex.Replace(
+            value,
+            @"(?<prefix>\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[-/])(?<year>\d{2,4})\b",
+            match =>
+            {
+                var monthToken = match.Groups["prefix"].Value.TrimEnd('-', '/');
+                if (!TryParseMonthAbbreviation(monthToken, out var month))
+                    return match.Value;
+
+                var yearText = match.Groups["year"].Value;
+                var year = yearText.Length == 2
+                    ? 2000 + int.Parse(yearText, CultureInfo.InvariantCulture)
+                    : int.Parse(yearText, CultureInfo.InvariantCulture);
+
+                var periodStart = new DateOnly(year, month, 1).AddMonths(monthsToAdvance);
+                var yearOut = yearText.Length == 2
+                    ? periodStart.ToString("yy", CultureInfo.InvariantCulture)
+                    : periodStart.ToString("yyyy", CultureInfo.InvariantCulture);
+                return $"{periodStart:MMM}-{yearOut}";
+            },
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    }
+
+    private static bool TryParseMonthAbbreviation(ReadOnlySpan<char> token, out int month)
+    {
+        month = 0;
+        var key = token.ToString().ToUpperInvariant();
+        return key switch
+        {
+            "JAN" => (month = 1) > 0,
+            "FEB" => (month = 2) > 0,
+            "MAR" => (month = 3) > 0,
+            "APR" => (month = 4) > 0,
+            "MAY" => (month = 5) > 0,
+            "JUN" => (month = 6) > 0,
+            "JUL" => (month = 7) > 0,
+            "AUG" => (month = 8) > 0,
+            "SEP" => (month = 9) > 0,
+            "OCT" => (month = 10) > 0,
+            "NOV" => (month = 11) > 0,
+            "DEC" => (month = 12) > 0,
+            _ => false
+        };
+    }
 }

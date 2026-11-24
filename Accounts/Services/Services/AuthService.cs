@@ -96,12 +96,13 @@ namespace Accounts.Services.Services
         {
             // Step 1: Resolve the ApplicationUser by username or email
             ApplicationUser? user = null;
+            var loginName = dto.Username.Trim();
 
-            user = await _userManager.FindByNameAsync(dto.Username);
+            user = await _userManager.FindByNameAsync(loginName);
 
-            if (user == null && dto.Username.Contains('@'))
+            if (user == null && loginName.Contains('@'))
             {
-                var normalizedEmail = dto.Username.Trim().ToLowerInvariant();
+                var normalizedEmail = loginName.ToLowerInvariant();
                 var emailMatches = await _db.Users.AsNoTracking()
                     .Where(u => u.Email != null && u.Email.ToLower() == normalizedEmail)
                     .Select(u => u.Id)
@@ -120,6 +121,15 @@ namespace Accounts.Services.Services
                 if (emailMatches.Count == 1)
                     user = await _userManager.FindByIdAsync(emailMatches[0]);
             }
+
+            // Legacy/imported staff registers already contain Person + StaffVacancy
+            // rows and their preserved IdentityUserId, but older imports did not create
+            // the matching AspNetUsers row. Provision that missing Identity account only
+            // when the employee supplies the documented default credential LoginId@.
+            // This keeps imported IDs intact and avoids creating accounts from random
+            // failed login attempts.
+            if (user == null)
+                user = await TryProvisionImportedStaffAsync(loginName, dto.Password);
 
             if (user == null)
             {
@@ -202,6 +212,73 @@ namespace Accounts.Services.Services
                 Success = false,
                 Message = "Invalid username or password."
             });
+        }
+
+        private async Task<ApplicationUser?> TryProvisionImportedStaffAsync(
+            string loginId,
+            string suppliedPassword)
+        {
+            if (string.IsNullOrWhiteSpace(loginId) ||
+                !string.Equals(suppliedPassword, $"{loginId}@", StringComparison.Ordinal))
+                return null;
+
+            var normalizedLogin = loginId.ToUpperInvariant();
+            var candidates = await (
+                from person in _db.Persons.IgnoreQueryFilters().AsNoTracking()
+                join staff in _db.StaffVacancies.IgnoreQueryFilters().AsNoTracking()
+                    on person.PersonId equals staff.PersonId
+                join tenant in _db.Tenants.IgnoreQueryFilters().AsNoTracking()
+                    on person.TenantId equals tenant.Id
+                where person.IsActive && tenant.IsActive && staff.LoginId != null &&
+                      staff.LoginId.ToUpper() == normalizedLogin &&
+                      staff.TenantId == person.TenantId
+                select new
+                {
+                    person.IdentityUserId,
+                    person.TenantId,
+                    Email = person.PersonalEmail,
+                    LoginId = staff.LoginId!
+                })
+                .Take(2)
+                .ToListAsync();
+
+            // Identity usernames are global. Never guess when imported data contains
+            // duplicate login IDs across tenants.
+            if (candidates.Count != 1) return null;
+            var candidate = candidates[0];
+            if (string.IsNullOrWhiteSpace(candidate.IdentityUserId)) return null;
+
+            var existingById = await _userManager.FindByIdAsync(candidate.IdentityUserId);
+            if (existingById != null)
+                return string.Equals(existingById.UserName, candidate.LoginId, StringComparison.OrdinalIgnoreCase)
+                    ? existingById
+                    : null;
+
+            // Recheck after the candidate query so concurrent first-login requests
+            // converge on the same Identity row instead of creating two accounts.
+            var existingByName = await _userManager.FindByNameAsync(candidate.LoginId);
+            if (existingByName != null) return existingByName;
+
+            var identityUser = new ApplicationUser
+            {
+                Id = candidate.IdentityUserId,
+                UserName = candidate.LoginId,
+                Email = string.IsNullOrWhiteSpace(candidate.Email) ? null : candidate.Email.Trim(),
+                EmailConfirmed = !string.IsNullOrWhiteSpace(candidate.Email),
+                TenantId = candidate.TenantId,
+                IsSuperAdmin = false,
+                IsTenantAdmin = false,
+            };
+            var create = await _userManager.CreateAsync(identityUser, $"{candidate.LoginId}@");
+            if (!create.Succeeded)
+            {
+                // A simultaneous request may have won the unique username/id race.
+                return await _userManager.FindByNameAsync(candidate.LoginId);
+            }
+
+            await StampTenantClaimsAsync(identityUser);
+            _scopeAccess.InvalidateUser(identityUser.Id);
+            return identityUser;
         }
 
         // ── Logout ────────────────────────────────────────────────────────────

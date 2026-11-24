@@ -37,6 +37,7 @@ public sealed class LibraryController : ControllerBase
     private readonly TenantPermissionService _tenantPermissions;
     private readonly RbacService _rbac;
     private readonly IWebHostEnvironment _environment;
+    private readonly IConfiguration _configuration;
     private readonly ILibraryService _library;
     private readonly ILogger<LibraryController> _logger;
 
@@ -47,6 +48,7 @@ public sealed class LibraryController : ControllerBase
         RbacService rbac,
         ILibraryService library,
         IWebHostEnvironment environment,
+        IConfiguration configuration,
         ILogger<LibraryController> logger)
     {
         _db = db;
@@ -55,6 +57,7 @@ public sealed class LibraryController : ControllerBase
         _rbac = rbac;
         _library = library;
         _environment = environment;
+        _configuration = configuration;
         _logger = logger;
     }
 
@@ -388,7 +391,7 @@ public sealed class LibraryController : ControllerBase
         }
         catch
         {
-            DeleteStoredFile(storedFileName);
+            await DeleteStoredFileAsync(storedFileName, null, null, ct);
             throw;
         }
     }
@@ -423,7 +426,7 @@ public sealed class LibraryController : ControllerBase
             row.IsActive = form.IsActive;
             row.UpdatedOnUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
-            if (newStoredFileName != null) DeleteStoredFile(previousStoredFileName);
+            if (newStoredFileName != null) await DeleteStoredFileAsync(previousStoredFileName, null, null, ct);
             row.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibraryTypeId, ct);
             row.LibrarySubType = row.LibrarySubTypeId.HasValue
                 ? await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibrarySubTypeId, ct)
@@ -432,7 +435,7 @@ public sealed class LibraryController : ControllerBase
         }
         catch
         {
-            if (newStoredFileName != null) DeleteStoredFile(newStoredFileName);
+            if (newStoredFileName != null) await DeleteStoredFileAsync(newStoredFileName, null, null, ct);
             throw;
         }
     }
@@ -441,14 +444,16 @@ public sealed class LibraryController : ControllerBase
     public async Task<IActionResult> DownloadDocument(long id, CancellationToken ct)
     {
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "VIEW", ct)) return Forbid();
-        var file = await _library.GetDocumentFileAsync(id, activeOnly: true, ct);
-        if (file == null) return NotFound(new { message = "Library document not found." });
-        var path = file.Value.Path;
-        if (!System.IO.File.Exists(path))
+        var exists = await _db.LibraryDocuments.AsNoTracking().AnyAsync(
+            x => x.Id == id && x.TenantId == _tenant.RequiredTenantId && x.AssetKind == DocumentKind && x.IsActive, ct);
+        if (!exists) return NotFound(new { message = "Library document not found." });
+        var file = await _library.GetDocumentFileAsync(id, activeOnly: true, DocumentKind, ct);
+        if (file == null || !System.IO.File.Exists(file.Value.Path))
         {
-            _logger.LogWarning("Library file {DocumentId} is missing from {Path}.", id, path);
+            _logger.LogWarning("Library file {DocumentId} could not be resolved on disk.", id);
             return NotFound(new { message = "The stored file is unavailable. Please contact an administrator." });
         }
+        var path = file.Value.Path;
         return PhysicalFile(path, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
     }
 
@@ -463,7 +468,7 @@ public sealed class LibraryController : ControllerBase
         var storedFileName = row.StoredFileName;
         _db.LibraryDocuments.Remove(row);
         await _db.SaveChangesAsync(ct);
-        DeleteStoredFile(storedFileName);
+        await DeleteStoredFileAsync(storedFileName, row.OriginalFileName, row.CreatedOnUtc, ct);
         return Ok(new { message = "Library document deleted successfully." });
     }
 
@@ -589,7 +594,7 @@ public sealed class LibraryController : ControllerBase
         }
         catch
         {
-            DeleteStoredFile(storedFileName);
+            await DeleteStoredFileAsync(storedFileName, null, null, ct);
             throw;
         }
     }
@@ -623,7 +628,7 @@ public sealed class LibraryController : ControllerBase
             row.IsActive = form.IsActive;
             row.UpdatedOnUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
-            if (newStoredFileName != null) DeleteStoredFile(previousStoredFileName);
+            if (newStoredFileName != null) await DeleteStoredFileAsync(previousStoredFileName, null, null, ct);
             row.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibraryTypeId, ct);
             row.LibrarySubType = row.LibrarySubTypeId.HasValue
                 ? await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibrarySubTypeId, ct)
@@ -632,7 +637,7 @@ public sealed class LibraryController : ControllerBase
         }
         catch
         {
-            if (newStoredFileName != null) DeleteStoredFile(newStoredFileName);
+            if (newStoredFileName != null) await DeleteStoredFileAsync(newStoredFileName, null, null, ct);
             throw;
         }
     }
@@ -641,22 +646,20 @@ public sealed class LibraryController : ControllerBase
     public async Task<IActionResult> GetPictureContent(long id, CancellationToken ct)
     {
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "VIEW", ct)) return Forbid();
-        var row = await _db.LibraryDocuments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.AssetKind == PictureKind, ct);
-        if (row == null) return NotFound(new { message = "Library picture not found." });
-        var path = GetStoredPath(row.StoredFileName);
-        if (!System.IO.File.Exists(path)) return NotFound(new { message = "The stored picture is unavailable." });
-        return PhysicalFile(path, row.ContentType, enableRangeProcessing: true);
+        var file = await _library.GetDocumentFileAsync(id, activeOnly: true, PictureKind, ct);
+        if (file == null || !System.IO.File.Exists(file.Value.Path))
+            return NotFound(new { message = "The stored picture is unavailable." });
+        return PhysicalFile(file.Value.Path, file.Value.ContentType, enableRangeProcessing: true);
     }
 
     [HttpGet("pictures/{id:long}/download")]
     public async Task<IActionResult> DownloadPicture(long id, CancellationToken ct)
     {
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "VIEW", ct)) return Forbid();
-        var row = await _db.LibraryDocuments.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.AssetKind == PictureKind, ct);
-        if (row == null) return NotFound(new { message = "Library picture not found." });
-        var path = GetStoredPath(row.StoredFileName);
-        if (!System.IO.File.Exists(path)) return NotFound(new { message = "The stored picture is unavailable." });
-        return PhysicalFile(path, row.ContentType, row.OriginalFileName, enableRangeProcessing: true);
+        var file = await _library.GetDocumentFileAsync(id, activeOnly: true, PictureKind, ct);
+        if (file == null || !System.IO.File.Exists(file.Value.Path))
+            return NotFound(new { message = "The stored picture is unavailable." });
+        return PhysicalFile(file.Value.Path, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
     }
 
     [HttpDelete("pictures/{id:long}")]
@@ -668,7 +671,7 @@ public sealed class LibraryController : ControllerBase
         var storedFileName = row.StoredFileName;
         _db.LibraryDocuments.Remove(row);
         await _db.SaveChangesAsync(ct);
-        DeleteStoredFile(storedFileName);
+        await DeleteStoredFileAsync(storedFileName, row.OriginalFileName, row.CreatedOnUtc, ct);
         return Ok(new { message = "Library picture deleted successfully." });
     }
 
@@ -846,11 +849,13 @@ public sealed class LibraryController : ControllerBase
     {
         var extension = SafeExtension(file.FileName);
         var storedFileName = $"{Guid.NewGuid():N}{extension}";
-        var path = GetStoredPath(storedFileName);
+        var relativePath = Path.Combine(
+            "uploads", "library", _tenant.RequiredTenantId.ToString(), storedFileName);
+        var path = Path.Combine(GetWebRootPath(), relativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
         await file.CopyToAsync(stream, ct);
-        return storedFileName;
+        return relativePath.Replace('\\', '/');
     }
 
     private static string SafeExtension(string fileName)
@@ -859,41 +864,27 @@ public sealed class LibraryController : ControllerBase
         return extension.Length <= 20 ? extension : string.Empty;
     }
 
-    private string GetStoredPath(string storedFileName)
+    private string GetWebRootPath()
     {
-        if (!_tenant.TenantId.HasValue) throw new InvalidOperationException("A tenant context is required for library storage.");
-        var safeName = Path.GetFileName(storedFileName);
-        if (!string.Equals(safeName, storedFileName, StringComparison.Ordinal))
-            throw new InvalidOperationException("Invalid stored library file name.");
-
-        var appData = Path.Combine(_environment.ContentRootPath, "App_Data", "library", _tenant.RequiredTenantId.ToString(), safeName);
-        if (System.IO.File.Exists(appData)) return appData;
-
-        var appDataGlobal = Path.Combine(_environment.ContentRootPath, "App_Data", "library", safeName);
-        if (System.IO.File.Exists(appDataGlobal)) return appDataGlobal;
-
         var wwwroot = _environment.WebRootPath ?? Path.Combine(_environment.ContentRootPath, "wwwroot");
         if (!Directory.Exists(wwwroot))
         {
             var candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "wwwroot"));
             if (Directory.Exists(candidate)) wwwroot = candidate;
         }
-
-        foreach (var sub in new[] { "Photos", "EmailDocuments", "uploads", "ExcelFiles", "" })
-        {
-            var testPath = string.IsNullOrEmpty(sub) ? Path.Combine(wwwroot, safeName) : Path.Combine(wwwroot, sub, safeName);
-            if (System.IO.File.Exists(testPath)) return testPath;
-        }
-
-        return appData;
+        Directory.CreateDirectory(wwwroot);
+        return Path.GetFullPath(wwwroot);
     }
 
-    private void DeleteStoredFile(string storedFileName)
+    private async Task DeleteStoredFileAsync(
+        string storedFileName, string? originalFileName, DateTime? createdOnUtc, CancellationToken ct)
     {
         try
         {
-            var path = GetStoredPath(storedFileName);
-            if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+            var file = await _library.ResolveStoredFileAsync(
+                storedFileName, originalFileName, contentType: null, createdOnUtc, ct);
+            if (file != null && System.IO.File.Exists(file.Value.Path))
+                System.IO.File.Delete(file.Value.Path);
         }
         catch (Exception exception)
         {

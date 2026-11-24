@@ -935,24 +935,75 @@ namespace Accounts.Services.Services
 
         private async Task<string> GenerateLoginIdAsync(OrganizationTree companyNode)
         {
-            // Always derive prefix from company name initials (first letter of each word)
+            // Company prefix + monotonic numeric suffix (LT10293 -> LT10294), scoped per tenant for staff
+            // but Identity usernames are global so both StaffVacancy and AspNetUsers must be considered.
+            const int minSeq = 10001;
             var prefix = GetCompanyInitials(companyNode);
+            var tenantId = _tenantService.RequiredTenantId;
+            var maxSeq = 10_000;
 
-            // We start looking for sequences starting at 10001
-            int seq = 10001;
+            var staffLoginIds = await _db.StaffVacancies.AsNoTracking()
+                .Where(sv => sv.TenantId == tenantId && sv.LoginId != null)
+                .Select(sv => sv.LoginId!)
+                .ToListAsync();
+
+            var identityNames = await _db.Users.AsNoTracking()
+                .Where(u => u.UserName != null && EF.Functions.Like(u.UserName, prefix + "%"))
+                .Select(u => u.UserName!)
+                .ToListAsync();
+
+            // Staff numbers are per-tenant (SA10018 + legacy outliers); Identity usernames are global (LT10294).
+            foreach (var staffLogin in staffLoginIds)
+            {
+                if (TryParseStaffNumericSuffix(staffLogin, out var numeric) && numeric > maxSeq)
+                    maxSeq = numeric;
+            }
+
+            foreach (var userName in identityNames)
+            {
+                if (TryParseLoginSequence(prefix, userName, out var numeric) && numeric > maxSeq)
+                    maxSeq = numeric;
+            }
+
+            var seq = Math.Max(maxSeq + 1, minSeq);
             string loginId;
-
-            // Loop until we find a LoginId that does NOT exist in the Identity (AspNetUsers) table.
-            // This perfectly prevents the "Username is already taken" error.
             do
             {
                 loginId = $"{prefix}{seq}";
                 seq++;
             }
-            // We check _userManager instead of _db.Persons because AspNetUsers enforces the uniqueness
             while (await _userManager.FindByNameAsync(loginId) != null);
 
             return loginId;
+        }
+
+        /// <summary>Last numeric segment for tenant staff logins (SA10018, LT10293, SAA10002).</summary>
+        private static bool TryParseStaffNumericSuffix(string loginId, out int sequence)
+        {
+            sequence = 0;
+            if (string.IsNullOrWhiteSpace(loginId)) return false;
+            var trimmed = loginId.Trim();
+            var digitStart = trimmed.Length;
+            while (digitStart > 0 && char.IsDigit(trimmed[digitStart - 1]))
+                digitStart--;
+            if (digitStart == trimmed.Length || digitStart == 0) return false;
+            if (!trimmed[..digitStart].All(ch => char.IsLetter(ch))) return false;
+            var suffix = trimmed[digitStart..];
+            return int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out sequence)
+                   && sequence > 0;
+        }
+
+        /// <summary>Matches LoginId values like LT10294 when prefix is LT; ignores emails and other formats.</summary>
+        private static bool TryParseLoginSequence(string prefix, string loginId, out int sequence)
+        {
+            sequence = 0;
+            if (string.IsNullOrWhiteSpace(loginId)) return false;
+            if (!loginId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+
+            var suffix = loginId[prefix.Length..];
+            return int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out sequence)
+                   && sequence > 0
+                   && suffix == sequence.ToString(CultureInfo.InvariantCulture);
         }
 
         /// <summary>

@@ -30,12 +30,14 @@ public sealed class ReminderPayableListRow
     public DateOnly? LastPaidDate { get; set; }
     public DateOnly? PaidOn { get; set; }
     public decimal Amount { get; set; }
+    public int? CurrencyId { get; set; }
     public int? FrequencyTypeId { get; set; }
     public string? Frequency { get; set; }
     public string? InvoiceType { get; set; }
     public int? TransTypeId { get; set; }
     public string? TransactionType { get; set; }
     public string? Remarks { get; set; }
+    public string? Attachment { get; set; }
     public bool IsActive { get; set; }
     public bool InAlertRoznamcha { get; set; }
 }

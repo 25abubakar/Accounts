@@ -42,6 +42,7 @@ namespace Accounts.Data
         public DbSet<LibraryCategory>          LibraryCategories        => Set<LibraryCategory>();
         public DbSet<LibraryType>              LibraryTypes             => Set<LibraryType>();
         public DbSet<LibraryDocument>          LibraryDocuments         => Set<LibraryDocument>();
+        public DbSet<LegacyTblDocument>        LegacyTblDocuments       => Set<LegacyTblDocument>();
         public DbSet<LibraryTemplate>          LibraryTemplates         => Set<LibraryTemplate>();
         public DbSet<LibraryHardCopyLocation>  LibraryHardCopyLocations => Set<LibraryHardCopyLocation>();
         public DbSet<RoznamchaLibraryDocument> RoznamchaLibraryDocuments => Set<RoznamchaLibraryDocument>();

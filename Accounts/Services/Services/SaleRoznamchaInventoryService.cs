@@ -492,8 +492,11 @@ public sealed class SaleRoznamchaInventoryService(
 
         var directory = PurchaseAttachmentDirectory(purchaseId);
         Directory.CreateDirectory(directory);
-        var storedName = $"{Guid.NewGuid():N}{extension}";
-        var fullPath = Path.Combine(directory, storedName);
+        var fileName = $"{Guid.NewGuid():N}{extension}";
+        var storedName = Path.Combine("uploads", "sale-roznamcha-purchases",
+            current.TenantId.ToString(CultureInfo.InvariantCulture),
+            purchaseId.ToString(CultureInfo.InvariantCulture), fileName).Replace('\\', '/');
+        var fullPath = Path.Combine(directory, fileName);
         var oldStoredName = receipt.AttachmentStoredName;
 
         try
@@ -704,15 +707,32 @@ public sealed class SaleRoznamchaInventoryService(
     }
 
     private string PurchaseAttachmentDirectory(long purchaseId) =>
-        Path.Combine(environment.ContentRootPath, "App_Data", "sale-roznamcha-purchase-attachments", current.TenantId.ToString(CultureInfo.InvariantCulture), purchaseId.ToString(CultureInfo.InvariantCulture));
+        Path.Combine(environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot"),
+            "uploads", "sale-roznamcha-purchases",
+            current.TenantId.ToString(CultureInfo.InvariantCulture),
+            purchaseId.ToString(CultureInfo.InvariantCulture));
 
     private string ResolvePurchaseAttachmentPath(long purchaseId, string storedName)
     {
-        var directory = Path.GetFullPath(PurchaseAttachmentDirectory(purchaseId));
-        var fullPath = Path.GetFullPath(Path.Combine(directory, Path.GetFileName(storedName)));
-        if (!fullPath.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        var normalized = storedName.Replace('\\', '/').TrimStart('/');
+        if (normalized.StartsWith("uploads/", StringComparison.OrdinalIgnoreCase))
+        {
+            var webRoot = Path.GetFullPath(environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot"));
+            var fullPath = Path.GetFullPath(Path.Combine(webRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
+            if (!fullPath.StartsWith(webRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The attachment path is invalid.");
+            return fullPath;
+        }
+
+        // Backward compatibility for attachments created before wwwroot storage.
+        var legacyDirectory = Path.GetFullPath(Path.Combine(environment.ContentRootPath,
+            "App_Data", "sale-roznamcha-purchase-attachments",
+            current.TenantId.ToString(CultureInfo.InvariantCulture),
+            purchaseId.ToString(CultureInfo.InvariantCulture)));
+        var legacyPath = Path.GetFullPath(Path.Combine(legacyDirectory, Path.GetFileName(normalized)));
+        if (!legacyPath.StartsWith(legacyDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The attachment path is invalid.");
-        return fullPath;
+        return legacyPath;
     }
 
     private static List<ImportedPurchase> ParsePurchaseRows(DataTable table)

@@ -380,6 +380,9 @@ public sealed class SaleRoznamchaInvoiceLineRow
 public sealed class SaleRoznamchaInvoiceRow
 {
     public long Id { get; set; }
+    public string RowKey { get; set; } = string.Empty;
+    public string SourceType { get; set; } = "DAILY_SALE";
+    public bool IsPaymentRoznamcha { get; set; }
     public string ReceiptNumber { get; set; } = string.Empty;
     public string? OrderId { get; set; }
     public int SaleStatusId { get; set; }

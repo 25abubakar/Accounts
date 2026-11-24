@@ -15,7 +15,8 @@ public sealed class RoznamchaService(
     ApplicationDbContext db,
     ICurrentUserService current,
     IReferenceGeneratorService references,
-    IFileStorageService files) : IRoznamchaService
+    IFileStorageService files,
+    ILibraryService library) : IRoznamchaService
 {
     public async Task<PaymentRozExcelImportResult> ImportPaymentsAsync(IFormFile excelFile, CancellationToken ct = default)
     {
@@ -827,28 +828,35 @@ public sealed class RoznamchaService(
     {
         var entry = await db.RoznamchaEntries.AsNoTracking()
             .Where(x => x.Id == id)
-            .Select(x => new { x.Id, x.Ref, x.Attachment, x.CreatedOnUtc })
+            .Select(x => new { x.Id, x.Ref, x.Attachment, x.ImagePath, x.CreatedOnUtc })
             .FirstOrDefaultAsync(ct);
         if (entry == null)
             throw new KeyNotFoundException("Transaction was not found.");
 
-        var rows = await db.AccountsEntryDocuments.AsNoTracking().Where(x => x.RoznamchaEntryId == id)
+        var documentRows = await db.AccountsEntryDocuments.AsNoTracking().Where(x => x.RoznamchaEntryId == id)
             .OrderByDescending(x => x.UploadedOnUtc)
-            .Select(x => new EntryAttachmentDto
-            {
-                Id = x.Id, EntryId = x.RoznamchaEntryId, FileName = x.FileName,
-                ContentType = x.ContentType, FileSizeBytes = x.FileSizeBytes, UploadedOnUtc = x.UploadedOnUtc,
-                DocumentReference = x.DocumentReference, Remarks = x.Remarks
-            }).ToListAsync(ct);
+            .Select(x => new { x.Id, x.RoznamchaEntryId, x.FileName, x.StoredPath, x.ContentType, x.FileSizeBytes, x.UploadedOnUtc, x.DocumentReference, x.Remarks })
+            .ToListAsync(ct);
 
-        if (!string.IsNullOrWhiteSpace(entry.Attachment) && !rows.Any(r => string.Equals(r.FileName, entry.Attachment, StringComparison.OrdinalIgnoreCase)))
+        var rows = documentRows.Select(x => new EntryAttachmentDto
+        {
+            Id = x.Id, EntryId = x.RoznamchaEntryId, FileName = x.FileName,
+            ContentType = x.ContentType, FileSizeBytes = x.FileSizeBytes, UploadedOnUtc = x.UploadedOnUtc,
+            DocumentReference = x.DocumentReference, Remarks = x.Remarks
+        }).ToList();
+
+        var legacyPath = FirstUncoveredLegacyStoragePath(
+            entry.Attachment,
+            entry.ImagePath,
+            documentRows.Select(d => d.StoredPath).ToList());
+        if (legacyPath != null)
         {
             rows.Insert(0, new EntryAttachmentDto
             {
                 Id = -entry.Id,
                 EntryId = entry.Id,
-                FileName = entry.Attachment,
-                ContentType = GetAttachmentMimeType(entry.Attachment),
+                FileName = legacyPath,
+                ContentType = GetAttachmentMimeType(legacyPath),
                 FileSizeBytes = 0,
                 UploadedOnUtc = entry.CreatedOnUtc,
                 DocumentReference = entry.Ref,
@@ -872,32 +880,34 @@ public sealed class RoznamchaService(
     public async Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentAsync(long attachmentId, CancellationToken ct = default)
     {
         if (attachmentId < 0)
-        {
-            var entryId = -attachmentId;
-            var entry = await db.RoznamchaEntries.AsNoTracking().FirstOrDefaultAsync(x => x.Id == entryId, ct);
-            if (entry == null || string.IsNullOrWhiteSpace(entry.Attachment)) return null;
-            var stored = await files.OpenAccountsFileAsync(entry.Attachment, ct);
-            return stored == null ? null : (stored.Value.Stream, GetAttachmentMimeType(entry.Attachment), entry.Attachment);
-        }
+            return await OpenLegacyEntryFileForEntryIdAsync(-attachmentId, requireTenantMatch: false, ct);
 
         var row = await db.AccountsEntryDocuments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == attachmentId, ct);
         if (row != null)
         {
-            var stored = await files.OpenAccountsFileAsync(row.StoredPath, ct);
-            if (stored != null)
-                return (stored.Value.Stream, row.ContentType ?? stored.Value.ContentType, row.FileName);
+            var opened = await TryOpenStoredPathAsync(row.StoredPath, row.UploadedOnUtc, ct);
+            if (opened != null)
+                return (opened.Value.Stream, row.ContentType ?? opened.Value.ContentType, row.FileName);
         }
 
         var directEntry = await db.RoznamchaEntries.AsNoTracking().FirstOrDefaultAsync(x => x.Id == attachmentId, ct);
         if (directEntry != null && !string.IsNullOrWhiteSpace(directEntry.Attachment))
         {
-            var stored = await files.OpenAccountsFileAsync(directEntry.Attachment, ct);
-            if (stored != null)
-                return (stored.Value.Stream, GetAttachmentMimeType(directEntry.Attachment), directEntry.Attachment);
+            var opened = await TryOpenStoredPathAsync(directEntry.Attachment, directEntry.CreatedOnUtc, ct);
+            if (opened != null)
+                return (opened.Value.Stream, GetAttachmentMimeType(directEntry.Attachment), directEntry.Attachment);
         }
 
         return null;
     }
+
+    private static bool StoragePathsEquivalent(string? left, string? right) =>
+        !string.IsNullOrWhiteSpace(left)
+        && !string.IsNullOrWhiteSpace(right)
+        && string.Equals(NormalizeStoragePath(left), NormalizeStoragePath(right), StringComparison.OrdinalIgnoreCase);
+
+    private static string NormalizeStoragePath(string path) =>
+        path.Replace('\\', '/').Trim().TrimStart('/');
 
     private static string GetAttachmentMimeType(string fileName)
     {
@@ -981,7 +991,7 @@ public sealed class RoznamchaService(
                 .Select(x => x.LibraryDocumentId).ToListAsync(ct);
             foreach (var documentId in requested.Except(existing))
                 db.RoznamchaLibraryDocuments.Add(NewLibraryLink(id, documentId));
-            entry.IsFromLibrary = existing.Count > 0 || requested.Length > 0 || !string.IsNullOrWhiteSpace(entry.LibRef);
+            await SyncEntryLibraryMetadataAsync(entry, ct);
             await db.SaveChangesAsync(ct);
         }, ct);
         return await LinkedLibraryDocumentsQuery(id).ToListAsync(ct);
@@ -997,9 +1007,7 @@ public sealed class RoznamchaService(
         await ExecuteInTransactionAsync(async () =>
         {
             db.RoznamchaLibraryDocuments.Remove(link);
-            entry.IsFromLibrary = await db.RoznamchaLibraryDocuments.AnyAsync(
-                    x => x.RoznamchaEntryId == id && x.LibraryDocumentId != documentId, ct)
-                || !string.IsNullOrWhiteSpace(entry.LibRef);
+            await SyncEntryLibraryMetadataAsync(entry, ct);
             await db.SaveChangesAsync(ct);
         }, ct);
     }
@@ -1007,6 +1015,12 @@ public sealed class RoznamchaService(
     private Task ExecuteInTransactionAsync(Func<Task> work, CancellationToken ct)
     {
         if (!db.Database.IsRelational())
+            return work();
+
+        // A caller such as payable/receivable settlement may already own the
+        // transaction. Reuse it so the reminder update and journal voucher
+        // either commit together or roll back together.
+        if (db.Database.CurrentTransaction != null)
             return work();
 
         return db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
@@ -1076,7 +1090,46 @@ public sealed class RoznamchaService(
         db.RoznamchaLibraryDocuments.RemoveRange(existing.Where(x => !requested.Contains(x.LibraryDocumentId)));
         foreach (var documentId in requested.Except(existing.Select(x => x.LibraryDocumentId)))
             db.RoznamchaLibraryDocuments.Add(NewLibraryLink(entry.Id, documentId));
-        entry.IsFromLibrary = requested.Count > 0 || !string.IsNullOrWhiteSpace(entry.LibRef);
+        await SyncEntryLibraryMetadataAsync(entry, ct);
+    }
+
+    private async Task SyncEntryLibraryMetadataAsync(RoznamchaEntry entry, CancellationToken ct)
+    {
+        var documentIds = await db.RoznamchaLibraryDocuments.AsNoTracking()
+            .Where(x => x.RoznamchaEntryId == entry.Id)
+            .OrderBy(x => x.Id)
+            .Select(x => x.LibraryDocumentId)
+            .ToListAsync(ct);
+        if (documentIds.Count == 0)
+        {
+            entry.LibRef = null;
+            entry.IsFromLibrary = false;
+            return;
+        }
+
+        var documents = await db.LibraryDocuments
+            .Where(x => x.TenantId == current.TenantId && documentIds.Contains(x.Id))
+            .ToListAsync(ct);
+        documents = documentIds
+            .Select(id => documents.FirstOrDefault(x => x.Id == id))
+            .Where(x => x != null)
+            .Cast<LibraryDocument>()
+            .ToList();
+
+        var references = documents.Select(doc =>
+            string.IsNullOrWhiteSpace(doc.DocumentReference) ? $"Doc-{doc.Id}" : doc.DocumentReference.Trim());
+        entry.LibRef = Clean(string.Join(", ", references), 80);
+        entry.IsFromLibrary = true;
+
+        var voucherDescription = Clean(entry.Descriptions, 2000);
+        if (string.IsNullOrWhiteSpace(voucherDescription)) return;
+
+        foreach (var document in documents)
+        {
+            if (!string.IsNullOrWhiteSpace(document.Description)) continue;
+            document.Description = Clean(voucherDescription, 1000);
+            document.UpdatedOnUtc = DateTime.UtcNow;
+        }
     }
 
     private RoznamchaLibraryDocument NewLibraryLink(long entryId, long documentId) => new()
@@ -1808,6 +1861,182 @@ public sealed class RoznamchaService(
     private static void EnsureEntryType(int entryTypeId)
     {
         if (entryTypeId is not (1 or 2)) throw new InvalidOperationException("Entry type must be Payment (1) or Receipt (2).");
+    }
+
+    public async Task UpdateRozGridInlineAsync(long id, UpdateRozGridInlineRequest request, CancellationToken ct = default)
+    {
+        var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(
+            x => x.Id == id && x.TenantId == current.TenantId && !x.IsDeleted, ct)
+            ?? throw new KeyNotFoundException("Transaction was not found.");
+        if (entry.IsLocked)
+            throw new InvalidOperationException("This transaction is locked and cannot be edited.");
+
+        if (request.Description != null)
+            entry.Descriptions = Clean(request.Description, 2000);
+        if (request.Remarks != null)
+            entry.Remarks = Clean(request.Remarks, 2000);
+
+        entry.UpdatedOnUtc = DateTime.UtcNow;
+        entry.UpdatedByUserId = current.UserId;
+        await db.SaveChangesAsync(ct);
+    }
+
+    public Task<(Stream Stream, string ContentType, string FileName)?> OpenLegacyEntryFileAsync(long id, CancellationToken ct = default) =>
+        OpenLegacyEntryFileForEntryIdAsync(id, requireTenantMatch: true, ct);
+
+    private async Task<(Stream Stream, string ContentType, string FileName)?> OpenLegacyEntryFileForEntryIdAsync(
+        long id, bool requireTenantMatch, CancellationToken ct)
+    {
+        var query = db.RoznamchaEntries.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted);
+        if (requireTenantMatch)
+            query = query.Where(x => x.TenantId == current.TenantId);
+        var entry = await query.FirstOrDefaultAsync(ct);
+        if (entry == null) return null;
+
+        foreach (var candidate in LegacyStorageCandidates(entry.Attachment, entry.ImagePath))
+        {
+            var opened = await TryOpenStoredPathAsync(candidate, entry.CreatedOnUtc, ct);
+            if (opened != null) return opened;
+        }
+
+        var documentRows = await db.AccountsEntryDocuments.AsNoTracking()
+            .Where(x => x.RoznamchaEntryId == id)
+            .OrderBy(x => x.Id)
+            .Select(x => new { x.StoredPath, x.UploadedOnUtc })
+            .ToListAsync(ct);
+        foreach (var document in documentRows)
+        {
+            var opened = await TryOpenStoredPathAsync(document.StoredPath, document.UploadedOnUtc, ct);
+            if (opened != null) return opened;
+        }
+
+        var libraryDocumentIds = await db.RoznamchaLibraryDocuments.AsNoTracking()
+            .Where(x => x.RoznamchaEntryId == id)
+            .OrderBy(x => x.Id)
+            .Select(x => x.LibraryDocumentId)
+            .ToListAsync(ct);
+        foreach (var libraryDocumentId in libraryDocumentIds)
+        {
+            if (libraryDocumentId <= 0) continue;
+            var libraryFile = await library.GetDocumentFileAsync(libraryDocumentId, activeOnly: true, assetKind: "Document", ct);
+            if (libraryFile == null || !System.IO.File.Exists(libraryFile.Value.Path)) continue;
+            var stream = OpenReadStream(libraryFile.Value.Path);
+            return (stream, libraryFile.Value.ContentType, libraryFile.Value.FileName);
+        }
+
+        var unmatchedNames = LegacyStorageCandidates(entry.Attachment, entry.ImagePath)
+            .Select(candidate => Path.GetFileName(NormalizeStoragePath(candidate)))
+            .Concat(documentRows.Select(d => Path.GetFileName(NormalizeStoragePath(d.StoredPath ?? string.Empty))))
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var fileName in unmatchedNames)
+        {
+            var opened = await TryOpenViaLibraryCatalogAsync(fileName, entry.CreatedOnUtc, ct);
+            if (opened != null) return opened;
+        }
+
+        return null;
+    }
+
+    private async Task<(Stream Stream, string ContentType, string FileName)?> TryOpenStoredPathAsync(
+        string? storedPath, DateTime? referenceUtc, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(storedPath)) return null;
+
+        var stored = await files.OpenAccountsFileAsync(storedPath, ct);
+        if (stored != null)
+        {
+            var fileName = Path.GetFileName(storedPath.Replace('\\', '/')) ?? storedPath;
+            return (stored.Value.Stream, stored.Value.ContentType, fileName);
+        }
+
+        var normalized = NormalizeStoragePath(storedPath);
+        var baseName = Path.GetFileName(normalized);
+        var resolved = await library.ResolveStoredFileAsync(
+            storedPath, baseName, GetAttachmentMimeType(baseName), referenceUtc, ct);
+        if (resolved != null && System.IO.File.Exists(resolved.Value.Path))
+        {
+            var stream = OpenReadStream(resolved.Value.Path);
+            return (stream, resolved.Value.ContentType, resolved.Value.FileName);
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseName))
+        {
+            var viaCatalog = await TryOpenViaLibraryCatalogAsync(baseName, referenceUtc, ct);
+            if (viaCatalog != null) return viaCatalog;
+        }
+
+        return null;
+    }
+
+    private async Task<(Stream Stream, string ContentType, string FileName)?> TryOpenViaLibraryCatalogAsync(
+        string storedFileName, DateTime? referenceUtc, CancellationToken ct)
+    {
+        var normalized = NormalizeStoragePath(storedFileName);
+        var tenantId = current.TenantId;
+        if (tenantId <= 0) return null;
+
+        var libraryDocumentIds = await db.LibraryDocuments.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.IsActive && x.AssetKind == "Document"
+                && (x.StoredFileName == storedFileName
+                    || x.StoredFileName == normalized
+                    || x.OriginalFileName == storedFileName))
+            .OrderByDescending(x => x.Id)
+            .Select(x => x.Id)
+            .Take(5)
+            .ToListAsync(ct);
+
+        foreach (var libraryDocumentId in libraryDocumentIds)
+        {
+            var libraryFile = await library.GetDocumentFileAsync(libraryDocumentId, activeOnly: true, assetKind: "Document", ct);
+            if (libraryFile == null || !System.IO.File.Exists(libraryFile.Value.Path)) continue;
+            var stream = OpenReadStream(libraryFile.Value.Path);
+            return (stream, libraryFile.Value.ContentType, libraryFile.Value.FileName);
+        }
+
+        var matched = await library.ResolveStoredFileAsync(
+            storedFileName, storedFileName, GetAttachmentMimeType(storedFileName), referenceUtc, ct);
+        if (matched == null || !System.IO.File.Exists(matched.Value.Path)) return null;
+        var matchedStream = OpenReadStream(matched.Value.Path);
+        return (matchedStream, matched.Value.ContentType, matched.Value.FileName);
+    }
+
+    private static FileStream OpenReadStream(string path) =>
+        new(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read);
+
+    private static IEnumerable<string> LegacyStorageCandidates(string? attachment, string? imagePath)
+    {
+        if (LooksLikeStoredFilePath(attachment))
+            yield return attachment!.Trim();
+        if (LooksLikeStoredFilePath(imagePath))
+        {
+            var trimmed = imagePath!.Trim();
+            if (!string.Equals(trimmed, attachment?.Trim(), StringComparison.OrdinalIgnoreCase))
+                yield return trimmed;
+        }
+    }
+
+    private static string? FirstUncoveredLegacyStoragePath(
+        string? attachment,
+        string? imagePath,
+        IReadOnlyList<string?> storedPaths)
+    {
+        foreach (var candidate in LegacyStorageCandidates(attachment, imagePath))
+        {
+            if (!storedPaths.Any(path => StoragePathsEquivalent(path, candidate)))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static bool LooksLikeStoredFilePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        return trimmed.Contains('/', StringComparison.Ordinal) ||
+               trimmed.Contains('\\', StringComparison.Ordinal) ||
+               trimmed.Contains('.', StringComparison.Ordinal);
     }
 
     private static string? Clean(string? value, int max) =>

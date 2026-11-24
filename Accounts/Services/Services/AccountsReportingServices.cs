@@ -63,14 +63,11 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 }
             }
 
-            if (effectiveCategoryIds.Count == 0 && ruleCatIds.Count > 0)
-                effectiveCategoryIds = ruleCatIds;
-
-            if (effectiveAccountIds.Count == 0 && ruleAccIds.Count > 0)
-                effectiveAccountIds = ruleAccIds;
-
-            if ((!effectiveTypeId.HasValue || effectiveTypeId.Value == 0) && rule.TypeId.HasValue && rule.TypeId.Value > 0)
-                effectiveTypeId = rule.TypeId.Value;
+            // A selected saved rule is authoritative.  Do not combine it with
+            // stale account/type values left in the browser from another rule.
+            effectiveCategoryIds = ruleCatIds;
+            effectiveAccountIds = ruleAccIds;
+            effectiveTypeId = rule.TypeId is > 0 ? rule.TypeId : effectiveTypeId;
         }
 
         // Bug Fix 3: Stored Procedure & Query Logic Parity
@@ -84,8 +81,10 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
         if (tenantId > 0)
             query = query.Where(x => x.TenantId == tenantId);
 
-        // Exclude internal technical adjustments: TransTypeId != 8
-        query = query.Where(x => !x.TransTypeId.HasValue || x.TransTypeId.Value != 8);
+        // Legacy SP excludes technical adjustments for Expense/Income only.
+        // Statement Summary intentionally includes them.
+        if (effectiveTypeId is 1 or 2)
+            query = query.Where(x => !x.TransTypeId.HasValue || x.TransTypeId.Value != 8);
 
         if (projectId.HasValue && projectId.Value > 0)
             query = query.Where(x => x.ProjectId == projectId.Value);
@@ -126,11 +125,11 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             {
                 query = query.Where(x => x.FromAccountId.HasValue && effectiveAccountIds.Contains(x.FromAccountId.Value));
             }
-            else // Summary -> Matches either account
+            else // Legacy Summary: receipt-from OR payment/receipt-to.
             {
                 query = query.Where(x =>
-                    (x.ToAccountId.HasValue && effectiveAccountIds.Contains(x.ToAccountId.Value)) ||
-                    (x.FromAccountId.HasValue && effectiveAccountIds.Contains(x.FromAccountId.Value)));
+                    (x.RoznamchaTypeId == 2 && x.FromAccountId.HasValue && effectiveAccountIds.Contains(x.FromAccountId.Value)) ||
+                    ((x.RoznamchaTypeId == 1 || x.RoznamchaTypeId == 2) && x.ToAccountId.HasValue && effectiveAccountIds.Contains(x.ToAccountId.Value)));
             }
         }
         else if (effectiveCategoryIds.Count > 0)
@@ -147,11 +146,11 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                     (x.FromAccountId.HasValue && categoryAccountIds.Contains(x.FromAccountId.Value)) ||
                     (x.CategoryId.HasValue && effectiveCategoryIds.Contains(x.CategoryId.Value)));
             }
-            else // Summary -> ToAccountId, FromAccountId, or CategoryId
+            else // Summary -> same three-way match as the legacy stored procedure
             {
                 query = query.Where(x =>
-                    (x.ToAccountId.HasValue && categoryAccountIds.Contains(x.ToAccountId.Value)) ||
-                    (x.FromAccountId.HasValue && categoryAccountIds.Contains(x.FromAccountId.Value)) ||
+                    (x.RoznamchaTypeId == 2 && x.FromAccountId.HasValue && categoryAccountIds.Contains(x.FromAccountId.Value)) ||
+                    ((x.RoznamchaTypeId == 1 || x.RoznamchaTypeId == 2) && x.ToAccountId.HasValue && categoryAccountIds.Contains(x.ToAccountId.Value)) ||
                     (x.CategoryId.HasValue && effectiveCategoryIds.Contains(x.CategoryId.Value)));
             }
         }
@@ -167,79 +166,6 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 (x.InstrumentNo != null && x.InstrumentNo.Contains(term)));
         }
 
-        // Opening balance calculation for continuous financial ledger parity
-        decimal openingBalance = 0;
-        decimal openingUsdBalance = 0;
-
-        if (effectiveAccountIds.Count > 0 || effectiveCategoryIds.Count > 0)
-        {
-            var priorQuery = db.RoznamchaEntries.AsNoTracking()
-                .Where(x => !x.IsDeleted && x.IsShow && x.TransDate < from);
-
-            if (tenantId > 0)
-                priorQuery = priorQuery.Where(x => x.TenantId == tenantId);
-
-            priorQuery = priorQuery.Where(x => !x.TransTypeId.HasValue || x.TransTypeId.Value != 8);
-
-            if (projectId.HasValue && projectId.Value > 0)
-                priorQuery = priorQuery.Where(x => x.ProjectId == projectId.Value);
-
-            if (effectiveTypeId.HasValue && effectiveTypeId.Value > 0)
-            {
-                if (effectiveTypeId.Value == 1)
-                    priorQuery = priorQuery.Where(x => x.RoznamchaTypeId == 1);
-                else if (effectiveTypeId.Value == 2)
-                    priorQuery = priorQuery.Where(x => x.RoznamchaTypeId == 2);
-            }
-
-            if (effectiveAccountIds.Count > 0)
-            {
-                if (effectiveTypeId.HasValue && effectiveTypeId.Value == 1)
-                    priorQuery = priorQuery.Where(x => x.ToAccountId.HasValue && effectiveAccountIds.Contains(x.ToAccountId.Value));
-                else if (effectiveTypeId.HasValue && effectiveTypeId.Value == 2)
-                    priorQuery = priorQuery.Where(x => x.FromAccountId.HasValue && effectiveAccountIds.Contains(x.FromAccountId.Value));
-                else
-                    priorQuery = priorQuery.Where(x =>
-                        (x.ToAccountId.HasValue && effectiveAccountIds.Contains(x.ToAccountId.Value)) ||
-                        (x.FromAccountId.HasValue && effectiveAccountIds.Contains(x.FromAccountId.Value)));
-            }
-            else if (effectiveCategoryIds.Count > 0)
-            {
-                if (effectiveTypeId.HasValue && effectiveTypeId.Value == 1)
-                    priorQuery = priorQuery.Where(x =>
-                        (x.ToAccountId.HasValue && categoryAccountIds.Contains(x.ToAccountId.Value)) ||
-                        (x.CategoryId.HasValue && effectiveCategoryIds.Contains(x.CategoryId.Value)));
-                else if (effectiveTypeId.HasValue && effectiveTypeId.Value == 2)
-                    priorQuery = priorQuery.Where(x =>
-                        (x.FromAccountId.HasValue && categoryAccountIds.Contains(x.FromAccountId.Value)) ||
-                        (x.CategoryId.HasValue && effectiveCategoryIds.Contains(x.CategoryId.Value)));
-                else
-                    priorQuery = priorQuery.Where(x =>
-                        (x.ToAccountId.HasValue && categoryAccountIds.Contains(x.ToAccountId.Value)) ||
-                        (x.FromAccountId.HasValue && categoryAccountIds.Contains(x.FromAccountId.Value)) ||
-                        (x.CategoryId.HasValue && effectiveCategoryIds.Contains(x.CategoryId.Value)));
-            }
-
-            var priorTotals = await priorQuery
-                .GroupBy(_ => 1)
-                .Select(g => new
-                {
-                    NetPkr = g.Sum(x => x.RoznamchaTypeId == 2
-                        ? ((x.Amount ?? 0) + (x.Adjustment ?? 0))
-                        : -((x.Amount ?? 0) + (x.Adjustment ?? 0))),
-                    NetUsd = g.Sum(x => x.RoznamchaTypeId == 2
-                        ? (x.UsdAmount ?? 0)
-                        : -(x.UsdAmount ?? 0))
-                })
-                .FirstOrDefaultAsync(ct);
-
-            if (priorTotals != null)
-            {
-                openingBalance = priorTotals.NetPkr;
-                openingUsdBalance = priorTotals.NetUsd;
-            }
-        }
-
         var entries = await query.OrderBy(x => x.TransDate).ThenBy(x => x.Id).Select(x => new
         {
             x.Id, x.TransDate, x.RoznamchaTypeId, x.FromAccountId, x.ToAccountId, x.CategoryId,
@@ -247,9 +173,37 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             PkrAmount = (x.Amount ?? 0) + (x.Adjustment ?? 0), UsdAmount = x.UsdAmount ?? 0,
             x.Ref, x.Descriptions, x.SNo, x.OldRef, x.TransTypeId, x.TransModeId,
             x.CreatedOnUtc, x.CreatedByUserId, x.InstrumentNo, x.TaxTypeId, x.TaxRate, x.TaxAmt,
-            x.Adjustment, x.Qty, x.Rate, x.EnterStatusId, x.Attachment, x.Remarks,
+            x.Adjustment, x.Qty, x.Rate, x.EnterStatusId, x.Attachment, x.ImagePath, x.Remarks,
             x.IsDeleted
         }).ToListAsync(ct);
+
+        var entryIds = entries.Select(x => x.Id).ToArray();
+        var directAttachmentRows = await db.AccountsEntryDocuments.AsNoTracking()
+            .Where(x => x.RoznamchaEntryId.HasValue && entryIds.Contains(x.RoznamchaEntryId.Value))
+            .Select(x => new
+            {
+                RoznamchaEntryId = x.RoznamchaEntryId!.Value,
+                Label = x.DocumentReference ?? x.FileName
+            })
+            .ToListAsync(ct);
+        var libraryAttachmentRows = await db.RoznamchaLibraryDocuments.AsNoTracking()
+            .Where(x => entryIds.Contains(x.RoznamchaEntryId))
+            .Select(x => new
+            {
+                x.RoznamchaEntryId,
+                Label = x.LibraryDocument.DocumentReference ?? x.LibraryDocument.OriginalFileName
+            })
+            .ToListAsync(ct);
+        var directAttachmentSummary = directAttachmentRows
+            .GroupBy(x => x.RoznamchaEntryId)
+            .ToDictionary(
+                x => x.Key,
+                x => (Count: x.Count(), Label: x.Select(y => y.Label).FirstOrDefault(y => !string.IsNullOrWhiteSpace(y))));
+        var libraryAttachmentSummary = libraryAttachmentRows
+            .GroupBy(x => x.RoznamchaEntryId)
+            .ToDictionary(
+                x => x.Key,
+                x => (Count: x.Count(), Label: x.Select(y => y.Label).FirstOrDefault(y => !string.IsNullOrWhiteSpace(y))));
 
         var referencedAccountIds = entries
             .SelectMany(x => new[] { x.FromAccountId, x.ToAccountId })
@@ -295,8 +249,6 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
 
         // Bug Fix 2: Single Row per Transaction
         var rows = new List<ReportRowDto>(entries.Count);
-        decimal runningBalance = openingBalance;
-        decimal runningUsdBalance = openingUsdBalance;
 
         foreach (var entry in entries)
         {
@@ -320,23 +272,23 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             decimal debit = 0, credit = 0, usdDebit = 0, usdCredit = 0;
             if (entry.RoznamchaTypeId == 1)
             {
-                debit = entry.PkrAmount;
-                usdDebit = entry.UsdAmount;
+                debit = Math.Abs(entry.PkrAmount);
+                usdDebit = Math.Abs(entry.UsdAmount);
             }
             else if (entry.RoznamchaTypeId == 2)
             {
-                credit = entry.PkrAmount;
-                usdCredit = entry.UsdAmount;
+                credit = Math.Abs(entry.PkrAmount);
+                usdCredit = Math.Abs(entry.UsdAmount);
             }
             else
             {
-                debit = entry.PkrAmount;
-                usdDebit = entry.UsdAmount;
+                debit = Math.Abs(entry.PkrAmount);
+                usdDebit = Math.Abs(entry.UsdAmount);
             }
 
-            // Running balance: Balance += Credit - Debit
-            runningBalance += (credit - debit);
-            runningUsdBalance += (usdCredit - usdDebit);
+            var directSummary = directAttachmentSummary.GetValueOrDefault(entry.Id);
+            var librarySummary = libraryAttachmentSummary.GetValueOrDefault(entry.Id);
+            var hasAttachment = EntryHasAttachment(entry.Attachment, entry.ImagePath, directSummary, librarySummary);
 
             var row = new ReportRowDto
             {
@@ -356,7 +308,7 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 Adjustment = entry.Adjustment,
                 Qty = entry.Qty,
                 Rate = entry.Rate,
-                Attachment = entry.Attachment,
+                Attachment = ResolveReportAttachmentRef(entry.Ref, entry.OldRef, hasAttachment),
                 Remarks = entry.Remarks,
                 Description = entry.Descriptions,
                 Status = entry.EnterStatusId.HasValue ? statuses.GetValueOrDefault(entry.EnterStatusId.Value) : null,
@@ -387,10 +339,10 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
 
                 Debit = debit,
                 Credit = credit,
-                Balance = runningBalance,
+                Balance = null,
                 UsdDebit = usdDebit,
                 UsdCredit = usdCredit,
-                UsdBalance = runningUsdBalance
+                UsdBalance = null
             };
 
             rows.Add(row);
@@ -978,17 +930,41 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
         var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == id && (tenantId == 0 || x.TenantId == tenantId), ct);
         if (entry == null) throw new KeyNotFoundException($"Voucher with ID {id} was not found.");
 
-        if (request.Description != null)
+        var changes = new List<string>();
+        if (request.Description != null && entry.Descriptions != request.Description.Trim())
+        {
+            changes.Add($"Description: '{entry.Descriptions}' -> '{request.Description.Trim()}'");
             entry.Descriptions = request.Description.Trim();
+        }
 
-        if (request.Remarks != null)
+        if (request.Remarks != null && entry.Remarks != request.Remarks.Trim())
+        {
+            changes.Add($"Remarks: '{entry.Remarks}' -> '{request.Remarks.Trim()}'");
             entry.Remarks = request.Remarks.Trim();
+        }
 
-        if (request.StatusId.HasValue && request.StatusId.Value > 0)
+        if (request.StatusId.HasValue && request.StatusId.Value > 0 && entry.EnterStatusId != request.StatusId.Value)
+        {
+            changes.Add($"StatusId: {entry.EnterStatusId} -> {request.StatusId.Value}");
             entry.EnterStatusId = request.StatusId.Value;
+        }
 
         entry.UpdatedByUserId = current.UserId;
         entry.UpdatedOnUtc = DateTime.UtcNow;
+
+        if (changes.Count > 0)
+        {
+            db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+            {
+                TenantId = entry.TenantId,
+                RoznamchaEntryId = entry.Id,
+                Action = "ReportInlineEdit",
+                Notes = string.Join("; ", changes),
+                ProcessedByUserId = current.UserId,
+                ProcessedOnUtc = DateTime.UtcNow,
+                StatusId = entry.EnterStatusId
+            });
+        }
 
         await db.SaveChangesAsync(ct);
 
@@ -1197,6 +1173,33 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             ReferenceNo = entry.Ref,
             Description = entry.Descriptions
         };
+
+    private static bool EntryHasAttachment(
+        string? attachmentPath,
+        string? imagePath,
+        (int Count, string? Label) direct,
+        (int Count, string? Label) library) =>
+        EntryHasStoredFilePath(attachmentPath) ||
+        EntryHasStoredFilePath(imagePath) ||
+        direct.Count > 0 ||
+        library.Count > 0;
+
+    private static bool EntryHasStoredFilePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        return trimmed.Contains('/', StringComparison.Ordinal) ||
+               trimmed.Contains('\\', StringComparison.Ordinal) ||
+               trimmed.Contains('.', StringComparison.Ordinal);
+    }
+
+    private static string? ResolveReportAttachmentRef(string? entryRef, string? oldRef, bool hasAttachment)
+    {
+        if (!hasAttachment) return null;
+        if (!string.IsNullOrWhiteSpace(entryRef)) return entryRef.Trim();
+        if (!string.IsNullOrWhiteSpace(oldRef)) return oldRef.Trim();
+        return "Attachment";
+    }
 
     private static ReportFilterDto Map(AccountsReportFilter row) => row.MapFilter();
 

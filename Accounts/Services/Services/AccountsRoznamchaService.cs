@@ -37,7 +37,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         if (typeId is null || !await db.AccountsRoznamchaTypes.AsNoTracking()
                 .AnyAsync(type => type.Id == typeId.Value && type.Code == typeCode, cancellationToken))
             return [];
-        return await SpListQuery.ExecAsync<PaymentRozListRow>(
+        var spRows = await SpListQuery.ExecAsync<PaymentRozSpListRow>(
             db,
             "EXEC dbo.usp_Accounts_PaymentRoz_List @TenantId, @DateFrom, @DateTo, @RoznamchaTypeId",
             cancellationToken,
@@ -45,6 +45,126 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
             SpListQuery.Date("@DateFrom", dateFrom),
             SpListQuery.Date("@DateTo", dateTo),
             SpListQuery.Int("@RoznamchaTypeId", typeId.Value));
+        var rows = spRows.Select(MapPaymentRozSpRow).ToList();
+        foreach (var row in rows)
+            ApplyRozListAttachmentDisplay(row);
+        await ApplyRozListMediaKindAsync(tenantId, rows, cancellationToken);
+        return rows;
+    }
+
+    private static PaymentRozListRow MapPaymentRozSpRow(PaymentRozSpListRow sp) => new()
+    {
+        Id = sp.Id,
+        InternalTransferGroupId = sp.InternalTransferGroupId,
+        SNo = sp.SNo,
+        Ref = sp.Ref,
+        OldRef = sp.OldRef,
+        TypeName = sp.TypeName,
+        Project = sp.Project,
+        ProjectId = sp.ProjectId,
+        ToCategoryId = sp.ToCategoryId,
+        CategoryName = sp.CategoryName,
+        FromAccountId = sp.FromAccountId,
+        AccountName = sp.AccountName,
+        ToAccountId = sp.ToAccountId,
+        FromAccountNumber = sp.FromAccountNumber,
+        ToCategoryName = sp.ToCategoryName,
+        ToAccountName = sp.ToAccountName,
+        ToAccountNumber = sp.ToAccountNumber,
+        TransTypeName = sp.TransTypeName,
+        TransModeName = sp.TransModeName,
+        CreatedDate = sp.CreatedDate,
+        BankRef = sp.BankRef,
+        InstrumentNo = sp.InstrumentNo,
+        Descriptions = sp.Descriptions,
+        TransDate = sp.TransDate,
+        Adjustment = sp.Adjustment,
+        Debit = sp.Debit,
+        UsdDebit = sp.UsdDebit,
+        Qty = sp.Qty,
+        Rate = sp.Rate,
+        StatusName = sp.StatusName,
+        StatusId = sp.StatusId,
+        ProcessStatusId = sp.ProcessStatusId,
+        StatusColorCode = sp.StatusColorCode,
+        StatusFontColor = sp.StatusFontColor,
+        IsDeleted = sp.IsDeleted,
+        IsApproved = sp.IsApproved,
+        IsLocked = sp.IsLocked,
+        Attachment = sp.Attachment,
+        Image = sp.Image,
+        LibRef = sp.LibRef,
+        Remarks = sp.Remarks,
+        ProcessDate = sp.ProcessDate,
+    };
+
+    private async Task ApplyRozListMediaKindAsync(int tenantId, IReadOnlyList<PaymentRozListRow> rows, CancellationToken ct)
+    {
+        if (rows.Count == 0) return;
+        var entryIds = rows.Select(x => x.Id).ToList();
+        var libraryContentByEntry = await (
+            from link in db.RoznamchaLibraryDocuments.AsNoTracking()
+            join document in db.LibraryDocuments.AsNoTracking() on link.LibraryDocumentId equals document.Id
+            where link.TenantId == tenantId && entryIds.Contains(link.RoznamchaEntryId)
+            group document by link.RoznamchaEntryId into grouped
+            select new
+            {
+                EntryId = grouped.Key,
+                ContentType = grouped.OrderBy(x => x.Id).Select(x => x.ContentType).FirstOrDefault(),
+                Extension = grouped.OrderBy(x => x.Id).Select(x => x.FileExtension).FirstOrDefault()
+            }).ToDictionaryAsync(x => x.EntryId, x => (x.ContentType, x.Extension), ct);
+
+        foreach (var row in rows)
+        {
+            libraryContentByEntry.TryGetValue(row.Id, out var library);
+            row.MediaKind = ResolveRozListMediaKind(row.Image, library.ContentType, library.Extension);
+        }
+    }
+
+    private static string? ResolveRozListMediaKind(string? imagePath, string? libraryContentType, string? libraryExtension)
+    {
+        if (PathLooksLikePdf(imagePath) || ContentTypeLooksLikePdf(libraryContentType) || ExtensionLooksLikePdf(libraryExtension))
+            return "pdf";
+        if (!string.IsNullOrWhiteSpace(imagePath) || ContentTypeLooksLikeImage(libraryContentType))
+            return "image";
+        if (!string.IsNullOrWhiteSpace(libraryContentType))
+            return "pdf";
+        return null;
+    }
+
+    private static bool PathLooksLikePdf(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.Trim().Contains("pdf", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ExtensionLooksLikePdf(string? value) =>
+        string.Equals(value?.Trim(), ".pdf", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(value?.Trim(), "pdf", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContentTypeLooksLikePdf(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.Contains("pdf", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContentTypeLooksLikeImage(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+
+    private static void ApplyRozListAttachmentDisplay(PaymentRozListRow row)
+    {
+        var hasAttachment = RozListEntryHasAttachment(row.Attachment, row.Image, row.LibRef);
+        row.Attachment = hasAttachment
+            ? (!string.IsNullOrWhiteSpace(row.Ref) ? row.Ref.Trim() : "Attachment")
+            : null;
+    }
+
+    internal static bool RozListEntryHasAttachment(string? attachmentPath, string? imagePath, string? libRef) =>
+        RozListPathLooksLikeFile(attachmentPath) ||
+        RozListPathLooksLikeFile(imagePath) ||
+        !string.IsNullOrWhiteSpace(libRef);
+
+    internal static bool RozListPathLooksLikeFile(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        return trimmed.Contains('/', StringComparison.Ordinal) ||
+               trimmed.Contains('\\', StringComparison.Ordinal) ||
+               trimmed.Contains('.', StringComparison.Ordinal);
     }
 
     public async Task<IReadOnlyList<RoznamchaListRow>> ListRoznamchaAsync(

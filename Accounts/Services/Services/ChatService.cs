@@ -813,12 +813,11 @@ public sealed class ChatService(
             db.ChatMessages.Add(message);
             await TrackMentionsAsync(conversationId, body, caller.PersonId, cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
-            var uploadDir = Path.Combine(env.ContentRootPath, "App_Data", "chat-uploads");
-            Directory.CreateDirectory(uploadDir);
+            var webRoot = env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot");
             var extension = Path.GetExtension(safeFileName);
             if (string.IsNullOrWhiteSpace(extension)) extension = ".dat";
-            var relativePath = $"{caller.TenantId}/{conversationId}/{message.Id}{extension}";
-            var fullPath = Path.Combine(uploadDir, caller.TenantId.ToString(), conversationId.ToString());
+            var relativePath = $"uploads/chat/{caller.TenantId}/{conversationId}/{message.Id}{extension}";
+            var fullPath = Path.Combine(webRoot, "uploads", "chat", caller.TenantId.ToString(), conversationId.ToString());
             Directory.CreateDirectory(fullPath);
             var finalFilePath = Path.Combine(fullPath, $"{message.Id}{extension}");
             await File.WriteAllBytesAsync(finalFilePath, content, cancellationToken);
@@ -1033,13 +1032,7 @@ public sealed class ChatService(
         if (isHidden)
             throw new ChatNotFoundException("The attachment is no longer available in your chat.");
 
-        var uploadDir = Path.Combine(env.ContentRootPath, "App_Data", "chat-uploads");
-        var fullPath = Path.Combine(uploadDir, attachment.FilePath.Replace("/", "\\"));
-        if (!File.Exists(fullPath))
-        {
-            var legacyRoot = Path.Combine(env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot"), "chat-uploads");
-            fullPath = Path.Combine(legacyRoot, attachment.FilePath.Replace("/", "\\"));
-        }
+        var fullPath = ResolveAttachmentPath(attachment.FilePath);
         if (!File.Exists(fullPath)) throw new ChatNotFoundException("The attachment file is missing from the server.");
         var bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
 
@@ -1589,11 +1582,21 @@ public sealed class ChatService(
 
     private string ResolveAttachmentPath(string relativePath)
     {
+        var normalized = relativePath.Replace('\\', '/').TrimStart('/');
+        var webRoot = Path.GetFullPath(env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot"));
+        if (normalized.StartsWith("uploads/chat/", StringComparison.OrdinalIgnoreCase))
+        {
+            var current = Path.GetFullPath(Path.Combine(webRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
+            if (!current.StartsWith(webRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Invalid chat attachment path.");
+            return current;
+        }
+
         var uploadDir = Path.Combine(env.ContentRootPath, "App_Data", "chat-uploads");
-        var fullPath = Path.Combine(uploadDir, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        var fullPath = Path.Combine(uploadDir, normalized.Replace('/', Path.DirectorySeparatorChar));
         if (File.Exists(fullPath)) return fullPath;
-        var legacyRoot = Path.Combine(env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot"), "chat-uploads");
-        return Path.Combine(legacyRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        var legacyRoot = Path.Combine(webRoot, "chat-uploads");
+        return Path.Combine(legacyRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
     }
 
     private void DeletePhysicalAttachment(string? relativePath)

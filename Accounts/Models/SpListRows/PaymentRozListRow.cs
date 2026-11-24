@@ -2,8 +2,9 @@ namespace Accounts.Models.SpListRows;
 
 /// <summary>
 /// Projection for dbo.usp_Accounts_PaymentRoz_List — must match SP column aliases exactly.
+/// Use only with SqlQueryRaw; enrich to <see cref="PaymentRozListRow"/> after the query.
 /// </summary>
-public sealed class PaymentRozListRow
+public class PaymentRozSpListRow
 {
     public long Id { get; set; }
     public Guid? InternalTransferGroupId { get; set; }
@@ -48,4 +49,11 @@ public sealed class PaymentRozListRow
     public string? Remarks { get; set; }
     /// <summary>Latest RoznamchaEntryProcessLog.ProcessedOnUtc (unified list SP only).</summary>
     public DateTime? ProcessDate { get; set; }
+}
+
+/// <summary>Payment/receipt ROZ grid row returned to API clients (includes post-query enrichments).</summary>
+public sealed class PaymentRozListRow : PaymentRozSpListRow
+{
+    /// <summary>Grid hint for pdf vs image icons (not returned from SP).</summary>
+    public string? MediaKind { get; set; }
 }

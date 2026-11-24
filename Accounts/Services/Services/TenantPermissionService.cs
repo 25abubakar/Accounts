@@ -13,6 +13,10 @@ namespace Accounts.Services.Services;
 /// </summary>
 public sealed class TenantPermissionService
 {
+    // Client-aborted API calls (grid refresh, route changes) must not cancel short
+    // permission lookups; the response is discarded when the connection closes anyway.
+    private static CancellationToken PermissionLookupCancellation => CancellationToken.None;
+
     private readonly ApplicationDbContext _db;
     private readonly RbacService? _rbac;
     private readonly IMemoryCache _cache;
@@ -106,7 +110,7 @@ public sealed class TenantPermissionService
         var menuIds = await _db.Menus.AsNoTracking()
             .Where(menu => menu.Route != null && menu.IsActive)
             .Select(menu => new { menu.Id, Route = menu.Route!.ToLower() })
-            .ToListAsync(cancellationToken);
+            .ToListAsync(PermissionLookupCancellation);
         var matchingMenuIds = menuIds
             .Where(menu => routeSet.Contains(menu.Route))
             .Select(menu => menu.Id)
@@ -135,7 +139,7 @@ public sealed class TenantPermissionService
                 (capability == TenantCapability.Add ? grant.CanAdd :
                  capability == TenantCapability.Edit ? grant.CanEdit :
                  capability == TenantCapability.Delete ? grant.CanDelete :
-                 grant.CanView), cancellationToken);
+                 grant.CanView), PermissionLookupCancellation);
     }
 
     private async Task<Guid?> ResolveStaffIdAsync(ClaimsPrincipal user, CancellationToken cancellationToken)
@@ -148,7 +152,7 @@ public sealed class TenantPermissionService
             .Where(person => person.TenantId == tenantId.Value && person.IsActive &&
                 person.IdentityUserId == identityUserId && person.Staff != null)
             .Select(person => (Guid?)person.Staff!.StaffId)
-            .FirstOrDefaultAsync(cancellationToken);
+            .FirstOrDefaultAsync(PermissionLookupCancellation);
     }
 
     public async Task<IReadOnlyDictionary<int, TenantCeilingBits>> GetCeilingAsync(

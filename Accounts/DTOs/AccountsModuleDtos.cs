@@ -458,6 +458,12 @@ public sealed class UpdateRoznamchaInlineRequest
     public string? BankLtRef { get; set; }
 }
 
+public sealed class UpdateRozGridInlineRequest
+{
+    public string? Description { get; set; }
+    public string? Remarks { get; set; }
+}
+
 public sealed class ChangeRozProcessLogRequest
 {
     public int UpdatedStatusId { get; set; }
@@ -520,7 +526,15 @@ public sealed class SettleRecurringTransactionRequest
 {
     public DateOnly? PaidOn { get; set; }
     public int? TransactionModeId { get; set; }
+    public int? TransactionTypeId { get; set; }
+    public int? CategoryId { get; set; }
+    public int? FromAccountId { get; set; }
+    public int? ToCategoryId { get; set; }
+    public int? ToAccountId { get; set; }
+    public decimal? Amount { get; set; }
+    public int? CurrencyId { get; set; }
     public string? Remarks { get; set; }
+    public List<long>? LibraryDocumentIds { get; set; }
     public bool GenerateNext { get; set; } = true;
 }
 
@@ -550,6 +564,7 @@ public sealed class RecurringTransactionDto
     public int? ToCategoryId { get; set; }
     public int? ToAccountId { get; set; }
     public int? FrequencyId { get; set; }
+    public int? TransactionTypeId { get; set; }
     public string? Frequency { get; set; }
     public DateOnly? DueDate { get; set; }
     public DateOnly? LastPaidDate { get; set; }
@@ -686,10 +701,10 @@ public sealed class ReportRowDto
     public int EntryTypeId { get; set; }
     public decimal Debit { get; set; }
     public decimal Credit { get; set; }
-    public decimal Balance { get; set; }
+    public decimal? Balance { get; set; }
     public decimal UsdDebit { get; set; }
     public decimal UsdCredit { get; set; }
-    public decimal UsdBalance { get; set; }
+    public decimal? UsdBalance { get; set; }
     public string? EntryType { get; set; }
     public string? FromAccount { get; set; }
     public string? ToAccount { get; set; }

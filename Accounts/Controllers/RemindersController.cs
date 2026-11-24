@@ -1,5 +1,7 @@
 using System.Security.Claims;
 using Accounts.Data;
+using Accounts.DTOs;
+using Accounts.Idempotency;
 using Accounts.Models;
 using Accounts.Services.Interfaces;
 using Accounts.Services.Services;
@@ -27,6 +29,7 @@ public sealed class RemindersController : ControllerBase
     private readonly RbacService _rbac;
     private readonly IReminderReceivableService _receivables;
     private readonly IReminderPayableService _payables;
+    private readonly IPayableReceivableService _workflow;
 
     public RemindersController(
         ApplicationDbContext db,
@@ -34,7 +37,8 @@ public sealed class RemindersController : ControllerBase
         TenantPermissionService tenantPermissions,
         RbacService rbac,
         IReminderReceivableService receivables,
-        IReminderPayableService payables)
+        IReminderPayableService payables,
+        IPayableReceivableService workflow)
     {
         _db = db;
         _tenant = tenant;
@@ -42,6 +46,7 @@ public sealed class RemindersController : ControllerBase
         _rbac = rbac;
         _receivables = receivables;
         _payables = payables;
+        _workflow = workflow;
     }
 
     [HttpGet("receivable")]
@@ -65,7 +70,7 @@ public sealed class RemindersController : ControllerBase
             {
                 accounts = Array.Empty<object>(), categories = Array.Empty<object>(), frequencies = Array.Empty<object>(),
                 transTypes = Array.Empty<object>(), accountTypes = Array.Empty<object>(), reminderTypes = Array.Empty<object>(),
-                invoiceTypes = Array.Empty<object>()
+                invoiceTypes = Array.Empty<object>(), currencies = Array.Empty<object>()
             });
 
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(ReceivableRoute, "VIEW", ct))
@@ -90,8 +95,14 @@ public sealed class RemindersController : ControllerBase
             .ToListAsync(ct);
 
         var transTypes = await _db.AccountsTransTypes.AsNoTracking()
-            .Where(x => x.IsActive && (x.Code == "PAYMENT" || x.Code == "RECEIPT"))
+            .Where(x => x.IsActive && x.Code == "RECEIPT")
             .OrderBy(x => x.Name)
+            .Select(x => new { x.Id, x.Name, x.Code })
+            .ToListAsync(ct);
+
+        var currencies = await _db.AccountsCurrencies.AsNoTracking()
+            .Where(x => x.IsActive)
+            .OrderBy(x => x.Code)
             .Select(x => new { x.Id, x.Name, x.Code })
             .ToListAsync(ct);
 
@@ -118,7 +129,8 @@ public sealed class RemindersController : ControllerBase
             transTypes,
             accountTypes = reminderLookups.Where(x => x.LookupType == AccountTypeLookup),
             reminderTypes = reminderLookups.Where(x => x.LookupType == ReminderTypeLookup),
-            invoiceTypes = reminderLookups.Where(x => x.LookupType == InvoiceTypeLookup)
+            invoiceTypes = reminderLookups.Where(x => x.LookupType == InvoiceTypeLookup),
+            currencies
         });
     }
 
@@ -143,7 +155,7 @@ public sealed class RemindersController : ControllerBase
             {
                 accounts = Array.Empty<object>(), categories = Array.Empty<object>(), frequencies = Array.Empty<object>(),
                 transTypes = Array.Empty<object>(), accountTypes = Array.Empty<object>(), reminderTypes = Array.Empty<object>(),
-                invoiceTypes = Array.Empty<object>()
+                invoiceTypes = Array.Empty<object>(), currencies = Array.Empty<object>()
             });
 
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(PayableRoute, "VIEW", ct))
@@ -168,8 +180,14 @@ public sealed class RemindersController : ControllerBase
             .ToListAsync(ct);
 
         var transTypes = await _db.AccountsTransTypes.AsNoTracking()
-            .Where(x => x.IsActive && (x.Code == "PAYMENT" || x.Code == "RECEIPT"))
+            .Where(x => x.IsActive && x.Code == "PAYMENT")
             .OrderBy(x => x.Name)
+            .Select(x => new { x.Id, x.Name, x.Code })
+            .ToListAsync(ct);
+
+        var currencies = await _db.AccountsCurrencies.AsNoTracking()
+            .Where(x => x.IsActive)
+            .OrderBy(x => x.Code)
             .Select(x => new { x.Id, x.Name, x.Code })
             .ToListAsync(ct);
 
@@ -196,7 +214,8 @@ public sealed class RemindersController : ControllerBase
             transTypes,
             accountTypes = reminderLookups.Where(x => x.LookupType == AccountTypeLookup),
             reminderTypes = reminderLookups.Where(x => x.LookupType == ReminderTypeLookup),
-            invoiceTypes = reminderLookups.Where(x => x.LookupType == InvoiceTypeLookup)
+            invoiceTypes = reminderLookups.Where(x => x.LookupType == InvoiceTypeLookup),
+            currencies
         });
     }
 
@@ -216,6 +235,7 @@ public sealed class RemindersController : ControllerBase
             CreatedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier),
             CreatedOnUtc = DateTime.UtcNow
         };
+        dto.Attachment = await ResolveReminderAttachmentAsync(dto.Attachment, dto.LibraryDocumentIds, ct);
         Apply(row, dto);
         _db.ReminderPayables.Add(row);
         await _db.SaveChangesAsync(ct);
@@ -244,6 +264,10 @@ public sealed class RemindersController : ControllerBase
         if (error != null)
             return BadRequest(new { message = error });
 
+        if (dto.PaidOn.HasValue && row.PaidOn != dto.PaidOn)
+            return BadRequest(new { message = "Use Pay (+ Paid) on the payable grid to post payment. Editing cannot mark a reminder as paid." });
+
+        dto.Attachment = await ResolveReminderAttachmentAsync(dto.Attachment, dto.LibraryDocumentIds, ct);
         Apply(row, dto);
         row.UpdatedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         row.UpdatedOnUtc = DateTime.UtcNow;
@@ -285,6 +309,7 @@ public sealed class RemindersController : ControllerBase
             CreatedByUserId = userId,
             CreatedOnUtc = DateTime.UtcNow
         };
+        dto.Attachment = await ResolveReminderAttachmentAsync(dto.Attachment, dto.LibraryDocumentIds, ct);
         Apply(row, dto);
         _db.ReminderReceivables.Add(row);
         await _db.SaveChangesAsync(ct);
@@ -313,6 +338,10 @@ public sealed class RemindersController : ControllerBase
         if (error != null)
             return BadRequest(new { message = error });
 
+        if (dto.PaidOn.HasValue && row.PaidOn != dto.PaidOn)
+            return BadRequest(new { message = "Use Receive (+ Received) on the receivable grid to post collection. Editing cannot mark a reminder as paid." });
+
+        dto.Attachment = await ResolveReminderAttachmentAsync(dto.Attachment, dto.LibraryDocumentIds, ct);
         Apply(row, dto);
         row.UpdatedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         row.UpdatedOnUtc = DateTime.UtcNow;
@@ -335,6 +364,43 @@ public sealed class RemindersController : ControllerBase
         _db.ReminderReceivables.Remove(row);
         await _db.SaveChangesAsync(ct);
         return Ok(new { id });
+    }
+
+    [HttpPost("{kind:regex(^(payable|receivable)$)}/{id:int}/settle")]
+    [Idempotent]
+    public async Task<IActionResult> Settle(
+        string kind,
+        int id,
+        [FromBody] SettleRecurringTransactionRequest dto,
+        CancellationToken ct)
+    {
+        var route = kind.Equals("payable", StringComparison.OrdinalIgnoreCase) ? PayableRoute : ReceivableRoute;
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "EDIT", ct))
+            return Forbid();
+
+        try
+        {
+            var result = await _workflow.SettleAsync(id, kind, dto, ct);
+            return Ok(new { data = result, message = "Reminder posted to Roznamcha successfully." });
+        }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
+    }
+
+    [HttpPost("{kind:regex(^(payable|receivable)$)}/{id:int}/generate-next")]
+    public async Task<IActionResult> GenerateNext(string kind, int id, CancellationToken ct)
+    {
+        var route = kind.Equals("payable", StringComparison.OrdinalIgnoreCase) ? PayableRoute : ReceivableRoute;
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "ADD", ct))
+            return Forbid();
+
+        try
+        {
+            var result = await _workflow.GenerateNextAsync(id, kind, ct);
+            return Ok(new { data = result, message = "Next recurring cycle generated successfully." });
+        }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
     private Task<string?> ValidatePayableAsync(SaveReminderReceivableDto dto, int? excludeId, CancellationToken ct) =>
@@ -413,6 +479,10 @@ public sealed class RemindersController : ControllerBase
             !await _db.AccountsTransTypes.AsNoTracking().AnyAsync(x => x.Id == dto.TransTypeId.Value && x.IsActive, ct))
             return "TransactionType must be an active transaction type.";
 
+        if (dto.CurrencyId.HasValue &&
+            !await _db.AccountsCurrencies.AsNoTracking().AnyAsync(x => x.Id == dto.CurrencyId.Value && x.IsActive, ct))
+            return "Currency must be an active configured currency.";
+
         if (Clean(dto.InvoiceType, 120) is { Length: > 120 })
             return "InvoiceType must be 120 characters or less.";
 
@@ -440,15 +510,19 @@ public sealed class RemindersController : ControllerBase
         row.CreatedOn = dto.CreatedOn;
         row.DueDate = dto.DueDate;
         row.RemindDay = dto.RemindDay;
-        row.RemindDate = dto.RemindDate;
+        row.RemindDate = dto.DueDate.HasValue && dto.RemindDay.HasValue
+            ? dto.DueDate.Value.AddDays(-dto.RemindDay.Value)
+            : dto.RemindDate;
         row.ReceivedOn = dto.ReceivedOn;
         row.LastPaidDate = dto.LastPaidDate;
         row.PaidOn = dto.PaidOn;
         row.Amount = decimal.Round(dto.Amount, 2, MidpointRounding.AwayFromZero);
+        row.CurrencyId = dto.CurrencyId;
         row.FrequencyTypeId = dto.FrequencyTypeId;
         row.InvoiceType = Clean(dto.InvoiceType, 120);
         row.TransTypeId = dto.TransTypeId;
         row.Remarks = Clean(dto.Remarks, 2000);
+        row.Attachment = Clean(dto.Attachment, 500);
         row.IsActive = dto.IsActive;
         row.AlertRoznamcha = dto.AlertRoznamcha;
     }
@@ -466,17 +540,40 @@ public sealed class RemindersController : ControllerBase
         row.CreatedOn = dto.CreatedOn;
         row.DueDate = dto.DueDate;
         row.RemindDay = dto.RemindDay;
-        row.RemindDate = dto.RemindDate;
+        row.RemindDate = dto.DueDate.HasValue && dto.RemindDay.HasValue
+            ? dto.DueDate.Value.AddDays(-dto.RemindDay.Value)
+            : dto.RemindDate;
         row.ReceivedOn = dto.ReceivedOn;
         row.LastPaidDate = dto.LastPaidDate;
         row.PaidOn = dto.PaidOn;
         row.Amount = decimal.Round(dto.Amount, 2, MidpointRounding.AwayFromZero);
+        row.CurrencyId = dto.CurrencyId;
         row.FrequencyTypeId = dto.FrequencyTypeId;
         row.InvoiceType = Clean(dto.InvoiceType, 120);
         row.TransTypeId = dto.TransTypeId;
         row.Remarks = Clean(dto.Remarks, 2000);
+        row.Attachment = Clean(dto.Attachment, 500);
         row.IsActive = dto.IsActive;
         row.InAlertRoznamcha = dto.InAlertRoznamcha;
+    }
+
+    private async Task<string?> ResolveReminderAttachmentAsync(
+        string? attachment,
+        IReadOnlyList<long>? libraryDocumentIds,
+        CancellationToken ct)
+    {
+        if (libraryDocumentIds is { Count: > 0 })
+        {
+            var refs = await _db.LibraryDocuments.AsNoTracking()
+                .Where(x => libraryDocumentIds.Contains(x.Id))
+                .OrderBy(x => x.Id)
+                .Select(x => x.DocumentReference ?? ("Doc-" + x.Id))
+                .ToListAsync(ct);
+            var combined = string.Join(", ", refs);
+            return combined.Length <= 500 ? combined : combined[..500];
+        }
+
+        return Clean(attachment, 500);
     }
 
     private static string? Clean(string? value, int max)
@@ -488,6 +585,7 @@ public sealed class RemindersController : ControllerBase
 
     private async Task<bool> HasActionAsync(string route, string action, CancellationToken ct)
     {
+        if (ct.IsCancellationRequested) return false;
         if (TenantPermissionService.IsSuperAdmin(User)) return true;
         if (TenantPermissionService.IsTenantAdmin(User))
             return await _tenantPermissions.HasMenuRouteAsync(User, [route], action, ct);
@@ -497,12 +595,12 @@ public sealed class RemindersController : ControllerBase
         var staffId = await _db.Persons.AsNoTracking()
             .Where(x => x.IdentityUserId == userId && x.Staff != null)
             .Select(x => (Guid?)x.Staff!.StaffId)
-            .FirstOrDefaultAsync(ct);
+            .FirstOrDefaultAsync(CancellationToken.None);
         if (!staffId.HasValue) return false;
         var menuId = await _db.Menus.AsNoTracking()
             .Where(x => x.IsActive && x.Route == route)
             .Select(x => (int?)x.Id)
-            .FirstOrDefaultAsync(ct);
+            .FirstOrDefaultAsync(CancellationToken.None);
         if (!menuId.HasValue) return false;
         var normalized = action.Trim().ToUpperInvariant();
         if (normalized == "VIEW" && await _rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId.Value}"))
@@ -529,10 +627,13 @@ public sealed class SaveReminderReceivableDto
     public DateOnly? LastPaidDate { get; set; }
     public DateOnly? PaidOn { get; set; }
     public decimal Amount { get; set; }
+    public int? CurrencyId { get; set; }
     public int? FrequencyTypeId { get; set; }
     public string? InvoiceType { get; set; }
     public int? TransTypeId { get; set; }
     public string? Remarks { get; set; }
+    public string? Attachment { get; set; }
+    public List<long>? LibraryDocumentIds { get; set; }
     public bool IsActive { get; set; } = true;
     public bool AlertRoznamcha { get; set; }
     public bool InAlertRoznamcha { get; set; }

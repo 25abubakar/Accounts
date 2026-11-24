@@ -9,7 +9,11 @@ public interface ILibraryService
     Task<LibraryHardCopyLocationDto?> GetHardCopyAsync(long documentId, CancellationToken ct = default);
     Task<LibraryHardCopyLocationDto> SaveHardCopyAsync(long documentId, SaveLibraryHardCopyLocationDto request, string? userId, CancellationToken ct = default);
     Task DeleteHardCopyAsync(long documentId, CancellationToken ct = default);
-    Task<(string Path, string ContentType, string FileName)?> GetDocumentFileAsync(long documentId, bool activeOnly, CancellationToken ct = default);
+    Task<(string Path, string ContentType, string FileName)?> GetDocumentFileAsync(
+        long documentId, bool activeOnly, string assetKind = "Document", CancellationToken ct = default);
+    Task<(string Path, string ContentType, string FileName)?> ResolveStoredFileAsync(
+        string storedFileName, string? originalFileName, string? contentType = null,
+        DateTime? referenceUtc = null, CancellationToken ct = default);
     Task<bool> HasRoznamchaLinksAsync(long documentId, CancellationToken ct = default);
 }
 

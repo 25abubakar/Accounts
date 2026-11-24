@@ -150,8 +150,8 @@ public sealed class AccountsFileStorageService(IWebHostEnvironment environment) 
         if (!AllowedExtensions.Contains(extension)) throw new InvalidOperationException("This file type is not allowed.");
 
         var safeName = $"{Guid.NewGuid():N}{extension.ToLowerInvariant()}";
-        var relative = Path.Combine("accounts", tenantId.ToString(), safeName).Replace('\\', '/');
-        var root = Path.Combine(environment.ContentRootPath, "App_Data", "accounts", tenantId.ToString());
+        var relative = Path.Combine("uploads", "accounts", tenantId.ToString(), safeName).Replace('\\', '/');
+        var root = Path.Combine(GetWebRootPath(), "uploads", "accounts", tenantId.ToString());
         Directory.CreateDirectory(root);
         var absolute = Path.Combine(root, safeName);
         await using var output = File.Create(absolute);
@@ -207,6 +207,16 @@ public sealed class AccountsFileStorageService(IWebHostEnvironment environment) 
             return Task.FromResult<(Stream, string, string)?>(new(stream, GetContentType(directWwwroot), Path.GetFileName(directWwwroot)));
         }
 
+        if (!normalized.Contains("Photos", StringComparison.OrdinalIgnoreCase))
+        {
+            var photosDirect = Path.Combine(wwwroot, "Photos", normalized);
+            if (File.Exists(photosDirect))
+            {
+                var stream = (Stream)File.OpenRead(photosDirect);
+                return Task.FromResult<(Stream, string, string)?>(new(stream, GetContentType(photosDirect), Path.GetFileName(photosDirect)));
+            }
+        }
+
         var safeName = Path.GetFileName(storedPath);
         foreach (var sub in new[] { "Photos", "EmailDocuments", "uploads", "ExcelFiles", "chat-uploads" })
         {
@@ -241,10 +251,29 @@ public sealed class AccountsFileStorageService(IWebHostEnvironment environment) 
 
     private string Resolve(string storedPath)
     {
+        var normalized = storedPath.Replace('\\', '/').TrimStart('/');
+        if (normalized.StartsWith("wwwroot/", StringComparison.OrdinalIgnoreCase))
+            normalized = normalized["wwwroot/".Length..];
+        if (normalized.StartsWith("uploads/", StringComparison.OrdinalIgnoreCase))
+        {
+            var webRoot = Path.GetFullPath(GetWebRootPath());
+            var webFile = Path.GetFullPath(Path.Combine(webRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
+            if (!webFile.StartsWith(webRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Invalid stored file path.");
+            return webFile;
+        }
+
         var root = Path.GetFullPath(Path.Combine(environment.ContentRootPath, "App_Data"));
-        var full = Path.GetFullPath(Path.Combine(root, storedPath.Replace('/', Path.DirectorySeparatorChar)));
+        var full = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)));
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Invalid stored file path.");
         return full;
+    }
+
+    private string GetWebRootPath()
+    {
+        var root = environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot");
+        Directory.CreateDirectory(root);
+        return root;
     }
 }

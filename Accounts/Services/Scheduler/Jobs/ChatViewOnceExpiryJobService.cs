@@ -49,7 +49,18 @@ public sealed class ChatViewOnceExpiryJobService(
     private void DeletePhysicalFile(string? relativePath)
     {
         if (string.IsNullOrWhiteSpace(relativePath)) return;
-        var normalized = relativePath.Replace('/', Path.DirectorySeparatorChar);
+        var normalizedUrl = relativePath.Replace('\\', '/').TrimStart('/');
+        var normalized = normalizedUrl.Replace('/', Path.DirectorySeparatorChar);
+        var webRoot = Path.GetFullPath(environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot"));
+        if (normalizedUrl.StartsWith("uploads/chat/", StringComparison.OrdinalIgnoreCase))
+        {
+            var current = Path.GetFullPath(Path.Combine(webRoot, normalized));
+            if (!current.StartsWith(webRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Chat cleanup path is outside the approved upload directory.");
+            if (File.Exists(current)) File.Delete(current);
+            return;
+        }
+
         var primary = Path.Combine(environment.ContentRootPath, "App_Data", "chat-uploads", normalized);
         var privateRoot = Path.GetFullPath(Path.Combine(environment.ContentRootPath, "App_Data", "chat-uploads")) + Path.DirectorySeparatorChar;
         if (!Path.GetFullPath(primary).StartsWith(privateRoot, StringComparison.OrdinalIgnoreCase))
@@ -60,7 +71,6 @@ public sealed class ChatViewOnceExpiryJobService(
             return;
         }
 
-        var webRoot = environment.WebRootPath ?? Path.Combine(environment.ContentRootPath, "wwwroot");
         var legacy = Path.Combine(webRoot, "chat-uploads", normalized);
         var legacyRoot = Path.GetFullPath(Path.Combine(webRoot, "chat-uploads")) + Path.DirectorySeparatorChar;
         if (!Path.GetFullPath(legacy).StartsWith(legacyRoot, StringComparison.OrdinalIgnoreCase))

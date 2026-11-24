@@ -23,7 +23,8 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
 
     private string GetStorageFolder(int orgId)
     {
-        var folder = Path.Combine(_env.ContentRootPath, "App_Data", "OcrEob", orgId.ToString());
+        var webRoot = _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
+        var folder = Path.Combine(webRoot, "uploads", "ocr-eob", orgId.ToString());
         if (!Directory.Exists(folder))
         {
             Directory.CreateDirectory(folder);
@@ -56,7 +57,8 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
         var filePath = Path.Combine(photosFolder, fileName);
         await File.WriteAllBytesAsync(filePath, pdfBytes, ct);
 
-        parsed.Attachment = fileName;
+        var relativePath = Path.Combine("uploads", "ocr-eob", orgId.ToString(), fileName).Replace('\\', '/');
+        parsed.Attachment = relativePath;
 
         try
         {
@@ -69,7 +71,7 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
             {
                 OrgId = orgId,
                 Eob_Date = parsed.StatementDate,
-                Attachment = fileName,
+                Attachment = relativePath,
                 Check_EFT = parsed.CheckEFT,
                 Tot_PaidAmt = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount,
                 StatusId = parsed.DocumentTotals != null ? 1064 : 1065,
@@ -262,8 +264,9 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
                     .SingleOrDefaultAsync(x => x.Id == existingHeaderId && x.OrgId == orgId && x.EobAttId == existingUploadId, ct)
                     ?? throw new InvalidOperationException("The existing OCR header was not found in the current tenant.");
 
-                parsed.Attachment = fileName;
-                existingUpload.Attachment = fileName;
+                var relativePath = Path.Combine("uploads", "ocr-eob", orgId.ToString(), fileName).Replace('\\', '/');
+                parsed.Attachment = relativePath;
+                existingUpload.Attachment = relativePath;
                 existingUpload.Eob_Date = parsed.StatementDate;
                 existingUpload.Check_EFT = parsed.CheckEFT;
                 existingUpload.Tot_PaidAmt = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount;
@@ -678,14 +681,23 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
             .SingleOrDefaultAsync(ct);
         if (string.IsNullOrWhiteSpace(attachment)) return null;
 
-        var safeName = Path.GetFileName(attachment);
-        if (!string.Equals(safeName, attachment, StringComparison.Ordinal)) return null;
+        var normalized = attachment.Replace('\\', '/').TrimStart('/');
+        var safeName = Path.GetFileName(normalized);
+        var webRoot = Path.GetFullPath(_env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot"));
+        if (normalized.StartsWith("uploads/", StringComparison.OrdinalIgnoreCase))
+        {
+            var currentPath = Path.GetFullPath(Path.Combine(webRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
+            if (currentPath.StartsWith(webRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && File.Exists(currentPath))
+                return (currentPath, safeName);
+        }
 
-        var privatePath = Path.Combine(GetStorageFolder(orgId), safeName);
+        var currentByName = Path.Combine(GetStorageFolder(orgId), safeName);
+        if (File.Exists(currentByName)) return (currentByName, safeName);
+
+        var privatePath = Path.Combine(_env.ContentRootPath, "App_Data", "OcrEob", orgId.ToString(), safeName);
         if (File.Exists(privatePath)) return (privatePath, safeName);
 
         // Backward-compatible read for files created before private OCR storage.
-        var webRoot = _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
         var legacyPath = Path.Combine(webRoot, "Photos", safeName);
         return File.Exists(legacyPath) ? (legacyPath, safeName) : null;
     }

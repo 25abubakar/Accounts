@@ -550,6 +550,11 @@ public sealed class AccountsRoznamchaController : ControllerBase
     public Task<IActionResult> DeletePaymentRoz(long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
         DeleteRozEntry(id, "PAYMENT", PaymentRozRoute, request?.Remarks, ct);
 
+    [HttpPatch("payment-roz/{id:long}/inline")]
+    [HttpPut("payment-roz/{id:long}/inline")]
+    public Task<IActionResult> UpdatePaymentRozInline(long id, [FromBody] UpdateRozGridInlineRequest request, CancellationToken ct) =>
+        UpdateRozGridInline(id, PaymentRozRoute, request, ct);
+
     [HttpPost("payment-roz/{id:long}/attachments")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(10 * 1024 * 1024)]
@@ -660,6 +665,11 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public Task<IActionResult> DeleteReceiptRoz(long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
         DeleteRozEntry(id, "RECEIPT", ReceiptRozRoute, request?.Remarks, ct);
+
+    [HttpPatch("receipt-roz/{id:long}/inline")]
+    [HttpPut("receipt-roz/{id:long}/inline")]
+    public Task<IActionResult> UpdateReceiptRozInline(long id, [FromBody] UpdateRozGridInlineRequest request, CancellationToken ct) =>
+        UpdateRozGridInline(id, ReceiptRozRoute, request, ct);
 
     [HttpGet("entry/{id:long}/attachments")]
     public async Task<IActionResult> ListEntryAttachments(long id, CancellationToken ct)
@@ -775,7 +785,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var linked = await _db.RoznamchaLibraryDocuments.AsNoTracking()
             .AnyAsync(x => x.RoznamchaEntryId == id && x.LibraryDocumentId == documentId, ct);
         if (!linked) return NotFound(ApiResponse<object?>.Fail("Linked library document was not found."));
-        var file = await _library.GetDocumentFileAsync(documentId, activeOnly: true, ct);
+        var file = await _library.GetDocumentFileAsync(documentId, activeOnly: true, ct: ct);
         if (file == null || !System.IO.File.Exists(file.Value.Path))
             return NotFound(ApiResponse<object?>.Fail("Library document file was not found."));
         return inline
@@ -783,12 +793,28 @@ public sealed class AccountsRoznamchaController : ControllerBase
             : PhysicalFile(file.Value.Path, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
     }
 
+    [HttpGet("entry/{id:long}/stored-file")]
+    public async Task<IActionResult> OpenEntryStoredFile(long id, CancellationToken ct = default)
+    {
+        var route = await ResolveEntryRouteAsync(id, ct);
+        if (route is null) return NotFound(ApiResponse<object?>.Fail("Transaction was not found."));
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "VIEW", ct)) return Forbid();
+        var file = await _transactions.OpenLegacyEntryFileAsync(id, ct);
+        if (file is null)
+            return NotFound(ApiResponse<object?>.Fail("The attachment file was not found on the server."));
+        Response.Headers.ContentDisposition = "inline";
+        return File(file.Value.Stream, file.Value.ContentType, enableRangeProcessing: true);
+    }
+
     [HttpGet("attachments/{attachmentId:long}/download")]
     public async Task<IActionResult> DownloadEntryAttachment(long attachmentId, [FromQuery] bool inline = false, CancellationToken ct = default)
     {
-        var entryId = await _db.AccountsEntryDocuments.AsNoTracking()
-            .Where(x => x.Id == attachmentId && x.RoznamchaEntryId != null)
-            .Select(x => x.RoznamchaEntryId).FirstOrDefaultAsync(ct);
+        var entryId = attachmentId < 0
+            ? -attachmentId
+            : await _db.AccountsEntryDocuments.AsNoTracking()
+                .Where(x => x.Id == attachmentId && x.RoznamchaEntryId != null)
+                .Select(x => x.RoznamchaEntryId)
+                .FirstOrDefaultAsync(ct);
         if (!entryId.HasValue) return NotFound(ApiResponse<object?>.Fail("Attachment was not found."));
         var route = await ResolveEntryRouteAsync(entryId.Value, ct);
         if (route is null || _tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "VIEW", ct)) return Forbid();
@@ -896,6 +922,19 @@ public sealed class AccountsRoznamchaController : ControllerBase
     private Task<int?> ResolveRoznamchaTypeIdAsync(string code, CancellationToken ct) =>
         _db.AccountsRoznamchaTypes.AsNoTracking().Where(x => x.IsActive && x.Code == code)
             .Select(x => (int?)x.Id).FirstOrDefaultAsync(ct);
+
+    private async Task<IActionResult> UpdateRozGridInline(long id, string route, UpdateRozGridInlineRequest request, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "EDIT", ct))
+            return Forbid();
+        try
+        {
+            await _transactions.UpdateRozGridInlineAsync(id, request, ct);
+            return Ok(ApiResponse<object>.Ok(new { id }, "Entry updated successfully."));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object?>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
+    }
 
     private async Task<IActionResult> GetRozEntry(long id, string typeCode, string route, CancellationToken ct)
     {
@@ -1080,6 +1119,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
 
     private async Task<bool> HasActionAsync(string route, string action, CancellationToken ct)
     {
+        if (ct.IsCancellationRequested) return false;
         if (TenantPermissionService.IsSuperAdmin(User)) return true;
         var routes = route == "/accounts/show-record"
             ? new[] { route, "/accounts/hidden-records", "Roznamcha/ShowHiddenRecords" }
@@ -1092,12 +1132,12 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var staffId = await _db.Persons.AsNoTracking()
             .Where(x => x.IdentityUserId == userId && x.Staff != null)
             .Select(x => (Guid?)x.Staff!.StaffId)
-            .FirstOrDefaultAsync(ct);
+            .FirstOrDefaultAsync(CancellationToken.None);
         if (!staffId.HasValue) return false;
         var menuIds = await _db.Menus.AsNoTracking()
             .Where(x => x.IsActive && routes.Contains(x.Route))
             .Select(x => x.Id)
-            .ToListAsync(ct);
+            .ToListAsync(CancellationToken.None);
         if (menuIds.Count == 0) return false;
         var normalized = action.Trim().ToUpperInvariant();
         foreach (var mId in menuIds)
@@ -1117,7 +1157,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var staffId = await _db.Persons.AsNoTracking()
             .Where(person => person.IdentityUserId == userId && person.Staff != null)
             .Select(person => (Guid?)person.Staff!.StaffId)
-            .FirstOrDefaultAsync(ct);
+            .FirstOrDefaultAsync(CancellationToken.None);
         if (!staffId.HasValue)
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "No active staff profile is linked to this account." });
 

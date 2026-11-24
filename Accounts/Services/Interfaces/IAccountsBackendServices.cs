@@ -99,6 +99,8 @@ public interface IRoznamchaService
     Task<IReadOnlyList<LibraryDocumentLinkDto>> ListLibraryDocumentsAsync(long id, CancellationToken ct = default);
     Task<IReadOnlyList<LibraryDocumentLinkDto>> LinkLibraryDocumentsAsync(long id, IReadOnlyCollection<long> documentIds, CancellationToken ct = default);
     Task UnlinkLibraryDocumentAsync(long id, long documentId, CancellationToken ct = default);
+    Task UpdateRozGridInlineAsync(long id, UpdateRozGridInlineRequest request, CancellationToken ct = default);
+    Task<(Stream Stream, string ContentType, string FileName)?> OpenLegacyEntryFileAsync(long id, CancellationToken ct = default);
 }
 
 public interface IPayableReceivableService

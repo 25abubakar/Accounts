@@ -97,7 +97,7 @@ public sealed class RoznamchaApiController(IRoznamchaService service, ILibrarySe
     [HttpGet("entry/{id:long}/library-documents/{documentId:long}/download")]
     public async Task<IActionResult> DownloadLibraryDocument(long id, long documentId, [FromQuery] bool inline = false, CancellationToken ct = default)
     {
-        var file = await library.GetDocumentFileAsync(documentId, activeOnly: true, ct);
+        var file = await library.GetDocumentFileAsync(documentId, activeOnly: true, ct: ct);
         if (file == null || !System.IO.File.Exists(file.Value.Path))
             return NotFound(ApiResponse<object?>.Fail("Library document file was not found."));
         return inline

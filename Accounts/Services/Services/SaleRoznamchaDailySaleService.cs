@@ -192,7 +192,148 @@ public sealed class SaleRoznamchaDailySaleService(
             .AsSplitQuery()
             .ToListAsync(ct);
         var names = await LoadInvoiceLookupNamesAsync(invoices, ct);
-        return invoices.Select(x => MapInvoice(x, names.TransactionTypes, names.PaidStatuses, names.Accounts)).ToList();
+        var dailySales = invoices
+            .Select(x => MapInvoice(x, names.TransactionTypes, names.PaidStatuses, names.Accounts))
+            .ToList();
+        var paymentRows = await ListEMarketingPaymentRowsAsync(companyId, platformId, productCategoryId, ct);
+
+        return dailySales.Concat(paymentRows)
+            .OrderByDescending(x => x.CreatedOnUtc)
+            .ThenByDescending(x => x.Id)
+            .ToList();
+    }
+
+    private async Task<IReadOnlyList<SaleRoznamchaInvoiceRow>> ListEMarketingPaymentRowsAsync(
+        int? companyId, int? platformId, int? productCategoryId, CancellationToken ct)
+    {
+        var projectIds = (await db.AccountsProjects.AsNoTracking()
+                .Select(x => new { x.Id, x.Name })
+                .ToListAsync(ct))
+            .Where(x => NormalizeSemantic(x.Name) is "EMARKETING" or "EMARKITING")
+            .Select(x => x.Id)
+            .ToList();
+        if (projectIds.Count == 0) return [];
+
+        var paymentTypeIds = await db.AccountsRoznamchaTypes.AsNoTracking()
+            .Where(x => x.Code.ToUpper() == "PAYMENT")
+            .Select(x => x.Id)
+            .ToListAsync(ct);
+        if (paymentTypeIds.Count == 0) return [];
+
+        var entries = await db.RoznamchaEntries.AsNoTracking()
+            .Where(x => x.ProjectId.HasValue && projectIds.Contains(x.ProjectId.Value) &&
+                        x.RoznamchaTypeId.HasValue && paymentTypeIds.Contains(x.RoznamchaTypeId.Value) &&
+                        x.IsShow && !x.IsDeleted)
+            .OrderByDescending(x => x.CreatedOnUtc).ThenByDescending(x => x.Id)
+            .ToListAsync(ct);
+        if (entries.Count == 0) return [];
+
+        var accountIds = entries.SelectMany(x => new int?[] { x.FromAccountId, x.ToAccountId })
+            .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToList();
+        var accounts = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(x => accountIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, ct);
+        var currencies = await db.AccountsCurrencies.AsNoTracking()
+            .Where(x => x.IsActive).OrderBy(x => x.Id).ToListAsync(ct);
+        var currencyById = currencies.ToDictionary(x => x.Id);
+        var defaultCurrency = currencies.FirstOrDefault();
+        var transTypes = await db.AccountsTransTypes.AsNoTracking()
+            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        var statusIds = entries.Where(x => x.EnterStatusId.HasValue)
+            .Select(x => x.EnterStatusId!.Value).Distinct().ToList();
+        var statusNames = await db.PlatformSettingStatuses.AsNoTracking()
+            .Where(x => statusIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        var products = await db.SaleRoznamchaProducts.AsNoTracking()
+            .Include(x => x.ProductCategory).ThenInclude(x => x.Platform).ThenInclude(x => x.Company)
+            .Where(x => x.IsActive && !x.IsDeleted)
+            .ToListAsync(ct);
+        var platforms = await db.SaleRoznamchaPlatforms.AsNoTracking()
+            .Include(x => x.Company).Where(x => x.IsActive).ToListAsync(ct);
+
+        var result = new List<SaleRoznamchaInvoiceRow>(entries.Count);
+        foreach (var entry in entries)
+        {
+            accounts.TryGetValue(entry.ToAccountId ?? 0, out var toAccount);
+            accounts.TryGetValue(entry.FromAccountId ?? 0, out var fromAccount);
+            var accountNumber = toAccount?.AccountNumber?.Trim();
+            var accountName = toAccount?.AccountName?.Trim();
+            var product = products.FirstOrDefault(x =>
+                !string.IsNullOrWhiteSpace(accountNumber) &&
+                string.Equals(x.ProductCode?.Trim(), accountNumber, StringComparison.OrdinalIgnoreCase));
+            var platform = product?.ProductCategory.Platform ?? platforms.FirstOrDefault(x =>
+                !string.IsNullOrWhiteSpace(accountName) &&
+                string.Equals(x.Name.Trim(), accountName, StringComparison.OrdinalIgnoreCase));
+
+            if (companyId.HasValue && platform?.CompanyId != companyId.Value) continue;
+            if (platformId.HasValue && platform?.Id != platformId.Value) continue;
+            if (productCategoryId.HasValue && product?.ProductCategoryId != productCategoryId.Value) continue;
+
+            var currency = entry.CurrencyId.HasValue && currencyById.TryGetValue(entry.CurrencyId.Value, out var selectedCurrency)
+                ? selectedCurrency : defaultCurrency;
+            var quantity = entry.Qty ?? 0m;
+            var amount = entry.Amount ?? 0m;
+            var unitPrice = entry.Rate ?? (quantity == 0 ? amount : decimal.Round(amount / quantity, 2));
+            var statusName = entry.IsSettled ? "Settled" : entry.IsApproved ? "Approved" :
+                entry.EnterStatusId.HasValue && statusNames.TryGetValue(entry.EnterStatusId.Value, out var savedStatus)
+                    ? savedStatus : "Entered";
+            var productCode = product?.ProductCode ?? accountNumber ?? string.Empty;
+            var productName = product?.Name ?? accountName ?? "E-Marketing Payment";
+            var company = product?.ProductCategory.Platform.Company ?? platform?.Company;
+            var line = new SaleRoznamchaInvoiceLineRow
+            {
+                Id = -entry.Id,
+                ProductId = product?.Id ?? 0,
+                ProductCode = productCode,
+                ProductName = productName,
+                CompanyId = company?.Id ?? 0,
+                CompanyName = company?.Name ?? "E-Marketing",
+                PlatformId = platform?.Id ?? 0,
+                PlatformName = platform?.Name ?? accountName ?? "Payment Roznamcha",
+                Quantity = quantity,
+                UnitSalePrice = unitPrice,
+                LineTotal = amount,
+                PurchaseUnitCost = 0,
+                PurchaseCurrencyCode = currency?.Code,
+            };
+
+            result.Add(new SaleRoznamchaInvoiceRow
+            {
+                Id = entry.Id,
+                RowKey = $"payment:{entry.Id}",
+                SourceType = "PAYMENT_ROZ",
+                IsPaymentRoznamcha = true,
+                ReceiptNumber = string.IsNullOrWhiteSpace(entry.Ref) ? $"PAY-{entry.Id}" : entry.Ref,
+                OrderId = entry.OldRef,
+                SaleStatusId = 0,
+                StatusName = statusName,
+                SaleCurrencyId = currency?.Id ?? 0,
+                SaleCurrencyCode = currency?.Code ?? string.Empty,
+                PayChargeEffectId = 0,
+                PayChargeEffectName = "Payment Roznamcha",
+                ItemsSubtotal = amount,
+                NetTotal = amount,
+                TransactionTypeId = entry.TransTypeId,
+                TransactionTypeName = entry.TransTypeId.HasValue && transTypes.TryGetValue(entry.TransTypeId.Value, out var transTypeName) ? transTypeName : "Payment",
+                PaidStatusName = statusName,
+                ToAccountId = entry.ToAccountId,
+                ToAccountName = accountName,
+                InterProReference = fromAccount is null ? null : $"{fromAccount.AccountNumber} - {fromAccount.AccountName}",
+                OrderReference = entry.Ref,
+                SaleDate = entry.TransDate,
+                TransactionDate = entry.TransDate,
+                PaymentDate = entry.IsSettled ? entry.TransDate : null,
+                Description = string.IsNullOrWhiteSpace(entry.Descriptions) ? entry.Remarks : entry.Descriptions,
+                TotalQuantity = quantity,
+                ItemCount = 1,
+                ProductSummary = string.IsNullOrWhiteSpace(productCode) ? productName : $"{productCode} - {productName}",
+                CreatedOnUtc = entry.CreatedOnUtc,
+                UpdatedOnUtc = entry.UpdatedOnUtc,
+                Items = [line],
+            });
+        }
+
+        return result;
     }
 
     public async Task<SaleRoznamchaInvoiceRow> GetInvoiceAsync(long id, CancellationToken ct = default)
@@ -236,7 +377,8 @@ public sealed class SaleRoznamchaDailySaleService(
 
         return new SaleRoznamchaInvoiceRow
         {
-            Id = invoice.Id, ReceiptNumber = invoice.ReceiptNumber, OrderId = invoice.OrderId,
+            Id = invoice.Id, RowKey = $"sale:{invoice.Id}", SourceType = "DAILY_SALE",
+            IsPaymentRoznamcha = false, ReceiptNumber = invoice.ReceiptNumber, OrderId = invoice.OrderId,
             SaleStatusId = invoice.SaleStatusId, StatusName = invoice.SaleStatus.Name,
             SaleCurrencyId = invoice.SaleCurrencyId, SaleCurrencyCode = invoice.SaleCurrency.Code,
             PayChargeEffectId = invoice.PayChargeEffectId, PayChargeEffectName = invoice.PayChargeEffect.Name,
@@ -278,6 +420,9 @@ public sealed class SaleRoznamchaDailySaleService(
         .FirstOrDefault();
 
     private static string NormalizeDateSemantic(string? value) =>
+        new((value ?? string.Empty).Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
+
+    private static string NormalizeSemantic(string? value) =>
         new((value ?? string.Empty).Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
 
     private async Task<(
