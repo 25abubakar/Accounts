@@ -4,61 +4,83 @@ public sealed class BillingReceiptRozListRow
 {
     public long Id { get; set; }
     public int? SNo { get; set; }
-    public int? SerialNumber => SNo;
+    public string? SerialNo { get; set; }
     public string? Ref { get; set; }
     public string? OldRef { get; set; }
-    public string TypeName { get; set; } = "Receipt";
-    public string Type { get; set; } = "Receipt";
+    public string? TypeName { get; set; }
+    public string? Type { get; set; }
     public string? Category { get; set; }
-    public string? Cat_Name => Category;
+    public string? CategoryName { get; set; }
     public int? CategoryId { get; set; }
     public int? from_AccId { get; set; }
     public string? AccountName { get; set; }
-    public string? AcctName => AccountName;
     public string? FromAccountNumber { get; set; }
-    public string? AcctNo => FromAccountNumber;
     public int? To_AcctId { get; set; }
     public string? ToAccountName { get; set; }
-    public string? ToAcctName => ToAccountName;
     public string? ToAccountNumber { get; set; }
     public string? ToCategory { get; set; }
-    public string? To_CatName => ToCategory;
     public string? TransTypeName { get; set; }
     public string? TransModeName { get; set; }
-    public DateTime CreatedDate { get; set; }
+    public DateTime? CreatedDate { get; set; }
     public string? InstrumentNumber { get; set; }
     public string? Descriptions { get; set; }
-    public string? Discriptions => Descriptions;
+    public string? BankLT_Ref { get; set; }
+    public string? Bank_Ref { get; set; }
     public string? BankReference { get; set; }
-    public string? BankLT_Ref => BankReference;
-    public string? Bank_Ref => BankReference;
     public string? CheckNumber { get; set; }
-    public string? EobCheckNo => CheckNumber;
-    public string? CheckNo => CheckNumber;
+    public string? EobCheckNo { get; set; }
     public DateOnly TransDate { get; set; }
-    public string TransactionDate => TransDate.ToString("yyyy-MM-dd");
     public decimal? Adjustment { get; set; }
+    public decimal? Debit { get; set; }
     public decimal? Credit { get; set; }
-    public decimal? Cr_DbAmt => Credit;
+    public decimal? Cr_DbAmt { get; set; }
     public decimal? UsdCredit { get; set; }
-    public decimal? UsdAmt => UsdCredit;
+    public decimal? UsdAmt { get; set; }
     public decimal? Qty { get; set; }
     public decimal? Rate { get; set; }
+    public string? CurrencyName { get; set; }
+    public int? CurrencyId { get; set; }
+    public decimal? BillAmount { get; set; }
+    public decimal? Income { get; set; }
     public string? Status { get; set; }
-    public string? StatusName => Status;
+    public string? StatusName { get; set; }
     public int? StatusId { get; set; }
-    public int? EnterStatusId => StatusId;
+    public int? EnterStatusId { get; set; }
+    public int? ProcessStatusId { get; set; }
+    public string? StatusColorCode { get; set; }
+    public string? StatusFontColor { get; set; }
     public bool IsDeleted { get; set; }
     public bool IsApproved { get; set; }
     public bool IsSettled { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsClosed { get; set; }
     public string? LibRef { get; set; }
-    public string? Lib_Ref => LibRef;
     public string? Remarks { get; set; }
     public string? PatientName { get; set; }
-    public string? FullName => PatientName;
+    public string? FullName { get; set; }
     public string? Attachment { get; set; }
     public string? Image { get; set; }
+    public DateTime? ProcessDate { get; set; }
+    public int ProcessDocumentCount { get; set; }
     public int AttachmentCount { get; set; }
+}
+
+public sealed class BillingDocumentProcessRowDto
+{
+    public int Id { get; set; }
+    public string? EntryRef { get; set; }
+    public string? D_Ref { get; set; }
+    public string? Attachment { get; set; }
+    public string? AttachmentPath { get; set; }
+    public string? Remarks { get; set; }
+    public DateTime? CreatedDate { get; set; }
+}
+
+public sealed class BillingDocumentProcessSaveRequest
+{
+    public string EntryRef { get; set; } = string.Empty;
+    public string? Remarks { get; set; }
+    public long? EntryId { get; set; }
 }
 
 public sealed class BillingSettleRequest

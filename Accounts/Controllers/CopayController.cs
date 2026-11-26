@@ -137,19 +137,42 @@ public sealed class CopayController(
         if (!await HasActionAsync(ImsExcelRoute, "VIEW", ct)
             && !await HasActionAsync(ImsToMerchantRoute, "VIEW", ct)
             && !await HasActionAsync(MerchantToBankRoute, "VIEW", ct)) return Forbid();
+        if (tenant.IsSuperAdmin || !tenant.TenantId.HasValue) return Forbid();
+
+        var trimmedRef = entryRef.Trim();
+        var tenantId = tenant.TenantId.Value;
 
         var docs = await db.BillingDocumentProcesses.AsNoTracking()
-            .Where(x => x.EntryRef == entryRef.Trim())
-            .OrderByDescending(x => x.CreatedDate)
+            .Where(x => x.TenantId == tenantId && x.EntryRef == trimmedRef)
+            .OrderBy(x => x.Id)
             .Select(x => new
             {
                 x.Id,
                 EntryRef = x.EntryRef ?? "",
                 DRef = x.D_Ref ?? "",
                 Attachment = x.Attachment ?? "",
+                AttachmentPath = x.AttachmentPath,
                 CreatedDate = x.CreatedDate
             })
             .ToListAsync(ct);
+
+        var entryAttachment = await db.RoznamchaEntries.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Ref == trimmedRef)
+            .Select(x => new { x.Attachment, x.CreatedOnUtc })
+            .FirstOrDefaultAsync(ct);
+        if (!string.IsNullOrWhiteSpace(entryAttachment?.Attachment)
+            && !docs.Any(d => string.Equals(d.Attachment, entryAttachment.Attachment, StringComparison.OrdinalIgnoreCase)))
+        {
+            docs.Insert(0, new
+            {
+                Id = 0,
+                EntryRef = trimmedRef,
+                DRef = trimmedRef,
+                Attachment = entryAttachment.Attachment!,
+                AttachmentPath = (string?)null,
+                CreatedDate = (DateTime?)entryAttachment.CreatedOnUtc
+            });
+        }
 
         return Ok(ApiResponse<object>.Ok(docs));
     }

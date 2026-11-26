@@ -186,10 +186,24 @@ public sealed class PayableReceivableService(
             row.UpdatedOnUtc = DateTime.UtcNow;
         }
         await db.SaveChangesAsync(ct);
-        if (request.GenerateNext && currentRow.DueDate.HasValue && currentRow.FrequencyId.HasValue)
-            await GenerateNextInternalAsync(id, kind, ct);
         await transaction.CommitAsync(ct);
-        return await GetAsync(id, kind, ct) ?? throw new InvalidOperationException("Settled recurring entry could not be reloaded.");
+
+        string? generateNextWarning = null;
+        if (request.GenerateNext && currentRow.DueDate.HasValue && currentRow.FrequencyId.HasValue)
+        {
+            try
+            {
+                await GenerateNextInternalAsync(id, kind, ct);
+            }
+            catch (InvalidOperationException ex)
+            {
+                generateNextWarning = ex.Message;
+            }
+        }
+
+        var settled = await GetAsync(id, kind, ct) ?? throw new InvalidOperationException("Settled recurring entry could not be reloaded.");
+        settled.GenerateNextWarning = generateNextWarning;
+        return settled;
         });
     }
 
@@ -202,15 +216,15 @@ public sealed class PayableReceivableService(
         if (!source.DueDate.HasValue) throw new InvalidOperationException("Due date is required to generate the next entry.");
         var months = await ResolveFrequencyMonthsAsync(source, ct);
         var nextDue = source.DueDate.Value.AddMonths(months);
-        var asBilled = source.InvoiceTypeId == 2;
-        var nextAmount = asBilled && source.FrequencyId != 2 ? 0m : source.Amount;
+        var asBilled = await IsAsBilledInvoiceTypeAsync(source.InvoiceTypeId, ct);
+        var nextAmount = asBilled ? 0m : source.Amount;
         var duplicateExists = kind == "payable"
             ? await db.ReminderPayables.AsNoTracking().AnyAsync(x =>
                 x.Id != id && x.DueDate == nextDue && x.FromAccountId == source.FromAccountId &&
-                x.ToAccountId == source.ToAccountId && x.Amount == nextAmount, ct)
+                x.ToAccountId == source.ToAccountId && (asBilled || x.Amount == nextAmount), ct)
             : await db.ReminderReceivables.AsNoTracking().AnyAsync(x =>
                 x.Id != id && x.DueDate == nextDue && x.FromAccountId == source.FromAccountId &&
-                x.ToAccountId == source.ToAccountId && x.Amount == nextAmount, ct);
+                x.ToAccountId == source.ToAccountId && (asBilled || x.Amount == nextAmount), ct);
         if (duplicateExists)
             throw new InvalidOperationException("The next recurring cycle already exists.");
 
@@ -232,7 +246,8 @@ public sealed class PayableReceivableService(
             Amount = nextAmount,
             CurrencyId = source.CurrencyId,
             StatusId = source.StatusId,
-            LastPaidDate = source.PaidOn ?? source.LastPaidDate,
+            LastPaidDate = null,
+            PaidOn = null,
             Attachment = null,
             Remarks = RollPeriodText(source.Remarks, source.DueDate.Value, nextDue),
             IsNotRoznamcha = source.IsNotRoznamcha
@@ -264,7 +279,7 @@ public sealed class PayableReceivableService(
 
         return source.FrequencyId switch
         {
-            2 or 12 => 1,
+            2 or 12 or 655 => 1,
             9 => 3,
             1 or 10 => 12,
             _ => frequencyLabel switch
@@ -275,6 +290,20 @@ public sealed class PayableReceivableService(
                 _ => throw new InvalidOperationException("Only monthly, quarterly and yearly frequencies can generate the next entry.")
             }
         };
+    }
+
+    private async Task<bool> IsAsBilledInvoiceTypeAsync(int? invoiceTypeId, CancellationToken ct)
+    {
+        if (!invoiceTypeId.HasValue)
+            return false;
+        if (invoiceTypeId.Value == 2)
+            return true;
+
+        var code = await db.AppLookupValues.AsNoTracking()
+            .Where(x => x.LookupValueId == invoiceTypeId.Value)
+            .Select(x => x.ValueCode)
+            .FirstOrDefaultAsync(ct);
+        return string.Equals(code, "AS_BILLED", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task ValidateAsync(CreateRecurringTransactionRequest request, CancellationToken ct)

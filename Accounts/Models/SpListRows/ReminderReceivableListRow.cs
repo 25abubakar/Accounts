@@ -39,5 +39,7 @@ public sealed class ReminderReceivableListRow
     public string? Remarks { get; set; }
     public string? Attachment { get; set; }
     public bool IsActive { get; set; }
+    public bool IsInactive { get; set; }
+    public bool IsNotRoznamcha { get; set; }
     public bool AlertRoznamcha { get; set; }
 }

@@ -223,10 +223,15 @@ public sealed class AccountLedgerDto
     public decimal Debit { get; set; }
     public decimal Credit { get; set; }
     public decimal RunningBalance { get; set; }
+    public decimal UsdCredit { get; set; }
+    public decimal UsdDebit { get; set; }
+    public decimal UsdRunningBalance { get; set; }
     public bool IsHidden { get; set; }
     public string? Attachment { get; set; }
     public string? Remarks { get; set; }
     public string? StatusName { get; set; }
+    public string? StatusColorCode { get; set; }
+    public string? StatusFontColor { get; set; }
     public bool IsDeleted { get; set; }
     public decimal? Quantity { get; set; }
     public decimal? Rate { get; set; }
@@ -462,6 +467,15 @@ public sealed class UpdateRozGridInlineRequest
 {
     public string? Description { get; set; }
     public string? Remarks { get; set; }
+    public string? InstrumentNo { get; set; }
+    public string? BankLtRef { get; set; }
+    public decimal? Adjustment { get; set; }
+    public decimal? Amount { get; set; }
+    public decimal? UsdAmount { get; set; }
+    public decimal? Qty { get; set; }
+    public decimal? Rate { get; set; }
+    public string? LibRef { get; set; }
+    public int? ProjectId { get; set; }
 }
 
 public sealed class ChangeRozProcessLogRequest
@@ -553,6 +567,8 @@ public sealed class UpdateRecurringStatusRequest
 
 public sealed class RecurringTransactionDto
 {
+    /// <summary>Set only on settle when payment succeeded but the next cycle could not be created.</summary>
+    public string? GenerateNextWarning { get; set; }
     public int Id { get; set; }
     public string Kind { get; set; } = string.Empty;
     public string? ReferenceNo { get; set; }

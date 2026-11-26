@@ -14,6 +14,8 @@ public interface ILibraryService
     Task<(string Path, string ContentType, string FileName)?> ResolveStoredFileAsync(
         string storedFileName, string? originalFileName, string? contentType = null,
         DateTime? referenceUtc = null, CancellationToken ct = default);
+    Task<(string Path, string ContentType, string FileName)?> ResolveLegacyAttachmentAsync(
+        string storedFileName, DateTime? referenceUtc = null, CancellationToken ct = default);
     Task<bool> HasRoznamchaLinksAsync(long documentId, CancellationToken ct = default);
 }
 

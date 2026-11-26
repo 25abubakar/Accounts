@@ -286,6 +286,8 @@ public sealed class RemindersController : ControllerBase
         var row = await _db.ReminderPayables.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (row == null)
             return NotFound(new { message = "Payable reminder was not found." });
+        if (row.PaidOn.HasValue)
+            return BadRequest(new { message = "Paid reminders cannot be deleted. Use the working grid for open cycles only." });
 
         _db.ReminderPayables.Remove(row);
         await _db.SaveChangesAsync(ct);
@@ -360,6 +362,8 @@ public sealed class RemindersController : ControllerBase
         var row = await _db.ReminderReceivables.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (row == null)
             return NotFound(new { message = "Receivable reminder was not found." });
+        if (row.PaidOn.HasValue)
+            return BadRequest(new { message = "Received reminders cannot be deleted. Use the working grid for open cycles only." });
 
         _db.ReminderReceivables.Remove(row);
         await _db.SaveChangesAsync(ct);
@@ -381,7 +385,11 @@ public sealed class RemindersController : ControllerBase
         try
         {
             var result = await _workflow.SettleAsync(id, kind, dto, ct);
-            return Ok(new { data = result, message = "Reminder posted to Roznamcha successfully." });
+            var message = string.IsNullOrWhiteSpace(result.GenerateNextWarning)
+                ? "Reminder posted to Roznamcha successfully."
+                : $"Reminder posted to Roznamcha, but the next cycle was not created: {result.GenerateNextWarning}";
+            result.GenerateNextWarning = null;
+            return Ok(new { data = result, message });
         }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
@@ -523,8 +531,7 @@ public sealed class RemindersController : ControllerBase
         row.TransTypeId = dto.TransTypeId;
         row.Remarks = Clean(dto.Remarks, 2000);
         row.Attachment = Clean(dto.Attachment, 500);
-        row.IsActive = dto.IsActive;
-        row.AlertRoznamcha = dto.AlertRoznamcha;
+        SyncReceivableLifecycle(row, dto);
     }
 
     private static void Apply(ReminderPayable row, SaveReminderReceivableDto dto)
@@ -553,8 +560,23 @@ public sealed class RemindersController : ControllerBase
         row.TransTypeId = dto.TransTypeId;
         row.Remarks = Clean(dto.Remarks, 2000);
         row.Attachment = Clean(dto.Attachment, 500);
+        SyncPayableLifecycle(row, dto);
+    }
+
+    private static void SyncReceivableLifecycle(ReminderReceivable row, SaveReminderReceivableDto dto)
+    {
         row.IsActive = dto.IsActive;
-        row.InAlertRoznamcha = dto.InAlertRoznamcha;
+        row.IsInactive = !dto.IsActive;
+        row.IsNotRoznamcha = dto.IsNotRoznamcha;
+        row.AlertRoznamcha = !dto.IsNotRoznamcha;
+    }
+
+    private static void SyncPayableLifecycle(ReminderPayable row, SaveReminderReceivableDto dto)
+    {
+        row.IsActive = dto.IsActive;
+        row.IsInactive = !dto.IsActive;
+        row.IsNotRoznamcha = dto.IsNotRoznamcha;
+        row.InAlertRoznamcha = !dto.IsNotRoznamcha;
     }
 
     private async Task<string?> ResolveReminderAttachmentAsync(
@@ -635,6 +657,7 @@ public sealed class SaveReminderReceivableDto
     public string? Attachment { get; set; }
     public List<long>? LibraryDocumentIds { get; set; }
     public bool IsActive { get; set; } = true;
-    public bool AlertRoznamcha { get; set; }
-    public bool InAlertRoznamcha { get; set; }
+    public bool AlertRoznamcha { get; set; } = true;
+    public bool InAlertRoznamcha { get; set; } = true;
+    public bool IsNotRoznamcha { get; set; }
 }

@@ -70,19 +70,20 @@ public sealed class OcrPipelineCoordinator
             else
             {
                 uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
-                var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
-                if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
-                {
-                    await _receipt.WriteReceiptAsync(
-                        checkNo,
-                        parsed.InsuranceName ?? "Availity",
-                        amount,
-                        parsed.StatementDateParsed ?? DateTime.UtcNow,
-                        parsed.Attachment ?? fileName,
-                        orgId,
-                        userId,
-                        ct);
-                }
+            }
+
+            var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
+            if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
+            {
+                await _receipt.WriteReceiptAsync(
+                    checkNo,
+                    parsed.InsuranceName ?? "Availity",
+                    amount,
+                    parsed.StatementDateParsed ?? DateTime.UtcNow,
+                    parsed.Attachment ?? fileName,
+                    orgId,
+                    userId,
+                    ct);
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "AVAILITY", orgId, userId, ct);
@@ -206,19 +207,20 @@ public sealed class OcrPipelineCoordinator
             else
             {
                 uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
-                var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
-                if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
-                {
-                    await _receipt.WriteReceiptAsync(
-                        checkNo,
-                        parsed.InsuranceName ?? "LaSalle",
-                        amount,
-                        parsed.StatementDateParsed ?? DateTime.UtcNow,
-                        parsed.Attachment ?? fileName,
-                        orgId,
-                        userId,
-                        ct);
-                }
+            }
+
+            var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
+            if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
+            {
+                await _receipt.WriteReceiptAsync(
+                    checkNo,
+                    parsed.InsuranceName ?? "LaSalle",
+                    amount,
+                    parsed.StatementDateParsed ?? DateTime.UtcNow,
+                    parsed.Attachment ?? fileName,
+                    orgId,
+                    userId,
+                    ct);
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "LASALLE", orgId, userId, ct);
@@ -302,19 +304,20 @@ public sealed class OcrPipelineCoordinator
             else
             {
                 uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
-                var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
-                if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
-                {
-                    await _receipt.WriteReceiptAsync(
-                        checkNo,
-                        parsed.InsuranceName ?? "Zelis",
-                        amount,
-                        parsed.StatementDateParsed ?? DateTime.UtcNow,
-                        parsed.Attachment ?? fileName,
-                        orgId,
-                        userId,
-                        ct);
-                }
+            }
+
+            var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
+            if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
+            {
+                await _receipt.WriteReceiptAsync(
+                    checkNo,
+                    parsed.InsuranceName ?? "Zelis",
+                    amount,
+                    parsed.StatementDateParsed ?? DateTime.UtcNow,
+                    parsed.Attachment ?? fileName,
+                    orgId,
+                    userId,
+                    ct);
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "ZELIS", orgId, userId, ct);

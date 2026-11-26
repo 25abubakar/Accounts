@@ -21,15 +21,38 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
         _logger = logger;
     }
 
-    private string GetStorageFolder(int orgId)
+    private string GetWebRoot() =>
+        Path.GetFullPath(_env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot"));
+
+    /// <summary>Legacy LT OCR stored PDFs under wwwroot/Photos with a filename-only Attachment column.</summary>
+    private string GetPhotosFolder()
     {
-        var webRoot = _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
-        var folder = Path.Combine(webRoot, "uploads", "ocr-eob", orgId.ToString());
+        var folder = Path.Combine(GetWebRoot(), "Photos");
         if (!Directory.Exists(folder))
-        {
             Directory.CreateDirectory(folder);
-        }
         return folder;
+    }
+
+    private string GetModernStorageFolder(int orgId)
+    {
+        var folder = Path.Combine(GetWebRoot(), "uploads", "ocr-eob", orgId.ToString());
+        if (!Directory.Exists(folder))
+            Directory.CreateDirectory(folder);
+        return folder;
+    }
+
+    private static async Task<(string FileName, string FilePath)> SavePdfLikeLegacyAsync(
+        byte[] pdfBytes,
+        string originalFileName,
+        string photosFolder,
+        CancellationToken ct)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(originalFileName);
+        var ext = Path.GetExtension(originalFileName);
+        var fileName = $"{baseName}_{Guid.NewGuid():N}{ext}";
+        var filePath = Path.Combine(photosFolder, fileName);
+        await File.WriteAllBytesAsync(filePath, pdfBytes, ct);
+        return (fileName, filePath);
     }
 
     private static string GetFillSource(string? source) => source switch
@@ -50,15 +73,9 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
         string? userId,
         CancellationToken ct = default)
     {
-        var photosFolder = GetStorageFolder(orgId);
-        var baseName = Path.GetFileNameWithoutExtension(originalFileName);
-        var ext = Path.GetExtension(originalFileName);
-        var fileName = $"{baseName}_{Guid.NewGuid():N}{ext}";
-        var filePath = Path.Combine(photosFolder, fileName);
-        await File.WriteAllBytesAsync(filePath, pdfBytes, ct);
-
-        var relativePath = Path.Combine("uploads", "ocr-eob", orgId.ToString(), fileName).Replace('\\', '/');
-        parsed.Attachment = relativePath;
+        var (fileName, filePath) = await SavePdfLikeLegacyAsync(
+            pdfBytes, originalFileName, GetPhotosFolder(), ct);
+        parsed.Attachment = fileName;
 
         try
         {
@@ -71,7 +88,7 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
             {
                 OrgId = orgId,
                 Eob_Date = parsed.StatementDate,
-                Attachment = relativePath,
+                Attachment = fileName,
                 Check_EFT = parsed.CheckEFT,
                 Tot_PaidAmt = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount,
                 StatusId = parsed.DocumentTotals != null ? 1064 : 1065,
@@ -243,12 +260,8 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
         string? userId,
         CancellationToken ct = default)
     {
-        var photosFolder = GetStorageFolder(orgId);
-        var safeBaseName = Path.GetFileNameWithoutExtension(originalFileName);
-        var extension = Path.GetExtension(originalFileName);
-        var fileName = $"{safeBaseName}_{Guid.NewGuid():N}{extension}";
-        var filePath = Path.Combine(photosFolder, fileName);
-        await File.WriteAllBytesAsync(filePath, pdfBytes, ct);
+        var (fileName, filePath) = await SavePdfLikeLegacyAsync(
+            pdfBytes, originalFileName, GetPhotosFolder(), ct);
 
         try
         {
@@ -264,9 +277,8 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
                     .SingleOrDefaultAsync(x => x.Id == existingHeaderId && x.OrgId == orgId && x.EobAttId == existingUploadId, ct)
                     ?? throw new InvalidOperationException("The existing OCR header was not found in the current tenant.");
 
-                var relativePath = Path.Combine("uploads", "ocr-eob", orgId.ToString(), fileName).Replace('\\', '/');
-                parsed.Attachment = relativePath;
-                existingUpload.Attachment = relativePath;
+                parsed.Attachment = fileName;
+                existingUpload.Attachment = fileName;
                 existingUpload.Eob_Date = parsed.StatementDate;
                 existingUpload.Check_EFT = parsed.CheckEFT;
                 existingUpload.Tot_PaidAmt = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount;
@@ -691,7 +703,10 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
                 return (currentPath, safeName);
         }
 
-        var currentByName = Path.Combine(GetStorageFolder(orgId), safeName);
+        var photosPath = Path.Combine(GetPhotosFolder(), safeName);
+        if (File.Exists(photosPath)) return (photosPath, safeName);
+
+        var currentByName = Path.Combine(GetModernStorageFolder(orgId), safeName);
         if (File.Exists(currentByName)) return (currentByName, safeName);
 
         var privatePath = Path.Combine(_env.ContentRootPath, "App_Data", "OcrEob", orgId.ToString(), safeName);
@@ -899,15 +914,28 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
     {
         if (string.IsNullOrWhiteSpace(checkEFT)) return null;
 
-        var header = await _db.OcrDocHeaders.FirstOrDefaultAsync(x =>
-            x.Check_EFT == checkEFT &&
-            x.Source == source &&
-            x.OrgId == orgId, ct);
+        var upload = await _db.OcrUploadedRecords.AsNoTracking()
+            .Where(x => x.OrgId == orgId && x.Source == source && x.Check_EFT == checkEFT)
+            .OrderByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+
+        if (upload != null)
+        {
+            var headerByUpload = await _db.OcrDocHeaders
+                .Where(x => x.OrgId == orgId && x.EobAttId == upload.Id)
+                .OrderByDescending(x => x.Id)
+                .FirstOrDefaultAsync(ct);
+            if (headerByUpload != null)
+                return (true, headerByUpload.Id, upload.Id);
+        }
+
+        var header = await _db.OcrDocHeaders
+            .Where(x => x.Check_EFT == checkEFT && x.OrgId == orgId && x.Source == source)
+            .OrderByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
 
         if (header != null)
-        {
             return (true, header.Id, header.EobAttId ?? 0);
-        }
 
         return null;
     }

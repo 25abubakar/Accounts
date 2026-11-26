@@ -306,6 +306,8 @@ public sealed class RoznamchaService(
             CreatedOnUtc = DateTime.UtcNow
         };
         if (isTransfer) row.InternalTransferGroupId = Guid.NewGuid();
+        if (!request.EntryStatusId.HasValue)
+            request.EntryStatusId = await ResolveDefaultEnteredStatusIdAsync(entryTypeId, ct);
         Apply(row, request, net, tax, isUsd);
         await ExecuteInTransactionAsync(async () =>
         {
@@ -314,6 +316,9 @@ public sealed class RoznamchaService(
                 ? await references.PaymentReferenceAsync(current.TenantId, ct)
                 : await references.ReceiptReferenceAsync(current.TenantId, ct);
             var counterpart = isTransfer ? await NewTransferCounterpartAsync(row, entryTypeId, ct) : null;
+            await EnsureEnteredStatusAsync(row, entryTypeId, ct);
+            if (counterpart != null)
+                await EnsureEnteredStatusAsync(counterpart, entryTypeId == 1 ? 2 : 1, ct);
             db.RoznamchaEntries.Add(row);
             if (counterpart != null)
             {
@@ -344,6 +349,8 @@ public sealed class RoznamchaService(
         var inventoryPurchase = entryTypeId == 1
             ? await db.SaleRoznamchaStockReceipts.FirstOrDefaultAsync(x => x.RoznamchaEntryId == id, ct)
             : null;
+        if (row.IsSettled)
+            throw new InvalidOperationException("Settled transaction cannot be edited.");
         if (row.IsLocked && inventoryPurchase == null)
             throw new InvalidOperationException("Locked transaction cannot be edited.");
         var counterpart = await FindTransferCounterpartAsync(row, ct);
@@ -419,6 +426,10 @@ public sealed class RoznamchaService(
                 entry.UpdatedByUserId = current.UserId;
                 entry.UpdatedOnUtc = DateTime.UtcNow;
                 if (!string.IsNullOrWhiteSpace(remarks)) entry.Remarks = Clean(remarks, 2000);
+                var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, entry.RoznamchaTypeId, ct);
+                var deletedStatusId = await RoznamchaStatusCatalog.FindStatusIdAsync(db, processName, "Deleted", ct);
+                if (deletedStatusId.HasValue)
+                    entry.EnterStatusId = deletedStatusId.Value;
             }
             await db.SaveChangesAsync(ct);
             foreach (var entry in entries) await AddProcessLogAsync(entry.Id, "SoftDeleted", remarks, ct);
@@ -517,8 +528,12 @@ public sealed class RoznamchaService(
         }
 
         var matched = 0;
+        var settledEntryIds = new HashSet<long>();
         foreach (var entry in entries)
         {
+            if (settledEntryIds.Contains(entry.Id))
+                continue;
+
             var accountIds = new[] { entry.FromAccountId, entry.ToAccountId }
                 .Where(id => id.HasValue && statementAccountIds.Contains(id.Value))
                 .Select(id => id!.Value)
@@ -528,7 +543,7 @@ public sealed class RoznamchaService(
             BankStatement? bankMatch = null;
             foreach (var accountId in accountIds)
             {
-                bankMatch = await FindBankStatementMatchAsync(entry, accountId, isReceipt, ct);
+                bankMatch = await FindBankStatementMatchAsync(entry, accountId, isReceipt, dateFrom, dateTo, ct);
                 if (bankMatch != null)
                     break;
             }
@@ -536,10 +551,21 @@ public sealed class RoznamchaService(
             if (bankMatch == null)
                 continue;
 
+            // Legacy SettledAccountEntryAsync: rows sharing InstrumentNo (e.g. bill + tax) settle together.
+            var rozBatch = new List<RoznamchaEntry> { entry };
+            if (!string.IsNullOrWhiteSpace(entry.InstrumentNo))
+            {
+                rozBatch = entries
+                    .Where(x => !settledEntryIds.Contains(x.Id)
+                        && string.Equals(x.InstrumentNo, entry.InstrumentNo, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+
             // The active legacy ShowPayment flow always moves a successfully bank-matched
             // payment to Settled (20). IsManual belongs to the bank statement audit flag;
             // it must not divert the journal row to a different status.
             var nextStatusId = settledStatusId;
+            var bankRef = bankMatch.ReferenceNumber ?? bankMatch.BankRef ?? bankMatch.TransactionReferenceNumber;
             bankMatch.IsSettled = true;
             bankMatch.IsManual = entry.IsManual;
             bankMatch.MatchedRoznamchaEntryId = entry.Id;
@@ -547,23 +573,27 @@ public sealed class RoznamchaService(
             bankMatch.UpdatedByUserId = current.UserId;
             bankMatch.UpdatedOnUtc = DateTime.UtcNow;
 
-            entry.BankLtRef = bankMatch.ReferenceNumber ?? bankMatch.BankRef ?? bankMatch.TransactionReferenceNumber;
-            entry.IsSettled = true;
-            entry.EnterStatusId = nextStatusId;
-            entry.UpdatedByUserId = current.UserId;
-            entry.UpdatedOnUtc = DateTime.UtcNow;
-
-            db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+            foreach (var roz in rozBatch)
             {
-                TenantId = current.TenantId,
-                RoznamchaEntryId = entry.Id,
-                Action = "SettledBank",
-                Notes = Clean(comments ?? $"Matched bank statement {bankMatch.ReferenceNumber ?? bankMatch.Id.ToString()}", 2000),
-                StatusId = nextStatusId,
-                ProcessedByUserId = current.UserId,
-                ProcessedOnUtc = DateTime.UtcNow
-            });
-            matched++;
+                roz.BankLtRef = bankRef;
+                roz.IsSettled = true;
+                roz.EnterStatusId = nextStatusId;
+                roz.UpdatedByUserId = current.UserId;
+                roz.UpdatedOnUtc = DateTime.UtcNow;
+
+                db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+                {
+                    TenantId = current.TenantId,
+                    RoznamchaEntryId = roz.Id,
+                    Action = "SettledBank",
+                    Notes = Clean(comments ?? $"Matched bank statement {bankMatch.ReferenceNumber ?? bankMatch.Id.ToString()}", 2000),
+                    StatusId = nextStatusId,
+                    ProcessedByUserId = current.UserId,
+                    ProcessedOnUtc = DateTime.UtcNow
+                });
+                settledEntryIds.Add(roz.Id);
+                matched++;
+            }
         }
 
         if (matched > 0)
@@ -742,8 +772,16 @@ public sealed class RoznamchaService(
         RoznamchaEntry entry,
         int chartAccountId,
         bool isReceipt,
+        DateOnly dateFrom,
+        DateOnly dateTo,
         CancellationToken ct)
     {
+        // Receipt on the "from" bank account for an internal transfer is an outflow (bank debit), legacy ledger style.
+        var matchAsPaymentDebit = isReceipt
+            && entry.FromAccountId == chartAccountId
+            && entry.TransTypeId == 8;
+        var useReceiptCredit = isReceipt && !matchAsPaymentDebit;
+
         var baseQuery = db.BankStatements.Where(x =>
             x.ChartAccountId == chartAccountId && !x.IsSettled);
 
@@ -752,18 +790,26 @@ public sealed class RoznamchaService(
             var byInstrument = await baseQuery
                 .Where(x => x.InstrumentNo == entry.InstrumentNo)
                 .ToListAsync(ct);
-            var match = PickAmountMatch(byInstrument, entry, isReceipt);
+            var match = PickAmountMatch(byInstrument, entry, useReceiptCredit);
             if (match != null)
                 return match;
 
-            if (byInstrument.Count == 1)
+            if (byInstrument.Count > 0)
                 return byInstrument[0];
         }
 
-        var byDate = await baseQuery
+        var byTransDate = await baseQuery
             .Where(x => x.PostingDate == entry.TransDate)
             .ToListAsync(ct);
-        return PickAmountMatch(byDate, entry, isReceipt);
+        var onDate = PickAmountMatch(byTransDate, entry, useReceiptCredit);
+        if (onDate != null)
+            return onDate;
+
+        // Legacy loads statement lines in the filter date range, then matches amount (not only exact TransDate).
+        var inRange = await baseQuery
+            .Where(x => x.PostingDate >= dateFrom && x.PostingDate <= dateTo)
+            .ToListAsync(ct);
+        return PickAmountMatch(inRange, entry, useReceiptCredit);
     }
 
     private static BankStatement? PickAmountMatch(
@@ -1256,6 +1302,19 @@ public sealed class RoznamchaService(
     private async Task<bool> IsUsdCurrencyAsync(int? currencyId, CancellationToken ct) =>
         currencyId.HasValue && await db.AccountsCurrencies.AsNoTracking()
             .AnyAsync(x => x.Id == currencyId.Value && x.IsActive && x.Code == "USD", ct);
+
+    private Task<int?> ResolveDefaultEnteredStatusIdAsync(int entryTypeId, CancellationToken ct)
+    {
+        var processName = entryTypeId == 1 ? "Payment" : "Receipt";
+        return RoznamchaStatusCatalog.FindStatusIdAsync(db, processName, "Entered", ct);
+    }
+
+    private async Task EnsureEnteredStatusAsync(RoznamchaEntry entry, int entryTypeId, CancellationToken ct)
+    {
+        if (entry.IsDeleted || entry.EnterStatusId.HasValue)
+            return;
+        entry.EnterStatusId = await ResolveDefaultEnteredStatusIdAsync(entryTypeId, ct);
+    }
 
     private static void Apply(RoznamchaEntry row, SaveRoznamchaEntryRequest request, decimal net, decimal tax, bool isUsd)
     {
@@ -1868,13 +1927,69 @@ public sealed class RoznamchaService(
         var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(
             x => x.Id == id && x.TenantId == current.TenantId && !x.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Transaction was not found.");
-        if (entry.IsLocked)
-            throw new InvalidOperationException("This transaction is locked and cannot be edited.");
+        if (entry.IsSettled)
+            throw new InvalidOperationException("Settled transaction cannot be edited.");
 
+        var touched = false;
         if (request.Description != null)
+        {
             entry.Descriptions = Clean(request.Description, 2000);
+            touched = true;
+        }
         if (request.Remarks != null)
+        {
             entry.Remarks = Clean(request.Remarks, 2000);
+            touched = true;
+        }
+        if (request.InstrumentNo != null)
+        {
+            entry.InstrumentNo = Clean(request.InstrumentNo, 100);
+            entry.IsManual = true;
+            touched = true;
+        }
+        if (request.BankLtRef != null)
+        {
+            entry.BankLtRef = Clean(request.BankLtRef, 100);
+            touched = true;
+        }
+        if (request.Adjustment.HasValue)
+        {
+            entry.Adjustment = decimal.Round(request.Adjustment.Value, 2, MidpointRounding.AwayFromZero);
+            touched = true;
+        }
+        if (request.Amount.HasValue)
+        {
+            entry.Amount = decimal.Round(request.Amount.Value, 2, MidpointRounding.AwayFromZero);
+            touched = true;
+        }
+        if (request.UsdAmount.HasValue)
+        {
+            entry.UsdAmount = decimal.Round(request.UsdAmount.Value, 2, MidpointRounding.AwayFromZero);
+            touched = true;
+        }
+        if (request.Qty.HasValue)
+        {
+            entry.Qty = decimal.Round(request.Qty.Value, 2, MidpointRounding.AwayFromZero);
+            touched = true;
+        }
+        if (request.Rate.HasValue)
+        {
+            entry.Rate = decimal.Round(request.Rate.Value, 2, MidpointRounding.AwayFromZero);
+            touched = true;
+        }
+        if (request.LibRef != null)
+        {
+            entry.LibRef = Clean(request.LibRef, 200);
+            touched = true;
+        }
+        if (request.ProjectId.HasValue)
+        {
+            entry.ProjectId = request.ProjectId;
+            touched = true;
+        }
+
+        if (!touched)
+            throw new InvalidOperationException("No grid changes were provided.");
 
         entry.UpdatedOnUtc = DateTime.UtcNow;
         entry.UpdatedByUserId = current.UserId;

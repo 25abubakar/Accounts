@@ -310,9 +310,14 @@ public sealed class BillingProcedureCode
 public sealed class BillingDocumentProcess
 {
     [Key] public int Id { get; set; }
+    public int? TenantId { get; set; }
     [MaxLength(200)] public string? EntryRef { get; set; }
     [MaxLength(200)] public string? D_Ref { get; set; }
     [MaxLength(500)] public string? Attachment { get; set; }
+    [MaxLength(500)] public string? AttachmentPath { get; set; }
+    public int? ProcessId { get; set; }
+    public int? EntryId { get; set; }
+    [MaxLength(2000)] public string? Remarks { get; set; }
     public DateTime? CreatedDate { get; set; }
 }
 

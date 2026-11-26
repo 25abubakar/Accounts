@@ -24,6 +24,8 @@ public sealed class BillingReceiptRozController : ControllerBase
     private readonly IBillingService _billing;
     private readonly IFileStorageService _files;
     private readonly IReferenceGeneratorService _references;
+    private readonly ILibraryService _library;
+    private readonly IRoznamchaService _roznamcha;
 
     public BillingReceiptRozController(
         ApplicationDbContext db,
@@ -32,7 +34,9 @@ public sealed class BillingReceiptRozController : ControllerBase
         RbacService rbac,
         IBillingService billing,
         IFileStorageService files,
-        IReferenceGeneratorService references)
+        IReferenceGeneratorService references,
+        ILibraryService library,
+        IRoznamchaService roznamcha)
     {
         _db = db;
         _tenant = tenant;
@@ -41,6 +45,8 @@ public sealed class BillingReceiptRozController : ControllerBase
         _billing = billing;
         _files = files;
         _references = references;
+        _library = library;
+        _roznamcha = roznamcha;
     }
 
     private string? UserId() => User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -174,6 +180,225 @@ public sealed class BillingReceiptRozController : ControllerBase
         request.EntryId = id;
         var ok = await _billing.AddProcessLogAsync(_tenant.RequiredTenantId, request, UserId(), ct);
         return ok ? Ok(new { success = true, message = "Process log saved." }) : NotFound(new { success = false, message = "Entry was not found." });
+    }
+
+  private const int BillingReceiptDocumentProcessId = 20;
+
+    [HttpGet("document-process")]
+    public async Task<IActionResult> ListDocumentProcess([FromQuery] string entryRef, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("VIEW", ct))
+            return Forbid();
+        if (string.IsNullOrWhiteSpace(entryRef))
+            return BadRequest(new { message = "entryRef is required." });
+
+        var tenantId = _tenant.RequiredTenantId;
+        var rows = await _db.BillingDocumentProcesses.AsNoTracking()
+            .Where(x => x.EntryRef == entryRef.Trim())
+            .OrderBy(x => x.Id)
+            .Select(x => new BillingDocumentProcessRowDto
+            {
+                Id = x.Id,
+                EntryRef = x.EntryRef,
+                D_Ref = x.D_Ref,
+                Attachment = x.Attachment,
+                AttachmentPath = x.AttachmentPath,
+                Remarks = x.Remarks,
+                CreatedDate = x.CreatedDate,
+            })
+            .ToListAsync(ct);
+
+        return Ok(rows);
+    }
+
+    [HttpPost("document-process")]
+    [RequestSizeLimit(20 * 1024 * 1024)]
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> CreateDocumentProcess(
+        [FromForm] BillingDocumentProcessSaveRequest request,
+        [FromForm] IFormFile? file,
+        CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
+            return Forbid();
+
+        var entryRef = request.EntryRef?.Trim();
+        if (string.IsNullOrWhiteSpace(entryRef))
+            return BadRequest(new { message = "entryRef is required." });
+
+        var tenantId = _tenant.RequiredTenantId;
+        var entry = await _db.RoznamchaEntries.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Ref == entryRef, ct);
+        if (entry == null)
+            return NotFound(new { message = "Receipt entry was not found for this reference." });
+
+        string? storedFileName = null;
+        if (file is { Length: > 0 })
+        {
+            var stored = await _files.SaveAccountsFileAsync(tenantId, file, ct);
+            storedFileName = stored.FileName;
+        }
+
+        var last = await _db.BillingDocumentProcesses.AsNoTracking()
+            .Where(x => x.EntryRef == entryRef)
+            .OrderByDescending(x => x.Id)
+            .Select(x => x.D_Ref)
+            .FirstOrDefaultAsync(ct);
+
+        var dRef = BuildNextDocumentRef(entryRef, last);
+        var row = new BillingDocumentProcess
+        {
+            TenantId = tenantId,
+            EntryRef = entryRef,
+            EntryId = request.EntryId.HasValue ? (int?)request.EntryId.Value : (int?)entry.Id,
+            ProcessId = BillingReceiptDocumentProcessId,
+            D_Ref = dRef,
+            Attachment = storedFileName ?? entry.Attachment,
+            AttachmentPath = storedFileName ?? entry.Attachment,
+            Remarks = request.Remarks?.Trim(),
+            CreatedDate = DateTime.UtcNow,
+        };
+        _db.BillingDocumentProcesses.Add(row);
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new BillingDocumentProcessRowDto
+        {
+            Id = row.Id,
+            EntryRef = row.EntryRef,
+            D_Ref = row.D_Ref,
+            Attachment = row.Attachment,
+            AttachmentPath = row.AttachmentPath,
+            Remarks = row.Remarks,
+            CreatedDate = row.CreatedDate,
+        });
+    }
+
+    [HttpPut("document-process/{id:int}")]
+    public async Task<IActionResult> UpdateDocumentProcess(
+        int id,
+        [FromBody] BillingDocumentProcessSaveRequest request,
+        CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
+            return Forbid();
+
+        var tenantId = _tenant.RequiredTenantId;
+        var row = await _db.BillingDocumentProcesses
+            .FirstOrDefaultAsync(x => x.Id == id && (x.TenantId == null || x.TenantId == tenantId), ct);
+        if (row == null)
+            return NotFound();
+
+        if (!string.IsNullOrWhiteSpace(request.Remarks))
+            row.Remarks = request.Remarks.Trim();
+
+        await _db.SaveChangesAsync(ct);
+        return Ok(new { success = true });
+    }
+
+    [HttpDelete("document-process/{id:int}")]
+    public async Task<IActionResult> DeleteDocumentProcess(int id, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
+            return Forbid();
+
+        var tenantId = _tenant.RequiredTenantId;
+        var row = await _db.BillingDocumentProcesses
+            .FirstOrDefaultAsync(x => x.Id == id && (x.TenantId == null || x.TenantId == tenantId), ct);
+        if (row == null)
+            return NotFound();
+
+        _db.BillingDocumentProcesses.Remove(row);
+        await _db.SaveChangesAsync(ct);
+        return Ok(new { success = true });
+    }
+
+    [HttpGet("document-process/{id:int}/download")]
+    public async Task<IActionResult> DownloadDocumentProcess(int id, [FromQuery] bool inline = false, CancellationToken ct = default)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("VIEW", ct))
+            return Forbid();
+
+        var tenantId = _tenant.RequiredTenantId;
+        var row = await _db.BillingDocumentProcesses.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == id && (x.TenantId == null || x.TenantId == tenantId), ct);
+        if (row == null)
+            return NotFound(new { message = "Document row was not found." });
+
+        var file = await OpenBillingDocumentProcessFileAsync(row, ct);
+        if (file == null)
+            return NotFound(new { message = "The attachment file was not found on the server." });
+
+        if (inline)
+        {
+            Response.Headers.ContentDisposition = "inline";
+            return File(file.Value.Stream, file.Value.ContentType, enableRangeProcessing: true);
+        }
+
+        return File(file.Value.Stream, file.Value.ContentType, file.Value.FileName, enableRangeProcessing: true);
+    }
+
+    private async Task<(Stream Stream, string ContentType, string FileName)?> OpenBillingDocumentProcessFileAsync(
+        BillingDocumentProcess row, CancellationToken ct)
+    {
+        var stored = row.AttachmentPath?.Trim();
+        if (string.IsNullOrWhiteSpace(stored))
+            stored = row.Attachment?.Trim();
+        if (string.IsNullOrWhiteSpace(stored))
+            return null;
+
+        var fromStore = await _files.OpenAccountsFileAsync(stored, ct);
+        if (fromStore != null)
+            return fromStore;
+
+        var resolved = await _library.ResolveStoredFileAsync(stored, stored, null, row.CreatedDate, ct);
+        if (resolved != null && System.IO.File.Exists(resolved.Value.Path))
+        {
+            var stream = new FileStream(resolved.Value.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return (stream, resolved.Value.ContentType, resolved.Value.FileName);
+        }
+
+        var legacy = await _library.ResolveLegacyAttachmentAsync(stored, row.CreatedDate, ct);
+        if (legacy != null && System.IO.File.Exists(legacy.Value.Path))
+        {
+            var stream = new FileStream(legacy.Value.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return (stream, legacy.Value.ContentType, legacy.Value.FileName);
+        }
+
+        if (row.EntryId is > 0)
+        {
+            var entryFile = await _roznamcha.OpenLegacyEntryFileAsync(row.EntryId.Value, ct);
+            if (entryFile != null)
+                return entryFile;
+        }
+
+        if (!string.IsNullOrWhiteSpace(row.EntryRef))
+        {
+            var tenantId = _tenant.RequiredTenantId;
+            var entryId = await _db.RoznamchaEntries.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.Ref == row.EntryRef!.Trim())
+                .Select(x => x.Id)
+                .FirstOrDefaultAsync(ct);
+            if (entryId > 0)
+            {
+                var entryFile = await _roznamcha.OpenLegacyEntryFileAsync(entryId, ct);
+                if (entryFile != null)
+                    return entryFile;
+            }
+        }
+
+        return null;
+    }
+
+    private static string BuildNextDocumentRef(string entryRef, string? lastRef)
+    {
+        if (string.IsNullOrWhiteSpace(lastRef))
+            return $"Doc-{entryRef}-1";
+
+        var parts = lastRef.Split('-', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length >= 2 && int.TryParse(parts[^1], out var index))
+            return $"{string.Join('-', parts[..^1])}-{index + 1}";
+
+        return $"Doc-{entryRef}-1";
     }
 
     [HttpGet("{id:long}/attachments")]

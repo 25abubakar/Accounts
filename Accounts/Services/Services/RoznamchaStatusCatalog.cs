@@ -38,4 +38,29 @@ public static class RoznamchaStatusCatalog
             .Select(x => x.Code).FirstOrDefaultAsync(ct);
         return code?.ToUpperInvariant() switch { "PAYMENT" => "Payment", "RECEIPT" => "Receipt", _ => null };
     }
+
+    public static async Task<int?> FindStatusIdAsync(
+        ApplicationDbContext db, string? processName, string statusName, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(statusName)) return null;
+        var normalized = statusName.Trim().ToUpper();
+        var activeStatuses = db.PlatformSettingStatuses.AsNoTracking().Where(s => s.IsActive);
+
+        if (!string.IsNullOrWhiteSpace(processName))
+        {
+            var scoped = await (
+                from s in activeStatuses
+                join m in db.PlatformSettingProcessStatuses.AsNoTracking() on s.Id equals m.StatusId
+                join p in db.PlatformSettingProcesses.AsNoTracking() on m.ProcessId equals p.Id
+                where p.IsActive && p.Name == processName && s.Name.ToUpper() == normalized
+                select (int?)s.Id
+            ).FirstOrDefaultAsync(ct);
+            if (scoped.HasValue) return scoped;
+        }
+
+        return await activeStatuses
+            .Where(s => s.Name.ToUpper() == normalized)
+            .Select(s => (int?)s.Id)
+            .FirstOrDefaultAsync(ct);
+    }
 }

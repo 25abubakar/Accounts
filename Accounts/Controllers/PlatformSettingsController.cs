@@ -17,8 +17,12 @@ namespace Accounts.Controllers;
 [Produces("application/json")]
 public sealed partial class PlatformSettingsController(
     ApplicationDbContext db,
-    ITenantService tenant) : ControllerBase
+    ITenantService tenant,
+    RbacService rbac,
+    TenantPermissionService tenantPermissions) : ControllerBase
 {
+    private const string RoutePath = "/settings/configuration";
+
     [HttpGet]
     public async Task<IActionResult> Get(CancellationToken ct)
     {
@@ -184,7 +188,7 @@ public sealed partial class PlatformSettingsController(
     [HttpDelete("process-statuses/{id:int}")]
     public async Task<IActionResult> DeleteProcessStatus(int id, CancellationToken ct)
     {
-        if (!CanMutate()) return Forbid();
+        if (!await CanMutateAsync("DELETE", ct)) return Forbid();
         var row = await db.PlatformSettingProcessStatuses.SingleOrDefaultAsync(x => x.Id == id, ct);
         if (row == null) return NotFound(new { message = "Process status mapping not found." });
         db.PlatformSettingProcessStatuses.Remove(row);
@@ -248,7 +252,7 @@ public sealed partial class PlatformSettingsController(
 
     private async Task<IActionResult> SaveProcessStatusAsync(int? id, SaveProcessStatusDto dto, CancellationToken ct)
     {
-        if (!CanMutate()) return Forbid();
+        if (!await CanMutateAsync(id.HasValue ? "EDIT" : "ADD", ct)) return Forbid();
         var process = await db.PlatformSettingProcesses.AsNoTracking().SingleOrDefaultAsync(x => x.Id == dto.ProcessId, ct);
         var status = await db.PlatformSettingStatuses.AsNoTracking().SingleOrDefaultAsync(x => x.Id == dto.StatusId, ct);
         if (process == null || status == null)
@@ -375,9 +379,44 @@ public sealed partial class PlatformSettingsController(
         return Ok(new { message = "Setting value deleted successfully." });
     }
 
-    private Task<bool> CanMutateAsync(string action, CancellationToken ct) => Task.FromResult(CanMutate());
+    private Task<bool> CanMutateAsync(string action, CancellationToken ct) =>
+        HasActionAsync(action, ct);
 
-    private bool CanMutate() => TenantPermissionService.IsSuperAdmin(User);
+    private async Task<bool> HasActionAsync(string action, CancellationToken ct)
+    {
+        if (TenantPermissionService.IsSuperAdmin(User)) return true;
+        if (TenantPermissionService.IsTenantAdmin(User))
+            return await tenantPermissions.HasMenuRouteAsync(User, [RoutePath], action, ct);
+
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userId)) return false;
+        var staffId = await db.Persons.AsNoTracking()
+            .Where(x => x.IdentityUserId == userId && x.Staff != null)
+            .Select(x => (Guid?)x.Staff!.StaffId)
+            .FirstOrDefaultAsync(ct);
+        if (!staffId.HasValue) return false;
+
+        var menuIds = await db.Menus.AsNoTracking()
+            .Where(x => x.IsActive && x.Route == RoutePath)
+            .Select(x => x.Id)
+            .ToListAsync(ct);
+        if (menuIds.Count == 0) return false;
+
+        var normalized = action.Trim().ToUpperInvariant();
+        if (normalized == "VIEW" && await db.StaffMenuAccesses.AsNoTracking()
+                .AnyAsync(x => x.StaffId == staffId.Value && menuIds.Contains(x.MenuId) && x.IsAllow, ct))
+            return true;
+
+        foreach (var menuId in menuIds)
+        {
+            if (normalized == "VIEW" && await rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId}"))
+                return true;
+            if (await rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId}_{normalized}"))
+                return true;
+        }
+
+        return false;
+    }
 
     private static string? ValidateName(string? name) => string.IsNullOrWhiteSpace(name)
         ? "Name is required."

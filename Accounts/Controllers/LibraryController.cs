@@ -64,7 +64,7 @@ public sealed class LibraryController : ControllerBase
     [HttpGet("categories")]
     public async Task<IActionResult> GetCategories(CancellationToken ct)
     {
-        if (!await HasActionAsync(TypesRoute, "VIEW", ct)) return Forbid();
+        if (!await CanViewLibraryCatalogAsync(ct)) return Forbid();
         var rows = await _db.LibraryCategories.AsNoTracking()
             .OrderBy(x => x.DisplayOrder == 0 ? int.MaxValue : x.DisplayOrder).ThenBy(x => x.Name)
             .Select(x => new LibraryCategoryDto(x.Id, x.Code, x.Name, x.Description, x.DisplayOrder, x.IsActive))
@@ -121,7 +121,7 @@ public sealed class LibraryController : ControllerBase
     [HttpGet("types")]
     public async Task<IActionResult> GetTypes(CancellationToken ct)
     {
-        if (!await HasActionAsync(TypesRoute, "VIEW", ct)) return Forbid();
+        if (!await CanViewLibraryCatalogAsync(ct)) return Forbid();
 
         var rows = await _db.LibraryTypes.AsNoTracking().Where(x => x.ParentId == null)
             .OrderBy(x => x.DisplayOrder == 0 ? int.MaxValue : x.DisplayOrder)
@@ -216,7 +216,7 @@ public sealed class LibraryController : ControllerBase
     [HttpGet("sub-types")]
     public async Task<IActionResult> GetSubTypes([FromQuery] int? typeId, CancellationToken ct)
     {
-        if (!await HasActionAsync(TypesRoute, "VIEW", ct)) return Forbid();
+        if (!await CanViewLibraryCatalogAsync(ct)) return Forbid();
         var query = _db.LibraryTypes.AsNoTracking().Where(x => x.ParentId != null).Include(x => x.ParentType).AsQueryable();
         if (typeId.HasValue) query = query.Where(x => x.ParentId == typeId.Value);
         var rows = await query.OrderBy(x => x.DisplayOrder == 0 ? int.MaxValue : x.DisplayOrder).ThenBy(x => x.Name).ToListAsync(ct);
@@ -277,18 +277,32 @@ public sealed class LibraryController : ControllerBase
     }
 
     [HttpGet("documents")]
-    public async Task<IActionResult> GetDocuments([FromQuery] int? typeId, CancellationToken ct)
+    public async Task<IActionResult> GetDocuments(
+        [FromQuery] int? typeId,
+        [FromQuery] bool includeContext = false,
+        CancellationToken ct = default)
     {
         if (_tenant.IsSuperAdmin) return Ok(Array.Empty<LibraryDocumentDto>());
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "VIEW", ct)) return Forbid();
 
-        var rows = await SpListQuery.ExecAsync<LibraryDocumentListRow>(
-            _db,
-            "EXEC dbo.usp_Library_Documents_List @TenantId, @AssetKind, @TypeId",
-            ct,
-            SpListQuery.TenantId(_tenant.RequiredTenantId),
-            SpListQuery.NVarChar("@AssetKind", DocumentKind),
-            SpListQuery.IntNullable("@TypeId", typeId));
+        List<LibraryDocumentListRow> rows;
+        try
+        {
+            rows = await SpListQuery.ExecAsync<LibraryDocumentListRow>(
+                _db,
+                "EXEC dbo.usp_Library_Documents_List @TenantId, @AssetKind, @TypeId, @IncludeRoznamchaContext",
+                ct,
+                SpListQuery.TenantId(_tenant.RequiredTenantId),
+                SpListQuery.NVarChar("@AssetKind", DocumentKind),
+                SpListQuery.IntNullable("@TypeId", typeId),
+                SpListQuery.Bit("@IncludeRoznamchaContext", includeContext));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return StatusCode(StatusCodes.Status499ClientClosedRequest,
+                new { message = "Library document list was canceled before it finished loading." });
+        }
+
         return Ok(rows.Select(row => new LibraryDocumentDto(
             Id: row.Id,
             DocumentReference: row.DocumentReference ?? $"Doc-{row.Id}",
@@ -486,7 +500,20 @@ public sealed class LibraryController : ControllerBase
         return Ok(rows.Select(row => new LibraryTemplateDto(
             row.Id, row.LibraryTypeId, row.LibraryTypeName ?? string.Empty,
             row.LibrarySubTypeId, row.LibrarySubTypeName, row.Name, row.Description,
-            row.Content, row.IsActive, row.CreatedOnUtc)));
+            string.Empty, row.IsActive, row.CreatedOnUtc)));
+    }
+
+    [HttpGet("templates/{id:long}")]
+    public async Task<IActionResult> GetTemplate(long id, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin) return NotFound(new { message = "Library template not found." });
+        if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "VIEW", ct)) return Forbid();
+        var row = await _db.LibraryTemplates.AsNoTracking()
+            .Include(x => x.LibraryType)
+            .Include(x => x.LibrarySubType)
+            .SingleOrDefaultAsync(x => x.Id == id, ct);
+        if (row == null) return NotFound(new { message = "Library template not found." });
+        return Ok(ToTemplateDto(row));
     }
 
     [HttpPost("templates")]
@@ -545,17 +572,30 @@ public sealed class LibraryController : ControllerBase
     }
 
     [HttpGet("pictures")]
-    public async Task<IActionResult> GetPictures([FromQuery] int? typeId, CancellationToken ct)
+    public async Task<IActionResult> GetPictures(
+        [FromQuery] int? typeId,
+        [FromQuery] bool includeContext = false,
+        CancellationToken ct = default)
     {
         if (_tenant.IsSuperAdmin) return Ok(Array.Empty<LibraryPictureDto>());
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "VIEW", ct)) return Forbid();
-        var rows = await SpListQuery.ExecAsync<LibraryDocumentListRow>(
-            _db,
-            "EXEC dbo.usp_Library_Documents_List @TenantId, @AssetKind, @TypeId",
-            ct,
-            SpListQuery.TenantId(_tenant.RequiredTenantId),
-            SpListQuery.NVarChar("@AssetKind", PictureKind),
-            SpListQuery.IntNullable("@TypeId", typeId));
+        List<LibraryDocumentListRow> rows;
+        try
+        {
+            rows = await SpListQuery.ExecAsync<LibraryDocumentListRow>(
+                _db,
+                "EXEC dbo.usp_Library_Documents_List @TenantId, @AssetKind, @TypeId, @IncludeRoznamchaContext",
+                ct,
+                SpListQuery.TenantId(_tenant.RequiredTenantId),
+                SpListQuery.NVarChar("@AssetKind", PictureKind),
+                SpListQuery.IntNullable("@TypeId", typeId),
+                SpListQuery.Bit("@IncludeRoznamchaContext", includeContext));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return StatusCode(StatusCodes.Status499ClientClosedRequest,
+                new { message = "Library picture list was canceled before it finished loading." });
+        }
         return Ok(rows.Select(row => new LibraryPictureDto(
             row.Id, row.DocumentReference ?? $"Doc-{row.Id}", row.LibraryTypeId, row.LibraryTypeName ?? string.Empty,
             row.LibrarySubTypeId, row.LibrarySubTypeName, row.Title, row.Description,
@@ -750,6 +790,12 @@ public sealed class LibraryController : ControllerBase
         _db.GeneratedInvoices.Remove(row);
         await _db.SaveChangesAsync(ct);
         return Ok(new { message = "Invoice deleted successfully." });
+    }
+
+    private async Task<bool> CanViewLibraryCatalogAsync(CancellationToken ct)
+    {
+        if (await HasActionAsync(TypesRoute, "VIEW", ct)) return true;
+        return await HasActionAsync(DocumentsRoute, "VIEW", ct);
     }
 
     private async Task<bool> HasActionAsync(string route, string action, CancellationToken ct)

@@ -94,13 +94,7 @@ public sealed class CopayService(
                 .ToDictionaryAsync(b => b.ReferenceNumber!, ct)
             : new Dictionary<string, BankStatement>();
         var statusIds = entries.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToList();
-        var rawStatuses = await db.AccountsEntryStatuses.AsNoTracking()
-            .Where(x => statusIds.Contains(x.Id) && (x.TenantId == null || x.TenantId == tenantId))
-            .ToListAsync(ct);
-        var statuses = rawStatuses
-            .GroupBy(x => x.Id)
-            .Select(x => x.OrderByDescending(s => s.TenantId == tenantId).First())
-            .ToDictionary(x => x.Id);
+        var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
 
         var items = entries.Select(e =>
         {
@@ -116,9 +110,9 @@ public sealed class CopayService(
                 BankLtRef = e.BankLtRef,
                 BankRef = e.BankRef,
                 EnterStatusId = e.EnterStatusId,
-                EnterStatusName = status?.Name ?? GetStatusName(e.EnterStatusId),
-                StatusColor = status?.ColorCode,
-                StatusFontColor = status?.FontColor,
+                EnterStatusName = status.Name,
+                StatusColor = status.ColorCode,
+                StatusFontColor = status.FontColor,
                 IsSettled = e.IsSettled,
                 Remarks = e.Remarks,
                 MatchedBankStatementId = matchedBank?.Id,
@@ -391,13 +385,7 @@ public sealed class CopayService(
             .Where(x => x.TenantId == tenantId && accountIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.AccountName, ct);
         var statusIds = rows.Where(x => x.StatusId.HasValue).Select(x => x.StatusId!.Value).Distinct().ToList();
-        var rawStatuses = await db.AccountsEntryStatuses.AsNoTracking()
-            .Where(x => statusIds.Contains(x.Id) && (x.TenantId == null || x.TenantId == tenantId))
-            .ToListAsync(ct);
-        var statuses = rawStatuses
-            .GroupBy(x => x.Id)
-            .Select(x => x.OrderByDescending(s => s.TenantId == tenantId).First())
-            .ToDictionary(x => x.Id);
+        var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
 
         var items = rows.Select(r =>
         {
@@ -425,9 +413,9 @@ public sealed class CopayService(
             Remarks = r.Remarks,
             IsSettled = r.IsSettled,
             StatusId = r.StatusId,
-            StatusName = status?.Name ?? GetStatusName(r.StatusId),
-            StatusColor = status?.ColorCode,
-            StatusFontColor = status?.FontColor,
+            StatusName = status.Name,
+            StatusColor = status.ColorCode,
+            StatusFontColor = status.FontColor,
             AccountName = r.AcctId.HasValue && accountNames.TryGetValue(r.AcctId.Value, out var accountName) ? accountName : null,
             IsManual = r.IsManual,
             MatchedRoznamchaEntryId = r.MatchedRoznamchaEntryId
@@ -621,13 +609,7 @@ public sealed class CopayService(
             .ToListAsync(ct);
 
         var statusIds = rows.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToList();
-        var rawStatuses = await db.AccountsEntryStatuses.AsNoTracking()
-            .Where(x => statusIds.Contains(x.Id) && (x.TenantId == null || x.TenantId == tenantId))
-            .ToListAsync(ct);
-        var statuses = rawStatuses
-            .GroupBy(x => x.Id)
-            .Select(x => x.OrderByDescending(s => s.TenantId == tenantId).First())
-            .ToDictionary(x => x.Id);
+        var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
         var modeIds = rows.Where(x => x.TransModeId.HasValue).Select(x => x.TransModeId!.Value).Distinct().ToList();
         var modes = await db.AccountsTransModes.AsNoTracking().Where(x => modeIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
@@ -657,7 +639,7 @@ public sealed class CopayService(
 
         var items = rows.Select(r =>
         {
-            statuses.TryGetValue(r.EnterStatusId ?? 0, out var status);
+            statuses.TryGetValue(r.EnterStatusId ?? 0, out var statusStyle);
             accounts.TryGetValue(r.FromAccountId ?? 0, out var fromAcc);
             accounts.TryGetValue(r.ToAccountId ?? 0, out var toAcc);
 
@@ -698,15 +680,15 @@ public sealed class CopayService(
                 Qty = r.Qty,
                 Rate = r.Rate,
                 EnterStatusId = r.EnterStatusId,
-                EnterStatusName = status?.Name ?? GetStatusName(r.EnterStatusId),
+                EnterStatusName = statusStyle.Name,
                 IsDeleted = r.IsDeleted,
                 Attachment = r.Attachment,
                 Image = r.Attachment,
                 LibRef = r.LibRef,
                 Remarks = r.Remarks,
                 IsSettled = r.IsSettled,
-                StatusColor = status?.ColorCode,
-                StatusFontColor = status?.FontColor,
+                StatusColor = statusStyle.ColorCode,
+                StatusFontColor = statusStyle.FontColor,
                 CurrencyId = r.CurrencyId,
                 CurrencyCode = r.CurrencyId.HasValue && currencies.TryGetValue(r.CurrencyId.Value, out var code) ? code : null,
                 CreatedOnUtc = r.CreatedOnUtc,
@@ -761,13 +743,7 @@ public sealed class CopayService(
             .ToListAsync(ct);
         var statusIds = logs.Where(x => x.StatusId.HasValue).Select(x => x.StatusId!.Value)
             .Concat(links.Where(x => x.StatusId.HasValue).Select(x => x.StatusId!.Value)).Distinct().ToList();
-        var rawStatuses = await db.AccountsEntryStatuses.AsNoTracking()
-            .Where(x => statusIds.Contains(x.Id) && (x.TenantId == null || x.TenantId == tenantId))
-            .ToListAsync(ct);
-        var statusNames = rawStatuses
-            .GroupBy(x => x.Id)
-            .Select(x => x.OrderByDescending(s => s.TenantId == tenantId).First())
-            .ToDictionary(x => x.Id, x => x.Name);
+        var statusStyles = await LoadCopayStatusStylesAsync(statusIds, ct);
 
         var result = logs.Select(x => new CopayProcessLogDto
         {
@@ -776,7 +752,7 @@ public sealed class CopayService(
             Action = x.Action,
             Notes = x.Notes,
             StatusId = x.StatusId,
-            StatusName = x.StatusId.HasValue && statusNames.TryGetValue(x.StatusId.Value, out var name) ? name : GetStatusName(x.StatusId),
+            StatusName = x.StatusId.HasValue && statusStyles.TryGetValue(x.StatusId.Value, out var style) ? style.Name : null,
             ProcessedByUserId = x.ProcessedByUserId,
             ProcessedOnUtc = x.ProcessedOnUtc
         }).ToList();
@@ -792,7 +768,7 @@ public sealed class CopayService(
             Action = x.IsActive ? x.LinkType : $"{x.LinkType} (Un-set)",
             Notes = x.Remarks ?? $"{x.SourceReference} → {x.TargetReference}",
             StatusId = x.StatusId,
-            StatusName = x.StatusId.HasValue && statusNames.TryGetValue(x.StatusId.Value, out var name) ? name : GetStatusName(x.StatusId),
+            StatusName = x.StatusId.HasValue && statusStyles.TryGetValue(x.StatusId.Value, out var linkStyle) ? linkStyle.Name : null,
             ProcessedByUserId = x.IsActive ? x.CreatedByUserId : x.VoidedByUserId,
             ProcessedOnUtc = x.IsActive ? x.CreatedOnUtc : x.VoidedOnUtc ?? x.CreatedOnUtc
         }));
@@ -1968,16 +1944,53 @@ public sealed class CopayService(
         return null;
     }
 
-    private static string GetStatusName(int? statusId) => statusId switch
+    private sealed record CopayStatusStyle(string Name, string? ColorCode, string? FontColor);
+
+    private async Task<IReadOnlyDictionary<int, CopayStatusStyle>> LoadCopayStatusStylesAsync(
+        IEnumerable<int> statusIds, CancellationToken ct)
     {
-        StatusOpen => "Open / Pending",
-        StatusSettled => "Settled",
-        StatusMerchantFee => "Merchant Fee",
-        StatusSettledManually => "Settled Manually",
-        1081 or 1082 => "Settled with Bank",
-        22 => "Deleted",
-        _ => "Open"
-    };
+        var ids = statusIds.Where(x => x > 0).Distinct().ToList();
+        if (ids.Count == 0) return new Dictionary<int, CopayStatusStyle>();
+
+        var map = new Dictionary<int, CopayStatusStyle>();
+        var catalog = await RoznamchaStatusCatalog.Query(db, "Copay").Where(x => ids.Contains(x.Id)).ToListAsync(ct);
+        foreach (var row in catalog)
+            map[row.Id] = new CopayStatusStyle(row.Name, row.ColorCode, row.FontColor);
+
+        var missing = ids.Where(id => !map.ContainsKey(id)).ToList();
+        if (missing.Count == 0) return map;
+
+        var names = await db.PlatformSettingStatuses.AsNoTracking()
+            .Where(x => missing.Contains(x.Id))
+            .Select(x => new { x.Id, x.Name })
+            .ToListAsync(ct);
+        var colors = await db.PlatformSettingProcessStatuses.AsNoTracking()
+            .Where(x => missing.Contains(x.StatusId) && x.Process.IsActive && x.Process.Name == "Copay")
+            .Select(x => new
+            {
+                x.StatusId,
+                ColorCode = x.Color != null ? x.Color.ColorCode : null,
+                FontColor = x.Color != null ? x.Color.FontColor : null
+            })
+            .ToListAsync(ct);
+        var colorByStatus = colors
+            .GroupBy(x => x.StatusId)
+            .ToDictionary(x => x.Key, x => x.First());
+
+        foreach (var row in names)
+        {
+            colorByStatus.TryGetValue(row.Id, out var color);
+            map[row.Id] = new CopayStatusStyle(
+                row.Name,
+                color?.ColorCode,
+                color?.FontColor);
+        }
+
+        foreach (var id in missing.Where(id => !map.ContainsKey(id)))
+            map[id] = new CopayStatusStyle("Unspecified", null, null);
+
+        return map;
+    }
 
     private static string GetTransModeName(int? modeId) => modeId switch
     {

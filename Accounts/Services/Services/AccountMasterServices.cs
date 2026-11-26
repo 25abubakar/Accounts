@@ -372,8 +372,11 @@ public sealed class AccountService(
             ?? throw new KeyNotFoundException("Account was not found.");
         var isHiddenAccount = account.StatusId == 11 || !account.IsActive;
 
+        // Legacy Sp_VgetCustomerLedger: vgetRoznamcha where isSHow IS NULL (grid isSHow = 1 excluded).
+        // isLedger rows remain in the result; running balance skips deleted + isLedger.
+        // Running balance is computed over full history, then @DateFrom/@DateTo filter is applied.
         var query = db.RoznamchaEntries.AsNoTracking()
-            .Where(x => !x.IsDeleted && (x.FromAccountId == id || x.ToAccountId == id));
+            .Where(x => x.FromAccountId == id || x.ToAccountId == id);
         if (hidden)
         {
             if (!isHiddenAccount)
@@ -381,10 +384,27 @@ public sealed class AccountService(
         }
         else
         {
-            query = query.Where(x => x.IsShow && !x.IsLedger);
+            // Legacy ledger: isSHow IS NULL. Copay/other use IsShow=0; Payment & Receipt list rows use IsShow=1 (same legacy NULL).
+            query = query.Where(x =>
+                x.RoznamchaTypeId == 1 || x.RoznamchaTypeId == 2
+                    ? x.IsShow
+                    : !x.IsShow);
         }
-        if (from.HasValue) query = query.Where(x => x.TransDate >= from.Value);
-        if (to.HasValue) query = query.Where(x => x.TransDate <= to.Value);
+
+        var typeCodeMap = await db.AccountsRoznamchaTypes.AsNoTracking()
+            .ToDictionaryAsync(x => x.Id, x => x.Code, ct);
+        var typeNameMap = await db.AccountsRoznamchaTypes.AsNoTracking()
+            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        var statusStyles = (await db.PlatformSettingProcessStatuses.AsNoTracking()
+            .Select(x => new
+            {
+                ProcessName = x.Process.Name,
+                x.StatusId,
+                ColorCode = x.Color == null ? null : x.Color.ColorCode,
+                FontColor = x.Color == null ? null : x.Color.FontColor,
+            })
+            .ToListAsync(ct))
+            .ToDictionary(x => (x.ProcessName.ToUpperInvariant(), x.StatusId));
 
         // Resolve the complete ledger row in one SQL query. Besides removing the
         // previous DbContext concurrency failure, this avoids seven lookup
@@ -429,8 +449,10 @@ public sealed class AccountService(
                 e.InstrumentNo,
                 e.Descriptions,
                 e.Amount,
+                e.UsdAmount,
                 e.Adjustment,
                 e.IsShow,
+                e.IsLedger,
                 e.Attachment,
                 e.Remarks,
                 e.IsDeleted,
@@ -439,6 +461,8 @@ public sealed class AccountService(
                 e.TaxRate,
                 e.TaxAmt,
                 e.CreatedOnUtc,
+                e.EnterStatusId,
+                e.RoznamchaTypeId,
                 Type = roznamchaType != null ? roznamchaType.Name : null,
                 Category = category != null ? category.Name : null,
                 FromAccountName = fromAccount != null ? fromAccount.AccountName : null,
@@ -452,12 +476,34 @@ public sealed class AccountService(
             }).ToListAsync(ct);
 
         decimal running = 0;
-        return rows.Select(x =>
+        decimal usdRunning = 0;
+        var allLines = rows.Select(x =>
         {
-            var amount = (x.Amount ?? 0) + (x.Adjustment ?? 0);
-            var debit = x.ToAccountId == id ? amount : 0;
-            var credit = x.FromAccountId == id ? amount : 0;
-            running += debit - credit;
+            var amount = Math.Abs(x.Amount ?? 0);
+            var usdAmount = Math.Abs(x.UsdAmount ?? 0);
+            // Legacy columns: Credit when this account is To_AcctId, Debit when from_AccId.
+            var credit = x.ToAccountId == id ? amount : 0;
+            var debit = x.FromAccountId == id ? amount : 0;
+            var usdCredit = x.ToAccountId == id ? usdAmount : 0;
+            var usdDebit = x.FromAccountId == id ? usdAmount : 0;
+            if (!x.IsDeleted && !x.IsLedger)
+            {
+                running += credit - debit;
+                usdRunning += usdCredit - usdDebit;
+            }
+            string? processName = null;
+            if (x.RoznamchaTypeId.HasValue && typeCodeMap.TryGetValue(x.RoznamchaTypeId.Value, out var typeCode))
+            {
+                var upper = typeCode?.ToUpperInvariant();
+                processName = upper is "PAYMENT" or "RECEIPT"
+                    ? upper
+                    : typeNameMap.GetValueOrDefault(x.RoznamchaTypeId.Value)?.ToUpperInvariant();
+            }
+
+            var style = x.EnterStatusId.HasValue && processName != null
+                ? statusStyles.GetValueOrDefault((processName, x.EnterStatusId.Value))
+                : null;
+
             return new AccountLedgerDto
             {
                 EntryId = x.Id,
@@ -480,10 +526,15 @@ public sealed class AccountService(
                 Debit = debit,
                 Credit = credit,
                 RunningBalance = running,
+                UsdCredit = usdCredit,
+                UsdDebit = usdDebit,
+                UsdRunningBalance = usdRunning,
                 IsHidden = !x.IsShow,
                 Attachment = x.Attachment,
                 Remarks = x.Remarks,
                 StatusName = x.StatusName,
+                StatusColorCode = style?.ColorCode,
+                StatusFontColor = style?.FontColor,
                 IsDeleted = x.IsDeleted,
                 Quantity = x.Qty,
                 Rate = x.Rate,
@@ -494,6 +545,11 @@ public sealed class AccountService(
                 CreatedDate = x.CreatedOnUtc
             };
         }).ToList();
+
+        IEnumerable<AccountLedgerDto> filtered = allLines;
+        if (from.HasValue) filtered = filtered.Where(x => x.TransactionDate >= from.Value);
+        if (to.HasValue) filtered = filtered.Where(x => x.TransactionDate <= to.Value);
+        return filtered.ToList();
     }
 
     public async Task<AccountLedgerWorkspaceDto> LedgerWorkspaceAsync(int id, DateOnly? from, DateOnly? to, bool hidden, CancellationToken ct = default)

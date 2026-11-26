@@ -32,10 +32,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         int tenantId, string typeCode, DateOnly dateFrom, DateOnly dateTo, CancellationToken cancellationToken)
     {
         var typeId = await ResolveRozTypeIdAsync(tenantId, typeCode, cancellationToken);
-        // A misconfigured PaymentRozTypeId must never make the payment endpoint
-        // expose receipt rows (or vice versa).
-        if (typeId is null || !await db.AccountsRoznamchaTypes.AsNoTracking()
-                .AnyAsync(type => type.Id == typeId.Value && type.Code == typeCode, cancellationToken))
+        if (typeId is null)
             return [];
         var spRows = await SpListQuery.ExecAsync<PaymentRozSpListRow>(
             db,
@@ -101,21 +98,38 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
     private async Task ApplyRozListMediaKindAsync(int tenantId, IReadOnlyList<PaymentRozListRow> rows, CancellationToken ct)
     {
         if (rows.Count == 0) return;
-        var entryIds = rows.Select(x => x.Id).ToList();
-        var libraryContentByEntry = await (
-            from link in db.RoznamchaLibraryDocuments.AsNoTracking()
-            join document in db.LibraryDocuments.AsNoTracking() on link.LibraryDocumentId equals document.Id
-            where link.TenantId == tenantId && entryIds.Contains(link.RoznamchaEntryId)
-            group document by link.RoznamchaEntryId into grouped
-            select new
-            {
-                EntryId = grouped.Key,
-                ContentType = grouped.OrderBy(x => x.Id).Select(x => x.ContentType).FirstOrDefault(),
-                Extension = grouped.OrderBy(x => x.Id).Select(x => x.FileExtension).FirstOrDefault()
-            }).ToDictionaryAsync(x => x.EntryId, x => (x.ContentType, x.Extension), ct);
+
+        var libraryLookupEntryIds = rows
+            .Where(row => string.IsNullOrWhiteSpace(row.Image)
+                && (!string.IsNullOrWhiteSpace(row.LibRef) || !string.IsNullOrWhiteSpace(row.Attachment)))
+            .Select(row => row.Id)
+            .Distinct()
+            .ToList();
+
+        Dictionary<long, (string? ContentType, string? Extension)> libraryContentByEntry = new();
+        if (libraryLookupEntryIds.Count > 0)
+        {
+            libraryContentByEntry = await (
+                from link in db.RoznamchaLibraryDocuments.AsNoTracking()
+                join document in db.LibraryDocuments.AsNoTracking() on link.LibraryDocumentId equals document.Id
+                where link.TenantId == tenantId && libraryLookupEntryIds.Contains(link.RoznamchaEntryId)
+                group document by link.RoznamchaEntryId into grouped
+                select new
+                {
+                    EntryId = grouped.Key,
+                    ContentType = grouped.OrderBy(x => x.Id).Select(x => x.ContentType).FirstOrDefault(),
+                    Extension = grouped.OrderBy(x => x.Id).Select(x => x.FileExtension).FirstOrDefault()
+                }).ToDictionaryAsync(x => x.EntryId, x => (x.ContentType, x.Extension), ct);
+        }
 
         foreach (var row in rows)
         {
+            if (!string.IsNullOrWhiteSpace(row.Image))
+            {
+                row.MediaKind = ResolveRozListMediaKind(row.Image, null, null);
+                continue;
+            }
+
             libraryContentByEntry.TryGetValue(row.Id, out var library);
             row.MediaKind = ResolveRozListMediaKind(row.Image, library.ContentType, library.Extension);
         }

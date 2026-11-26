@@ -129,6 +129,24 @@ public sealed class LibraryService(
             })
             .FirstOrDefaultAsync(ct);
         if (row == null) return null;
+        var legacyDocPath = await db.LegacyTblDocuments.AsNoTracking()
+            .Where(x => x.Id == documentId)
+            .Select(x => x.DocPath)
+            .FirstOrDefaultAsync(ct);
+        if (!string.IsNullOrWhiteSpace(legacyDocPath))
+        {
+            var fromLegacyPath = await ResolveLibraryDocumentFileAsync(
+                legacyDocPath,
+                row.OriginalFileName,
+                row.ContentType,
+                row.CreatedOnUtc,
+                row.Title,
+                row.DocumentReference,
+                ct);
+            if (fromLegacyPath != null)
+                return fromLegacyPath;
+        }
+
         return await ResolveLibraryDocumentFileAsync(
             row.StoredFileName,
             row.OriginalFileName,
@@ -197,10 +215,21 @@ public sealed class LibraryService(
         {
             var client = httpClientFactory.CreateClient();
             client.Timeout = TimeSpan.FromMinutes(2);
-            foreach (var candidate in BuildLibraryFileCandidates(storedFileName, null))
+            var remoteNames = BuildLibraryFileCandidates(storedFileName, null)
+                .Select(c => Path.GetFileName(NormalizeStoredPath(c)))
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var guidMatch = Regex.Match(fileName, @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+            if (guidMatch.Success)
             {
-                var photoName = Path.GetFileName(NormalizeStoredPath(candidate));
-                if (string.IsNullOrWhiteSpace(photoName)) continue;
+                var guid = guidMatch.Value;
+                remoteNames.Add($"Posted_{guid}.PDF");
+                remoteNames.Add($"Posted_{guid}.pdf");
+            }
+
+            foreach (var photoName in remoteNames)
+            {
                 var url = $"{baseUrl}/Photos/{Uri.EscapeDataString(photoName)}";
                 using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (!response.IsSuccessStatusCode) continue;
@@ -258,6 +287,17 @@ public sealed class LibraryService(
 
         return null;
     }
+
+    public Task<(string Path, string ContentType, string FileName)?> ResolveLegacyAttachmentAsync(
+        string storedFileName, DateTime? referenceUtc = null, CancellationToken ct = default) =>
+        ResolveLibraryDocumentFileAsync(
+            storedFileName,
+            storedFileName,
+            null,
+            referenceUtc,
+            null,
+            null,
+            ct);
 
     private (string Path, string ContentType, string FileName)? ResolveStoredFile(
         string storedFileName, string? originalFileName, string? contentType, DateTime? referenceUtc,

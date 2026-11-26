@@ -15,6 +15,13 @@ namespace Accounts.Services.Services;
 
 public sealed partial class AttendanceService : IAttendanceService
 {
+    private sealed record AttendanceHrRateSource(
+        decimal? AccountsPerDay,
+        decimal? PostingPerDay,
+        decimal? AccountsPerHour,
+        decimal? PostingPerHour,
+        decimal? CurrentPay,
+        decimal? BasicSalary);
     private const string TimingHolidayTypeLookupCode = "TIMING_HOLIDAY_TYPE";
     private const string AttendanceStatusProcessName = "Attendance";
     private const string AttendanceDisplayStatusProcessName = "Attendance Display Status";
@@ -964,15 +971,31 @@ public sealed partial class AttendanceService : IAttendanceService
                     rate.PerHour = Math.Max(0m, rate.PerHour);
                     return rate;
                 });
+            var hrProfiles = await _db.PersonHrProfiles.AsNoTracking()
+                .Where(row => row.TenantId == tenantId && personIds.Contains(row.PersonId))
+                .Select(row => new
+                {
+                    row.PersonId,
+                    Source = new AttendanceHrRateSource(
+                        row.AccountsPerDay,
+                        row.PostingPerDay,
+                        row.AccountsPerHour,
+                        row.PostingPerHour,
+                        row.CurrentPay,
+                        row.BasicSalary),
+                })
+                .ToDictionaryAsync(row => row.PersonId, row => row.Source, cancellationToken);
             var reportRowsByDay = periodRows.ToDictionary(row => (row.PersonId, row.Date));
 
             foreach (var reportRowsForPerson in periodRows.GroupBy(row => row.PersonId))
             {
                 if (!ratesByPerson.TryGetValue(reportRowsForPerson.Key, out var rate)) continue;
+                hrProfiles.TryGetValue(reportRowsForPerson.Key, out var hrProfile);
                 foreach (var reportRow in reportRowsForPerson)
                 {
-                    reportRow.PerDay = rate.PerDay;
-                    reportRow.PerHour = rate.PerHour;
+                    var (perDay, perHour) = ResolveLegacyDailyRates(reportRow, rate, hrProfile);
+                    reportRow.PerDay = perDay;
+                    reportRow.PerHour = perHour;
                 }
             }
 
@@ -994,6 +1017,7 @@ public sealed partial class AttendanceService : IAttendanceService
                 // Attendance Rules "Adjust Absent Days / Month" × Map Attendance one-day minutes.
                 var remainingWaiverMinutes = Math.Max(0, rate.AdjustAbsentDays) * Math.Max(0, minutesPerDay);
                 var cumulativeDeductibleMinutes = 0;
+                var cumulativeDeductionAmount = 0m;
 
                 foreach (var finalization in ordered)
                 {
@@ -1026,18 +1050,67 @@ public sealed partial class AttendanceService : IAttendanceService
                     if (reportRow is null)
                         continue;
 
-                    reportRow.DeductionAmount = finalization.IsFinalized
-                        ? CalculateDeductionAmount(deductibleMinutes, rate.PerHour)
-                        : null;
+                    var rowPerHour = reportRow.PerHour.GetValueOrDefault() > 0
+                        ? reportRow.PerHour.GetValueOrDefault()
+                        : rate.PerHour;
+                    var dayDeduction = finalization.IsFinalized
+                        ? CalculateDeductionAmount(deductibleMinutes, rowPerHour)
+                        : 0m;
+                    reportRow.DeductionAmount = finalization.IsFinalized ? dayDeduction : null;
                     reportRow.LatePenaltyMinutes = finalization.IsFinalized && !IsOnTimeFullPresent(reportRow)
                         ? Math.Max(0, finalization.LatePenaltyMinutes)
                         : 0;
-                    reportRow.TotalDeductionAmount = CalculateDeductionAmount(
-                        cumulativeDeductibleMinutes,
-                        rate.PerHour);
+                    cumulativeDeductionAmount += dayDeduction;
+                    reportRow.TotalDeductionAmount = cumulativeDeductionAmount;
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Legacy LT daily attendance (StaffDailyDayAttendanceGrid / embedded deduction SP):
+    /// PD = Accounts/Posting per-day, else salary ÷ 26, else monthly rate;
+    /// PH = Accounts/Posting per-hour, else PD ÷ that row's WHrs (required minutes).
+    /// </summary>
+    private static (decimal PerDay, decimal PerHour) ResolveLegacyDailyRates(
+        DailyAttendanceRowDto row,
+        AttendanceDeductionReportRow monthlyRate,
+        AttendanceHrRateSource? hr)
+    {
+        const int legacySalaryDivisorDays = 26;
+
+        decimal profileDay = 0m;
+        decimal profileHour = 0m;
+        decimal salary = 0m;
+        if (hr is not null)
+        {
+            profileDay = CoalescePositive(hr.AccountsPerDay, hr.PostingPerDay);
+            profileHour = CoalescePositive(hr.AccountsPerHour, hr.PostingPerHour);
+            salary = CoalescePositive(hr.CurrentPay, hr.BasicSalary);
+        }
+
+        var perDay = profileDay;
+        if (perDay <= 0 && salary > 0)
+            perDay = decimal.Round(salary / legacySalaryDivisorDays, 2, MidpointRounding.AwayFromZero);
+        if (perDay <= 0)
+            perDay = monthlyRate.PerDay;
+
+        decimal perHour;
+        if (profileHour > 0)
+            perHour = profileHour;
+        else if (perDay > 0 && row.RequiredMinutes > 0)
+            perHour = decimal.Round(perDay / (row.RequiredMinutes / 60m), 2, MidpointRounding.AwayFromZero);
+        else
+            perHour = monthlyRate.PerHour;
+
+        return (Math.Max(0m, perDay), Math.Max(0m, perHour));
+    }
+
+    private static decimal CoalescePositive(decimal? primary, decimal? secondary)
+    {
+        if (primary is > 0) return primary.Value;
+        if (secondary is > 0) return secondary.Value;
+        return 0m;
     }
 
 
