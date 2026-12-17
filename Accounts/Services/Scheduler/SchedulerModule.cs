@@ -41,6 +41,7 @@ public static class SchedulerModule
         services.AddScoped<IModuleJob, ConversionCleanupJob>();
         services.AddScoped<IModuleJob, IdempotencyExpiryJob>();
         services.AddScoped<IModuleJob, FaxReconciliationJob>();
+        services.AddScoped<IModuleJob, BillingEmrPatientSyncJob>();
         services.AddScoped<ScheduledTenantContext>();
         services.AddScoped<SchedulerDefinitionPlan>();
         services.AddSingleton<ScheduleSynchronizer>();
@@ -55,6 +56,7 @@ public static class SchedulerModule
         services.AddScoped<ChatViewOnceExpiryJobService>();
         services.AddScoped<ConversionFileCleanupJobService>();
         services.AddScoped<IdempotencyExpiryJobService>();
+        services.AddScoped<Accounts.Services.Emr.EmrPatientSyncJobService>();
         return services;
     }
 }

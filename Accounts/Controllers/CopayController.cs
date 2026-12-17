@@ -35,7 +35,7 @@ public sealed class CopayController(
     {
         if (!await HasActionAsync(MerchantToBankRoute, "VIEW", ct)) return Forbid();
         var result = await copayService.GetMerchantToBankListAsync(filter, ct);
-        return Ok(ApiResponse<PagedResult<MerchantToBankItemDto>>.Ok(result));
+        return Ok(ApiResponse<PagedResult<ImsReceiptItemDto>>.Ok(result));
     }
 
     /// <summary>
@@ -55,7 +55,9 @@ public sealed class CopayController(
     [Idempotent]
     public async Task<IActionResult> UploadMerchantPayout([FromForm] UploadMerchantPayoutDto dto, CancellationToken ct)
     {
-        if (!await HasActionAsync(MerchantToBankRoute, "ADD", ct)) return Forbid();
+        if (!await HasActionAsync(MerchantToBankRoute, "ADD", ct)
+            && !await HasActionAsync(MerchantToBankRoute, "EDIT", ct))
+            return Forbid();
         var result = await copayService.ImportMerchantPayoutExcelAsync(dto, ct);
         return Ok(ApiResponse<CopayImportResultDto>.Ok(result, $"Imported {result.ImportedRows} merchant payout rows."));
     }
@@ -97,6 +99,16 @@ public sealed class CopayController(
         if (!await HasActionAsync(ImsExcelRoute, "VIEW", ct)) return Forbid();
         var result = await copayService.GetImsReceiptsAsync(filter, ct);
         return Ok(ApiResponse<PagedResult<ImsReceiptItemDto>>.Ok(result));
+    }
+
+    [HttpPost("ims-receipts")]
+    [Consumes("multipart/form-data")]
+    [Idempotent]
+    public async Task<IActionResult> CreateImsReceipt([FromForm] CreateImsReceiptDto dto, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ImsExcelRoute, "ADD", ct)) return Forbid();
+        var result = await copayService.CreateImsReceiptAsync(dto, ct);
+        return Ok(ApiResponse<ImsReceiptItemDto>.Ok(result, "Copay receipt added successfully."));
     }
 
     /// <summary>
@@ -248,10 +260,44 @@ public sealed class CopayController(
         return Ok(ApiResponse<bool>.Ok(success, "Entry successfully un-settled and returned to Open status."));
     }
 
+    /// <summary>
+    /// Un-settles auto-matched IMS receipt rows (legacy EnterStatusId 20 only).
+    /// </summary>
+    [HttpPost("unsettle-copay-receipt")]
+    [Idempotent]
+    public async Task<IActionResult> UnsettleCopayReceipt([FromBody] UnsettleRequestDto request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ImsExcelRoute, "EDIT", ct)) return Forbid();
+        if (!request.RoznamchaEntryId.HasValue) return BadRequest(ApiResponse<bool>.Fail("Roznamcha entry id is required."));
+        var success = await copayService.UnsettleCopayReceiptAsync(request.RoznamchaEntryId.Value, ct);
+        return Ok(ApiResponse<bool>.Ok(success, success ? "Un-settled successfully." : "Entry not found."));
+    }
+
+    /// <summary>
+    /// Rolls back manual Link settlement by target type (legacy UnSettledIMSEntryManuallyData).
+    /// </summary>
+    [HttpPost("unsettle-ims-manual")]
+    [Idempotent]
+    public async Task<IActionResult> UnsettleImsManual([FromBody] ManualSettleRequestDto request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ImsExcelRoute, "EDIT", ct)) return Forbid();
+        var success = await copayService.UnsettleImsManualAsync(request, ct);
+        return Ok(ApiResponse<bool>.Ok(success, success ? "Manual link rolled back." : "No rows were updated."));
+    }
+
+    [HttpPost("unsettle-merchant-statements-manual")]
+    [Idempotent]
+    public async Task<IActionResult> UnsettleMerchantStatementsManual([FromBody] ManualSettleRequestDto request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ImsToMerchantRoute, "EDIT", ct)) return Forbid();
+        var success = await copayService.UnsettleMerchantStatementsManualAsync(request, ct);
+        return Ok(ApiResponse<bool>.Ok(success, success ? "Manual link rolled back." : "No rows were updated."));
+    }
+
     // ── 5. Lookups & Dropdowns for React UI ───────────────────────────────────
 
     /// <summary>
-    /// Gets active bank chart accounts, statuses, transaction modes, and years for UI dropdowns.
+    /// Gets Copay UI dropdowns: merchant statement account (legacy 3608), statuses, modes, and years.
     /// </summary>
     [HttpGet("lookups")]
     public async Task<IActionResult> GetLookups(CancellationToken ct)

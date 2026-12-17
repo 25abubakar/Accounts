@@ -195,7 +195,35 @@ public sealed class ChartAccountsController(IAccountService service) : Controlle
     [HttpPost("ledger-transfer")]
     [Idempotent]
     public Task<IActionResult> Transfer([FromBody] LedgerTransferRequest request, CancellationToken ct) =>
-        Run(async () => { await service.TransferLedgerAsync(request, ct); return ApiResponse<object?>.Ok(null, "Ledger entry transferred successfully."); });
+        Run(async () => { await service.TransferLedgerAsync(request, ct); return ApiResponse<object?>.Ok(null, "Transfer Successfully"); });
+
+    /// <summary>Legacy parity: GET /OrgAccount/TransferEntryFromAccount (To side).</summary>
+    [HttpGet("ledger-transfer/entry-to")]
+    public Task<IActionResult> TransferEntryTo([FromQuery] long id, [FromQuery] int transferAcct, CancellationToken ct) =>
+        Run(async () =>
+        {
+            await service.TransferLedgerAsync(new LedgerTransferRequest
+            {
+                EntryId = id,
+                TransferAccountId = transferAcct,
+                TransferSide = "to"
+            }, ct);
+            return ApiResponse<object?>.Ok(null, "Transfer Successfully");
+        });
+
+    /// <summary>Legacy parity: GET /OrgAccount/TransferFromEntry (From side).</summary>
+    [HttpGet("ledger-transfer/entry-from")]
+    public Task<IActionResult> TransferEntryFrom([FromQuery] long id, [FromQuery] int transferAcct, CancellationToken ct) =>
+        Run(async () =>
+        {
+            await service.TransferLedgerAsync(new LedgerTransferRequest
+            {
+                EntryId = id,
+                TransferAccountId = transferAcct,
+                TransferSide = "from"
+            }, ct);
+            return ApiResponse<object?>.Ok(null, "Transfer Successfully");
+        });
 
     private async Task<IActionResult> Run<T>(Func<Task<ApiResponse<T>>> action)
     {

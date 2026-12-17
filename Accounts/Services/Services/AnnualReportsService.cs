@@ -186,51 +186,40 @@ public sealed class AnnualReportsService(ApplicationDbContext db) : IAnnualRepor
             cursor = cursor.AddMonths(1);
         }
 
-        var categories = amountRows
-            .GroupBy(x => new { x.CategoryId, Name = x.Cat_Name ?? $"Category {x.CategoryId}" })
-            .Select(g =>
-            {
-                var monthly = new Dictionary<int, decimal>();
-                foreach (var month in months)
-                {
-                    var amt = g.Where(r => r.CalendarYear == month.Year && r.CalendarMonth == month.Month)
-                        .Sum(r => r.Amount);
-                    monthly[month.Id] = decimal.Round(amt, 2, MidpointRounding.AwayFromZero);
-                }
-                return new AnnualCategoryRowDto
-                {
-                    CategoryId = g.Key.CategoryId,
-                    Cat_Name = g.Key.Name,
-                    MonthlyData = monthly,
-                    Total = monthly.Values.Sum()
-                };
-            })
-            .OrderBy(x => x.Cat_Name)
-            .ToList();
+        var includedCategories = await (
+            from f in db.AnnualReportFilters.AsNoTracking()
+            join t in db.AnnualReportTypes.AsNoTracking() on f.ReportTypeId equals t.Id
+            join c in db.AccountsCategories.AsNoTracking() on f.CategoryId equals c.Id
+            where f.TenantId == tenantId
+                && (t.TenantId == null || t.TenantId == tenantId)
+                && c.TenantId == tenantId
+                && f.IsInclude && t.Code == code && c.IsActive
+            orderby c.Id
+            select new { c.Id, c.Name }
+        ).ToListAsync(ct);
 
-        // Show included categories even when all amounts are zero
-        if (categories.Count == 0)
+        var amountByCategory = amountRows
+            .GroupBy(x => x.CategoryId)
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        var categories = includedCategories.Select(c =>
         {
-            var included = await (
-                from f in db.AnnualReportFilters.IgnoreQueryFilters().AsNoTracking()
-                join t in db.AnnualReportTypes.IgnoreQueryFilters().AsNoTracking() on f.ReportTypeId equals t.Id
-                join c in db.AccountsCategories.IgnoreQueryFilters().AsNoTracking() on f.CategoryId equals c.Id
-                where f.TenantId == tenantId
-                    && (t.TenantId == null || t.TenantId == tenantId)
-                    && c.TenantId == tenantId
-                    && f.IsInclude && t.Code == code && c.IsActive
-                orderby c.Name
-                select new { c.Id, c.Name }
-            ).ToListAsync(ct);
-
-            categories = included.Select(c => new AnnualCategoryRowDto
+            var rows = amountByCategory.GetValueOrDefault(c.Id) ?? [];
+            var monthly = new Dictionary<int, decimal>();
+            foreach (var month in months)
+            {
+                var amt = rows.Where(r => r.CalendarYear == month.Year && r.CalendarMonth == month.Month)
+                    .Sum(r => r.Amount);
+                monthly[month.Id] = decimal.Round(amt, 2, MidpointRounding.AwayFromZero);
+            }
+            return new AnnualCategoryRowDto
             {
                 CategoryId = c.Id,
                 Cat_Name = c.Name,
-                MonthlyData = months.ToDictionary(m => m.Id, _ => 0m),
-                Total = 0
-            }).ToList();
-        }
+                MonthlyData = monthly,
+                Total = monthly.Values.Sum()
+            };
+        }).ToList();
 
         var monthTotals = months.ToDictionary(
             m => m.Id,

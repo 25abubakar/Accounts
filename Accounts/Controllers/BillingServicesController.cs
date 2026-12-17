@@ -31,6 +31,7 @@ public sealed class BillingServicesController : ControllerBase
     private readonly RbacService _rbac;
     private readonly IBillingServicesService _billingServices;
     private readonly IBillingServicesWorkflowService _workflow;
+    private readonly IBillingClaimsService _claims;
 
     public BillingServicesController(
         ApplicationDbContext db,
@@ -38,7 +39,8 @@ public sealed class BillingServicesController : ControllerBase
         TenantPermissionService tenantPermissions,
         RbacService rbac,
         IBillingServicesService billingServices,
-        IBillingServicesWorkflowService workflow)
+        IBillingServicesWorkflowService workflow,
+        IBillingClaimsService claims)
     {
         _db = db;
         _tenant = tenant;
@@ -46,9 +48,44 @@ public sealed class BillingServicesController : ControllerBase
         _rbac = rbac;
         _billingServices = billingServices;
         _workflow = workflow;
+        _claims = claims;
     }
 
     private string? UserId() => User.FindFirstValue(ClaimTypes.NameIdentifier);
+
+    private static readonly int[] CallListWorkflowStatusIds =
+    [
+        1074, 1072, 1048, 1075, 1076, 19, 1077, 1078, 1079, 1085, 1091, 1090
+    ];
+
+    private async Task<bool> HasAnyCodeLogViewAsync(CancellationToken ct)
+    {
+        foreach (var route in new[]
+                 {
+                     ReProcessMenuRoute, CallListMenuRoute, ClosedListMenuRoute, CptsProcessedMenuRoute
+                 })
+        {
+            if (await HasActionAsync(route, "VIEW", ct))
+                return true;
+        }
+
+        return false;
+    }
+
+    private async Task<bool> HasApptPaymentDetailsViewAsync(CancellationToken ct)
+    {
+        foreach (var route in new[]
+                 {
+                     ReProcessMenuRoute, CptsProcessedMenuRoute, CallListMenuRoute, ClosedListMenuRoute,
+                     MasterListMenuRoute, ClaimMasterListMenuRoute, ArReportMenuRoute, MicsReportMenuRoute
+                 })
+        {
+            if (await HasActionAsync(route, "VIEW", ct))
+                return true;
+        }
+
+        return false;
+    }
 
     private async Task<bool> HasActionAsync(string route, string action, CancellationToken ct)
     {
@@ -81,6 +118,34 @@ public sealed class BillingServicesController : ControllerBase
         if (!await HasActionAsync(ReProcessMenuRoute, "VIEW", ct)) return Forbid();
         var tenantId = _tenant.TenantId ?? 0;
         var data = await _billingServices.ListReProcessAsync(tenantId, dateTo, ct);
+        return Ok(data);
+    }
+
+    [HttpGet("re-process/appt-amount-details")]
+    public async Task<IActionResult> GetReProcessApptAmountDetails([FromQuery] int apptId, CancellationToken ct)
+    {
+        if (!await HasApptPaymentDetailsViewAsync(ct)) return Forbid();
+        if (apptId <= 0) return Ok(Array.Empty<BillingReProcessApptAmountApiRow>());
+        var tenantId = _tenant.TenantId ?? 0;
+        var data = await _billingServices.ListReProcessApptAmountDetailsAsync(tenantId, apptId, ct);
+        return Ok(data);
+    }
+
+    [HttpGet("re-process/claim-documents")]
+    public async Task<IActionResult> GetReProcessClaimDocuments([FromQuery] int claimId, CancellationToken ct)
+    {
+        if (!await HasApptPaymentDetailsViewAsync(ct)) return Forbid();
+        if (claimId <= 0) return Ok(Array.Empty<BillingClaimDocumentRowDto>());
+        var tenantId = _tenant.TenantId ?? 0;
+        var data = await _claims.GetClaimDocumentsAsync(tenantId, claimId, ct);
+        return Ok(data);
+    }
+
+    [HttpGet("re-process/status-options")]
+    public async Task<IActionResult> GetReProcessStatusOptions(CancellationToken ct)
+    {
+        if (!await HasActionAsync(ReProcessMenuRoute, "VIEW", ct)) return Forbid();
+        var data = await _billingServices.ListWorkflowStatusOptionsAsync("REPROCESS", ct);
         return Ok(data);
     }
 
@@ -117,6 +182,15 @@ public sealed class BillingServicesController : ControllerBase
         return Ok(data);
     }
 
+    [HttpGet("call-list/status-options")]
+    public async Task<IActionResult> GetCallListStatusOptions(CancellationToken ct)
+    {
+        if (!await HasActionAsync(CallListMenuRoute, "VIEW", ct)) return Forbid();
+        var all = await _billingServices.ListStatusOptionsAsync(ct);
+        var allowed = CallListWorkflowStatusIds.ToHashSet();
+        return Ok(all.Where(x => allowed.Contains(x.Id)).ToList());
+    }
+
     // ── Child 5: Closed List ───────────────────────────────────────────────────
     [HttpGet("closed-list")]
     public async Task<IActionResult> GetClosedList(
@@ -145,11 +219,14 @@ public sealed class BillingServicesController : ControllerBase
 
     // ── Child 8: Mics Report ───────────────────────────────────────────────────
     [HttpGet("mics-report")]
-    public async Task<IActionResult> GetMicsReport([FromQuery] DateOnly? dateTo, CancellationToken ct)
+    public async Task<IActionResult> GetMicsReport(
+        [FromQuery] DateOnly? dateFrom,
+        [FromQuery] DateOnly? dateTo,
+        CancellationToken ct)
     {
         if (!await HasActionAsync(MicsReportMenuRoute, "VIEW", ct)) return Forbid();
         var tenantId = _tenant.TenantId ?? 0;
-        var data = await _billingServices.ListMicsReportAsync(tenantId, dateTo, ct);
+        var data = await _billingServices.ListMicsReportAsync(tenantId, dateFrom, dateTo, ct);
         return Ok(data);
     }
 
@@ -226,11 +303,12 @@ public sealed class BillingServicesController : ControllerBase
     public async Task<IActionResult> GetCodeStatusLogs(
         [FromQuery] int apptCodeId,
         [FromQuery] int? paymentId,
+        [FromQuery] int? claimId,
         CancellationToken ct)
     {
-        if (!await HasActionAsync(ReProcessMenuRoute, "VIEW", ct)) return Forbid();
+        if (!await HasAnyCodeLogViewAsync(ct)) return Forbid();
         var tenantId = _tenant.TenantId ?? 0;
-        var data = await _workflow.ListCodeStatusLogsAsync(tenantId, apptCodeId, paymentId, ct);
+        var data = await _workflow.ListCodeStatusLogsAsync(tenantId, apptCodeId, paymentId, claimId, ct);
         return Ok(data);
     }
 

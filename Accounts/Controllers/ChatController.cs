@@ -13,7 +13,7 @@ namespace Accounts.Controllers;
 
 [ApiController]
 [Route("api/chat")]
-[Authorize]
+[Authorize(Policy = "ChatParticipant")]
 [AutoValidateAntiforgeryToken]
 [Produces("application/json")]
 public sealed class ChatController(

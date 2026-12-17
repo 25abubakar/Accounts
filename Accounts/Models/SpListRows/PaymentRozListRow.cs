@@ -47,6 +47,7 @@ public class PaymentRozSpListRow
     public string? Image { get; set; }
     public string? LibRef { get; set; }
     public string? Remarks { get; set; }
+    public string? LotNumber { get; set; }
     /// <summary>Latest RoznamchaEntryProcessLog.ProcessedOnUtc (unified list SP only).</summary>
     public DateTime? ProcessDate { get; set; }
 }

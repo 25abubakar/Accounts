@@ -24,6 +24,12 @@ public sealed class RoznamchaEntry : ITenantEntity
     public int? FromAccountId { get; set; }
     public int? ToAccountId { get; set; }
     public int? ProjectId { get; set; }
+    /// <summary>E-Marketing product selected while creating the Payment/Receipt row.</summary>
+    public long? ProductId { get; set; }
+    /// <summary>Optional link to the E-Marketing inventory lot held in SaleRoznamchaStockReceipts.</summary>
+    [MaxLength(50)] public string? LotNumber { get; set; }
+    /// <summary>When paying an installment against an existing bulk lot (no new stock receipt).</summary>
+    public long? StockReceiptId { get; set; }
     public int? CustomerId { get; set; }
     public Guid? StaffId { get; set; }
     public int? TransTypeId { get; set; }
@@ -70,6 +76,8 @@ public sealed class RoznamchaEntry : ITenantEntity
     public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
     [MaxLength(450)] public string? UpdatedByUserId { get; set; }
     public DateTime? UpdatedOnUtc { get; set; }
+    /// <summary>E-Marketing bulk purchase lines (chart product accounts) pending platform assignment.</summary>
+    public string? InventoryPurchaseLinesJson { get; set; }
     public ICollection<RoznamchaLibraryDocument> LibraryDocuments { get; set; } = new List<RoznamchaLibraryDocument>();
 }
 

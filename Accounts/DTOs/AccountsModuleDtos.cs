@@ -144,7 +144,10 @@ public sealed class UpdateAccountBudgetRequest
 public sealed class LedgerTransferRequest
 {
     public long EntryId { get; set; }
+    /// <summary>When set, each entry is transferred like legacy multi-select (one request per row).</summary>
+    public List<long>? EntryIds { get; set; }
     public int TransferAccountId { get; set; }
+    /// <summary>"to" (change To_AcctId) or "from" (change from_AccId + CategoryId).</summary>
     public string TransferSide { get; set; } = string.Empty;
     public bool IncludeHidden { get; set; }
 }
@@ -291,20 +294,92 @@ public class SaveRoznamchaEntryRequest
     public bool IsManual { get; set; }
     public int? ProjectId { get; set; }
     public long? ProductId { get; set; }
+    /// <summary>Existing Sale Roznamcha inventory lot for an additional purchase payment.</summary>
+    public long? StockReceiptId { get; set; }
+    public string? LotNumber { get; set; }
+    /// <summary>E-Marketing bulk purchase products (chart accounts) shown on inventory completion popup.</summary>
+    public IReadOnlyList<PaymentRozInventoryPurchaseLineRequest>? InventoryPurchaseLines { get; set; }
+}
+
+public sealed class PaymentRozInventoryPurchaseLineRequest
+{
+    public int ChartAccountId { get; set; }
+    public decimal Quantity { get; set; } = 1;
+}
+
+public sealed class PaymentRozInventoryPurchaseLineDto
+{
+    public int ChartAccountId { get; set; }
+    public string ProductName { get; set; } = string.Empty;
+    public string? ProductCode { get; set; }
+    public decimal Quantity { get; set; }
+    public long? StockReceiptId { get; set; }
+    public int? PlatformId { get; set; }
+    public string? PlatformName { get; set; }
+}
+
+public sealed class PaymentRozInventoryPostedBatchDto
+{
+    /// <summary>Negative id matches sale-roznamcha/inventory grid row (one entry per platform batch).</summary>
+    public long InventoryEntryId { get; set; }
+    public int PlatformId { get; set; }
+    public string PlatformName { get; set; } = string.Empty;
+    public int ProductCount { get; set; }
+    public decimal TotalQuantity { get; set; }
+    public decimal TotalPurchaseCost { get; set; }
+    public IReadOnlyList<long> StockReceiptIds { get; set; } = [];
+}
+
+public sealed class PaymentRozInventoryCompletionDto
+{
+    public long PaymentId { get; set; }
+    public string? LotNumber { get; set; }
+    public string? ReferenceNo { get; set; }
+    public decimal PaymentAmount { get; set; }
+    public int? CurrencyId { get; set; }
+    public int? FromAccountId { get; set; }
+    public int? ToAccountId { get; set; }
+    public int? DepartmentChartAccountId { get; set; }
+    public string? ProductName { get; set; }
+    public string? ProductCode { get; set; }
+    public decimal TotalQuantity { get; set; }
+    public decimal AssignedQuantity { get; set; }
+    public decimal RemainingQuantity { get; set; }
+    public DateOnly PurchasedDate { get; set; }
+    public string? Description { get; set; }
+    public IReadOnlyList<PaymentRozInventoryPostedBatchDto> PostedBatches { get; set; } = [];
+    public bool IsComplete { get; set; }
+}
+
+public sealed class PostPaymentRozPlatformSplitsRequest
+{
+    public IReadOnlyList<PostPaymentRozPlatformSplitRow> Splits { get; set; } = [];
+}
+
+public sealed class PostPaymentRozPlatformSplitRow
+{
+    public int CompanyId { get; set; }
+    public int PlatformId { get; set; }
+    public int ProductCategoryId { get; set; }
+    public long ProductId { get; set; }
+    public decimal Quantity { get; set; }
+}
+
+public sealed class PaymentRozInventoryLotDto
+{
+    public long StockReceiptId { get; set; }
+    public long ProductId { get; set; }
+    public string LotNumber { get; set; } = string.Empty;
+    public string ProductCode { get; set; } = string.Empty;
+    public string ProductName { get; set; } = string.Empty;
+    public decimal PurchasedQuantity { get; set; }
+    public decimal RemainingQuantity { get; set; }
+    public decimal TotalPurchaseCost { get; set; }
+    public DateOnly PurchasedDate { get; set; }
 }
 
 public sealed class CreateRoznamchaPaymentRequest : SaveRoznamchaEntryRequest { }
 public sealed class CreateRoznamchaReceiptRequest : SaveRoznamchaEntryRequest { }
-
-public sealed class PaymentRozExcelImportResult
-{
-    public int TotalRows { get; set; }
-    public int ImportedRows { get; set; }
-    public int SkippedRows { get; set; }
-    public int DuplicateRows { get; set; }
-    public int InventoryLinksRestored { get; set; }
-    public List<string> Errors { get; set; } = [];
-}
 
 public sealed class RoznamchaEntryDto
 {
@@ -349,6 +424,11 @@ public sealed class RoznamchaEntryDto
     public bool IsDeleted { get; set; }
     public bool IsLocked { get; set; }
     public long? ProductId { get; set; }
+    public string? LotNumber { get; set; }
+    public long? StockReceiptId { get; set; }
+    public bool RequiresInventoryCompletion { get; set; }
+    public bool RequiresDailySaleCompletion { get; set; }
+    public int? SalePlatformId { get; set; }
 }
 
 public sealed class LibraryDocumentLinkDto
@@ -444,12 +524,14 @@ public sealed class RoznamchaUpdateListRow
     public string? BankRef { get; set; }
     public string? LibRef { get; set; }
     public string? Attachment { get; set; }
+    public string? Image { get; set; }
     public string? Remarks { get; set; }
     public int? StatusId { get; set; }
     public string? StatusName { get; set; }
     public string? StatusColorCode { get; set; }
     public string? StatusFontColor { get; set; }
     public bool IsDeleted { get; set; }
+    public bool IsManual { get; set; }
     public bool IsSettled { get; set; }
     public DateTime? ProcessDate { get; set; }
     public DateOnly? RemindDate { get; set; }
@@ -569,6 +651,8 @@ public sealed class RecurringTransactionDto
 {
     /// <summary>Set only on settle when payment succeeded but the next cycle could not be created.</summary>
     public string? GenerateNextWarning { get; set; }
+    /// <summary>When settle rolls forward, the id of the newly created open cycle (if any).</summary>
+    public int? NextGeneratedCycleId { get; set; }
     public int Id { get; set; }
     public string Kind { get; set; } = string.Empty;
     public string? ReferenceNo { get; set; }
@@ -893,8 +977,8 @@ public sealed class SaveAccountsProjectRequest
 public sealed class BankStatementDto
 {
     public long Id { get; set; }
+    public string? ReferenceNo { get; set; }
     public int? AccountId { get; set; }
-    public string? AccountName { get; set; }
     public string? AccountReference { get; set; }
     public DateOnly? ValueDate { get; set; }
     public DateOnly? PostingDate { get; set; }
@@ -905,10 +989,13 @@ public sealed class BankStatementDto
     public decimal Credit { get; set; }
     public decimal Balance { get; set; }
     public string? Remarks { get; set; }
-    public string? ReferenceNo { get; set; }
     public string? Attachment { get; set; }
-    public bool IsSettled { get; set; }
     public bool IsReversal { get; set; }
+
+    // Internal metadata used by matching, styling and edit rules. These fields are
+    // deliberately kept after the 15-column legacy statement contract above.
+    public string? AccountName { get; set; }
+    public bool IsSettled { get; set; }
     public bool IsManual { get; set; }
     public bool IsMatched { get; set; }
     public int? StatusId { get; set; }

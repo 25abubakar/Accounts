@@ -47,4 +47,22 @@ public static class BillingCategoryResolver
                     c.TenantId == tenantId
                     && c.Id == e.CategoryId
                     && (c.Name.ToUpper() == "BILLING" || (c.Code != null && c.Code.ToUpper() == "BILLING")))));
+
+    /// <summary>Legacy parity: accounts receipt bank-settle excludes billing; billing uses Roz Excel only.</summary>
+    public static IQueryable<Models.RoznamchaEntry> ExcludeBillingCategoryFilter(
+        IQueryable<Models.RoznamchaEntry> query,
+        ApplicationDbContext db,
+        int tenantId,
+        int billingCategoryId) =>
+        query.Where(e =>
+            e.TenantId == tenantId
+            && e.CategoryId != billingCategoryId
+            && !db.AccountsChartAccounts.Any(a =>
+                a.TenantId == tenantId
+                && a.Id == e.FromAccountId
+                && a.CategoryId == billingCategoryId)
+            && !db.AccountsCategories.Any(c =>
+                c.TenantId == tenantId
+                && c.Id == e.CategoryId
+                && (c.Name.ToUpper() == "BILLING" || (c.Code != null && c.Code.ToUpper() == "BILLING"))));
 }

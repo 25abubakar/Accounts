@@ -68,7 +68,9 @@ public sealed class AccountsProjectsController(ApplicationDbContext db, ICurrent
 [Authorize]
 [Produces("application/json")]
 [Route("api/bank-statements")]
-public sealed class BankStatementsController(IBankStatementService service) : ControllerBase
+public sealed class BankStatementsController(
+    IBankStatementService service,
+    IFileStorageService files) : ControllerBase
 {
     [HttpGet]
     public async Task<IActionResult> List(
@@ -85,6 +87,36 @@ public sealed class BankStatementsController(IBankStatementService service) : Co
         return row == null
             ? NotFound(ApiResponse<object?>.Fail("Bank statement was not found."))
             : Ok(ApiResponse<BankStatementDto>.Ok(row));
+    }
+
+    [HttpGet("{id:long}/attachment")]
+    public Task<IActionResult> Attachment(long id, CancellationToken ct) =>
+        RunAttachmentAsync(() => OpenAttachmentForIdAsync(id, ct));
+
+    [HttpGet("attachment-by-name")]
+    public Task<IActionResult> AttachmentByName([FromQuery] string name, CancellationToken ct) =>
+        RunAttachmentAsync(() => service.OpenAttachmentByStoredNameAsync(name ?? string.Empty, ct));
+
+    private async Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentForIdAsync(long id, CancellationToken ct)
+    {
+        var row = await service.GetAsync(id, ct);
+        if (row == null || string.IsNullOrWhiteSpace(row.Attachment)) return null;
+        return await files.OpenAccountsFileAsync(row.Attachment, ct)
+               ?? await service.OpenAttachmentByStoredNameAsync(row.Attachment, ct);
+    }
+
+    private static async Task<IActionResult> RunAttachmentAsync(
+        Func<Task<(Stream Stream, string ContentType, string FileName)?>> open)
+    {
+        var stored = await open();
+        return stored == null
+            ? new NotFoundObjectResult(ApiResponse<object?>.Fail(
+                "The bank statement PDF was not found on the server. Ensure the file exists under wwwroot/ExcelFiles (legacy name) or wwwroot/Photos on the API host."))
+            : new FileStreamResult(stored.Value.Stream, stored.Value.ContentType)
+            {
+                FileDownloadName = stored.Value.FileName,
+                EnableRangeProcessing = true,
+            };
     }
 
     [HttpPost]

@@ -16,7 +16,8 @@ public sealed class BankStatementService(
     ApplicationDbContext db,
     ICurrentUserService current,
     IRoznamchaService roznamcha,
-    IFileStorageService files) : IBankStatementService
+    IFileStorageService files,
+    IReferenceGeneratorService references) : IBankStatementService
 {
     static BankStatementService()
     {
@@ -27,8 +28,9 @@ public sealed class BankStatementService(
         int? accountId,
         DateOnly? dateFrom,
         DateOnly? dateTo,
-        CancellationToken ct = default) =>
-        await SpListQuery.ExecAsync<BankStatementDto>(
+        CancellationToken ct = default)
+    {
+        return await SpListQuery.ExecAsync<BankStatementDto>(
             db,
             "EXEC dbo.usp_Accounts_BankStatementList @TenantId, @AccountId, @DateFrom, @DateTo",
             ct,
@@ -36,9 +38,39 @@ public sealed class BankStatementService(
             SpListQuery.IntNullable("@AccountId", accountId),
             SpListQuery.DateNullable("@DateFrom", dateFrom),
             SpListQuery.DateNullable("@DateTo", dateTo));
+    }
 
     public Task<BankStatementDto?> GetAsync(long id, CancellationToken ct = default) =>
         Map(db.BankStatements.AsNoTracking()).FirstOrDefaultAsync(x => x.Id == id, ct);
+
+    public async Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentByStoredNameAsync(
+        string attachment,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(attachment)) return null;
+
+        var trimmed = attachment.Trim();
+        var fileName = Path.GetFileName(trimmed.Replace('\\', '/'));
+        if (string.IsNullOrWhiteSpace(fileName)) return null;
+
+        // Keep this authorization check fully server-side. The StringComparison
+        // overload of EndsWith cannot be translated by the SQL Server provider
+        // and used to make attachment requests fail at runtime.
+        var forwardSlashSuffix = "/" + fileName;
+        var backSlashSuffix = "\\" + fileName;
+        var existsForTenant = await db.BankStatements.AsNoTracking().AnyAsync(
+            s => s.TenantId == current.TenantId &&
+                 s.Attachment != null &&
+                 (s.Attachment == trimmed ||
+                  s.Attachment == fileName ||
+                  s.Attachment.EndsWith(forwardSlashSuffix) ||
+                  s.Attachment.EndsWith(backSlashSuffix)),
+            ct);
+        if (!existsForTenant) return null;
+
+        return await files.OpenAccountsFileAsync(trimmed, ct)
+               ?? await files.OpenAccountsFileAsync(fileName, ct);
+    }
 
     public async Task<BankStatementDto> SaveAsync(long? id, SaveBankStatementRequest request, CancellationToken ct = default)
     {
@@ -70,7 +102,8 @@ public sealed class BankStatementService(
 
         if (string.IsNullOrWhiteSpace(row.ReferenceNumber))
         {
-            row.ReferenceNumber = $"BS-{row.Id}";
+            var allocated = await references.AllocateBankStatementReferencesAsync(current.TenantId, 1, ct);
+            row.ReferenceNumber = allocated[0];
             await db.SaveChangesAsync(ct);
         }
 
@@ -159,7 +192,11 @@ public sealed class BankStatementService(
         string? attachmentPath = null;
         if (attachment is { Length: > 0 })
         {
-            var stored = await files.SaveAccountsFileAsync(current.TenantId, attachment, ct);
+            var stored = await files.SaveAccountsFileAsync(
+                current.TenantId,
+                attachment,
+                AccountsLegacyWwwrootFolder.ExcelFiles,
+                ct);
             attachmentPath = stored.StoredPath;
         }
 
@@ -169,11 +206,25 @@ public sealed class BankStatementService(
             try
             {
                 await using var tx = await db.Database.BeginTransactionAsync(ct);
-                var createdRows = valid.Select(item => new BankStatement
+                var createdRows = valid.Select(item =>
                 {
+                    var importedAcctRef = Clean(item.AccountReference, 50);
+                    string? accountNumber = null;
+                    var remarks = Clean(item.Remarks, 2000);
+                    if (BankStatementRozSettlement.LooksLikeRoznamchaReference(importedAcctRef))
+                    {
+                        // Legacy exports surface settled Acct_Ref here; it is not the bank account number.
+                        if (string.IsNullOrWhiteSpace(remarks))
+                            remarks = importedAcctRef;
+                    }
+                    else
+                        accountNumber = importedAcctRef;
+
+                    return new BankStatement
+                    {
                     TenantId = current.TenantId,
                     ChartAccountId = item.AccountId ?? account.Id,
-                    AccountNumber = Clean(item.AccountReference, 50),
+                    AccountNumber = accountNumber,
                     ValueDate = item.ValueDate,
                     PostingDate = item.PostingDate,
                     StatementDate = item.PostingDate ?? item.ValueDate,
@@ -183,14 +234,29 @@ public sealed class BankStatementService(
                     Debit = decimal.Round(item.Debit, 2),
                     Credit = decimal.Round(item.Credit, 2),
                     Balance = decimal.Round(item.Balance, 2),
-                    Remarks = Clean(item.Remarks, 2000),
-                    ReferenceNumber = Clean(item.ReferenceNo, 80),
+                    Remarks = remarks,
+                    // Legacy UploadExcel assigns Ref = {Org}-ST-{n} for every imported row and
+                    // does not keep bank-export "Ref" values in that column.
+                    ReferenceNumber = null,
                     DateFormat = format,
                     YearId = request.YearId,
                     Attachment = Clean(!string.IsNullOrWhiteSpace(item.Attachment) ? item.Attachment : attachmentPath, 500),
                     IsManual = false,
                     CreatedByUserId = current.UserId
+                    };
                 }).ToList();
+
+                if (createdRows.Count > 0)
+                {
+                    var seriesPrefix = await references.BankStatementSeriesPrefixAsync(current.TenantId, ct);
+                    var allocatedRefs = await references.AllocateBankStatementReferencesAsync(current.TenantId, createdRows.Count, ct);
+                    for (var i = 0; i < createdRows.Count; i++)
+                    {
+                        var imported = Clean(valid[i].ReferenceNo, 80);
+                        createdRows[i].ReferenceNumber =
+                            IsTenantBankStatementReference(imported, seriesPrefix) ? imported : allocatedRefs[i];
+                    }
+                }
 
                 db.BankStatements.AddRange(createdRows);
                 await db.SaveChangesAsync(ct);
@@ -414,8 +480,8 @@ public sealed class BankStatementService(
         select new BankStatementDto
         {
             Id = s.Id,
+            ReferenceNo = s.ReferenceNumber,
             AccountId = s.ChartAccountId,
-            AccountName = a == null ? null : a.AccountName,
             AccountReference = s.AccountNumber,
             ValueDate = s.ValueDate,
             PostingDate = s.PostingDate,
@@ -426,10 +492,10 @@ public sealed class BankStatementService(
             Credit = s.Credit ?? 0,
             Balance = s.Balance ?? 0,
             Remarks = s.Remarks,
-            ReferenceNo = s.ReferenceNumber,
             Attachment = s.Attachment,
-            IsSettled = s.IsSettled,
             IsReversal = s.IsReversal,
+            AccountName = a == null ? null : a.AccountName,
+            IsSettled = s.IsSettled,
             IsManual = s.IsManual,
             IsMatched = s.IsMatched,
             StatusId = s.StatusId,
@@ -470,7 +536,7 @@ public sealed class BankStatementService(
             "instrumentno" or "instrument" or "chequeno" or "checkno" => "instrumentno",
             "transactiondetails" or "details" or "description" or "narration" or "particulars" => "transactiondetails",
             "transactionrefno" or "transactionref" or "transactionreferenceno" or "transactionreferencenumber" or "txnref" or "bankref" => "transactionrefno",
-            "ref" or "statementref" or "statementrefno" or "statementreferenceno" or "statementreference" or "referenceno" or "referencenumber" or "reference" or "refno" => "referenceno",
+            "stateref" or "ref" or "statementref" or "statementrefno" or "statementreferenceno" or "statementreference" or "referenceno" or "referencenumber" or "reference" or "refno" => "referenceno",
             "acctref" or "accountref" or "acctreference" or "accountreference" or "accountno" or "accountnumber" => "accountref",
             "acctid" or "accountid" => "accountid",
             "debit" or "debitamount" or "withdrawal" or "dr" => "debit",
@@ -682,4 +748,13 @@ public sealed class BankStatementService(
 
     private static string? Clean(string? value, int max) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim()[..Math.Min(value.Trim().Length, max)];
+
+    private static bool IsTenantBankStatementReference(string? value, string seriesPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var text = value.Trim();
+        if (!text.StartsWith(seriesPrefix, StringComparison.OrdinalIgnoreCase)) return false;
+        var suffix = text[seriesPrefix.Length..];
+        return suffix.Length > 0 && suffix.All(char.IsAsciiDigit);
+    }
 }

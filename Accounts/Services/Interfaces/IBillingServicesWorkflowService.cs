@@ -8,6 +8,7 @@ public interface IBillingServicesWorkflowService
         int tenantId,
         int apptCodeId,
         int? paymentId,
+        int? claimId,
         CancellationToken ct = default);
 
     Task<BillingServiceActionResultDto> AddReProcessCodeLogAsync(

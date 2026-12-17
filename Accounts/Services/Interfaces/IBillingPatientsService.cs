@@ -30,9 +30,10 @@ public interface IBillingPatientsService
         string? userId,
         CancellationToken ct = default);
 
-    Task<int> SyncEmrAsync(
+    Task<EmrSyncResultDto> SyncEmrAsync(
         int tenantId,
-        DateOnly date,
+        DateOnly? dateFrom,
+        DateOnly? dateTo,
         string? userId,
         CancellationToken ct = default);
 

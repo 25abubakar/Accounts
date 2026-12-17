@@ -307,12 +307,15 @@ namespace Accounts.Services.Services
             var incrementSalary = effectiveScale?.YearlyIncrement ?? progression.YearlyIncrement;
             var maxSalary = effectiveScale?.MaximumSalary ?? progression.MaxSalary;
             var currentPay = progression.CurrentPay;
-            var perDay = currentPay > 0 || basicSalary > 0
+            var computedPerDay = currentPay > 0 || basicSalary > 0
                 ? decimal.Round((currentPay > 0 ? currentPay : basicSalary) / workingDays, 2, MidpointRounding.AwayFromZero)
-                : dto.AccountsPerDay;
-            var perHour = perDay.HasValue
-                ? decimal.Round(perDay.Value / workingHours, 2, MidpointRounding.AwayFromZero)
-                : dto.AccountsPerHour;
+                : (decimal?)null;
+            var computedPerHour = computedPerDay.HasValue
+                ? decimal.Round(computedPerDay.Value / workingHours, 2, MidpointRounding.AwayFromZero)
+                : (decimal?)null;
+
+            var preservedAccountsPerDay = profile.AccountsPerDay;
+            var preservedAccountsPerHour = profile.AccountsPerHour;
 
             profile.SalaryPackageId = selectedPackage?.Id;
             profile.Scale = effectiveScale?.ScaleName ?? scaleName;
@@ -325,8 +328,24 @@ namespace Accounts.Services.Services
             profile.MaxSalary = maxSalary;
             profile.CurrentPay = currentPay;
             profile.SalaryAdjustment = dto.SalaryAdjustment is < 0 ? 0 : dto.SalaryAdjustment;
-            profile.AccountsPerDay = perDay;
-            profile.AccountsPerHour = perHour;
+            if (dto.AccountsPerDay is > 0 || dto.AccountsPerHour is > 0)
+            {
+                profile.AccountsPerDay = dto.AccountsPerDay ?? preservedAccountsPerDay;
+                profile.AccountsPerHour = dto.AccountsPerHour ??
+                    (dto.AccountsPerDay is > 0
+                        ? decimal.Round(dto.AccountsPerDay.Value / workingHours, 2, MidpointRounding.AwayFromZero)
+                        : preservedAccountsPerHour);
+            }
+            else if (preservedAccountsPerDay is > 0 || preservedAccountsPerHour is > 0)
+            {
+                profile.AccountsPerDay = preservedAccountsPerDay;
+                profile.AccountsPerHour = preservedAccountsPerHour;
+            }
+            else
+            {
+                profile.AccountsPerDay = computedPerDay;
+                profile.AccountsPerHour = computedPerHour;
+            }
             profile.LeaveFrom = dto.LeaveFrom;
             profile.LeaveTo = dto.LeaveTo;
             profile.LeaveEntitled = dto.LeaveEntitled;

@@ -54,8 +54,11 @@ public interface IOcrDocumentStore
     /// </summary>
     Task DeleteCcaByCheckNoAsync(string checkNo, int orgId, CancellationToken ct = default);
 
-    /// <summary>Check whether a check number already exists in tblOCRDocHeaderInfo for this org.</summary>
-    Task<(bool Exists, int HeaderId, int UploadId)?> FindExistingCheckAsync(
+    /// <summary>
+    /// Find an existing OCR upload for this tenant (OrgId), payer source, and check/EFT.
+    /// Data from other organizations is never returned.
+    /// </summary>
+    Task<OcrExistingEob?> FindExistingCheckAsync(
         string checkEFT,
         string source,
         int orgId,

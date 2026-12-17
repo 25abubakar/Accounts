@@ -88,6 +88,8 @@ public sealed class SaveSaleRoznamchaProductRequest
 
 public sealed class AddSaleRoznamchaStockRequest
 {
+    public int? PlatformId { get; set; }
+    public int? ProductCategoryId { get; set; }
     public decimal Quantity { get; set; }
     public string? Reference { get; set; }
     public decimal? PurchasePrice { get; set; }
@@ -99,6 +101,9 @@ public sealed class AddSaleRoznamchaStockRequest
     public int? ToAccountId { get; set; }
     public DateOnly? PurchasedDate { get; set; }
     public string? Description { get; set; }
+    public long? RoznamchaEntryId { get; set; }
+    public long? PlatformBatchId { get; set; }
+    public string? LotNumber { get; set; }
 }
 
 public sealed class SaleRoznamchaPurchaseImportResult
@@ -107,11 +112,34 @@ public sealed class SaleRoznamchaPurchaseImportResult
     public int ProductCount { get; set; }
 }
 
+/// <summary>Lightweight lot picker row for Daily Sale (no inventory purchase view).</summary>
+public sealed class SaleRoznamchaDailySaleLotRow
+{
+    public long Id { get; set; }
+    public long ProductId { get; set; }
+    public string? LotNumber { get; set; }
+    public string ProductCode { get; set; } = string.Empty;
+    public string ProductName { get; set; } = string.Empty;
+    public int CompanyId { get; set; }
+    public string CompanyName { get; set; } = string.Empty;
+    public int PlatformId { get; set; }
+    public string PlatformName { get; set; } = string.Empty;
+    public int ProductCategoryId { get; set; }
+    public string ProductCategoryName { get; set; } = string.Empty;
+    public decimal RemainingQuantity { get; set; }
+    public decimal UnitCost { get; set; }
+    public string CurrencyCode { get; set; } = string.Empty;
+    public DateOnly PurchasedDate { get; set; }
+}
+
 public sealed class SaleRoznamchaInventoryPurchaseRow
 {
     public long Id { get; set; }
     public long ProductId { get; set; }
     public string? Reference { get; set; }
+    public string? LotNumber { get; set; }
+    public long? RoznamchaEntryId { get; set; }
+    public string? PaymentReference { get; set; }
     public string ProductCode { get; set; } = string.Empty;
     public string ProductName { get; set; } = string.Empty;
     public int CompanyId { get; set; }
@@ -192,6 +220,7 @@ public sealed class SaleRoznamchaDailySaleLookups
     public IReadOnlyList<SaleRoznamchaAccountLookupRow> Accounts { get; set; } = [];
     public IReadOnlyList<SaleRoznamchaLookupRow> ChargeLabels { get; set; } = [];
     public IReadOnlyList<SaleRoznamchaLookupRow> TransactionDateLabels { get; set; } = [];
+    public IReadOnlyList<SaleRoznamchaLookupRow> Locations { get; set; } = [];
     public IReadOnlyList<SaleRoznamchaCurrencyRow> Currencies { get; set; } = [];
     public IReadOnlyList<SaleRoznamchaAmountEffectRow> PayChargeEffects { get; set; } = [];
 }
@@ -268,6 +297,8 @@ public sealed class CreateSaleRoznamchaDailySaleRequest
 {
     public int PlatformId { get; set; }
     public long ProductId { get; set; }
+    public long? StockReceiptId { get; set; }
+    public long? RoznamchaEntryId { get; set; }
     public int SaleStatusId { get; set; }
     public decimal Quantity { get; set; }
     public string? MarketplaceCompanyId { get; set; }
@@ -312,6 +343,7 @@ public sealed class SaleRoznamchaInvoiceLineRequest
 {
     public int PlatformId { get; set; }
     public long ProductId { get; set; }
+    public long? StockReceiptId { get; set; }
     public decimal Quantity { get; set; }
     public decimal UnitSalePrice { get; set; }
     public decimal? TotalSaleAmount { get; set; }
@@ -328,9 +360,25 @@ public sealed class SaveSaleRoznamchaInvoiceRequest
     public decimal OtherAmount { get; set; }
     public decimal PromotionAmount { get; set; }
     public decimal RtoChargeAmount { get; set; }
+    public decimal TaxAmount { get; set; }
+    public decimal FeeAmount { get; set; }
+    public decimal DiscountAmount { get; set; }
+    public decimal ShippingAmount { get; set; }
+    public decimal ChargesAmount { get; set; }
     public int? TransactionTypeId { get; set; }
     public int? PaidStatusId { get; set; }
     public int? ToAccountId { get; set; }
+    public string? Location { get; set; }
+    public string? LocationFrom { get; set; }
+    public string? PaymentId { get; set; }
+    public string? BuyerName { get; set; }
+    public string? BuyerTelephone { get; set; }
+    public string? BuyerEmail { get; set; }
+    public string? BuyerAddress { get; set; }
+    public string? BuyerCity { get; set; }
+    public string? BuyerState { get; set; }
+    public string? BuyerZip { get; set; }
+    public string? BuyerCountry { get; set; }
     public string? InterProReference { get; set; }
     public string? OrderReference { get; set; }
     public DateOnly? SaleDate { get; set; }
@@ -349,9 +397,25 @@ public sealed class UpdateSaleRoznamchaInvoiceRequest
     public decimal OtherAmount { get; set; }
     public decimal PromotionAmount { get; set; }
     public decimal RtoChargeAmount { get; set; }
+    public decimal TaxAmount { get; set; }
+    public decimal FeeAmount { get; set; }
+    public decimal DiscountAmount { get; set; }
+    public decimal ShippingAmount { get; set; }
+    public decimal ChargesAmount { get; set; }
     public int? TransactionTypeId { get; set; }
     public int? PaidStatusId { get; set; }
     public int? ToAccountId { get; set; }
+    public string? Location { get; set; }
+    public string? LocationFrom { get; set; }
+    public string? PaymentId { get; set; }
+    public string? BuyerName { get; set; }
+    public string? BuyerTelephone { get; set; }
+    public string? BuyerEmail { get; set; }
+    public string? BuyerAddress { get; set; }
+    public string? BuyerCity { get; set; }
+    public string? BuyerState { get; set; }
+    public string? BuyerZip { get; set; }
+    public string? BuyerCountry { get; set; }
     public string? InterProReference { get; set; }
     public string? OrderReference { get; set; }
     public DateOnly? SaleDate { get; set; }
@@ -370,11 +434,16 @@ public sealed class SaleRoznamchaInvoiceLineRow
     public string CompanyName { get; set; } = string.Empty;
     public int PlatformId { get; set; }
     public string PlatformName { get; set; } = string.Empty;
+    public int ProductCategoryId { get; set; }
+    public string ProductCategoryName { get; set; } = string.Empty;
     public decimal Quantity { get; set; }
     public decimal UnitSalePrice { get; set; }
     public decimal LineTotal { get; set; }
     public decimal PurchaseUnitCost { get; set; }
     public string? PurchaseCurrencyCode { get; set; }
+    public long? StockReceiptId { get; set; }
+    public string? LotNumber { get; set; }
+    public DateOnly? PurchasedDate { get; set; }
 }
 
 public sealed class SaleRoznamchaInvoiceRow
@@ -396,6 +465,11 @@ public sealed class SaleRoznamchaInvoiceRow
     public decimal OtherAmount { get; set; }
     public decimal PromotionAmount { get; set; }
     public decimal RtoChargeAmount { get; set; }
+    public decimal TaxAmount { get; set; }
+    public decimal FeeAmount { get; set; }
+    public decimal DiscountAmount { get; set; }
+    public decimal ShippingAmount { get; set; }
+    public decimal ChargesAmount { get; set; }
     public decimal ItemsSubtotal { get; set; }
     public decimal TotalAdditions { get; set; }
     public decimal TotalDeductions { get; set; }
@@ -406,6 +480,17 @@ public sealed class SaleRoznamchaInvoiceRow
     public string? PaidStatusName { get; set; }
     public int? ToAccountId { get; set; }
     public string? ToAccountName { get; set; }
+    public string? Location { get; set; }
+    public string? LocationFrom { get; set; }
+    public string? PaymentId { get; set; }
+    public string? BuyerName { get; set; }
+    public string? BuyerTelephone { get; set; }
+    public string? BuyerEmail { get; set; }
+    public string? BuyerAddress { get; set; }
+    public string? BuyerCity { get; set; }
+    public string? BuyerState { get; set; }
+    public string? BuyerZip { get; set; }
+    public string? BuyerCountry { get; set; }
     public string? InterProReference { get; set; }
     public string? OrderReference { get; set; }
     public DateOnly? SaleDate { get; set; }
@@ -418,6 +503,7 @@ public sealed class SaleRoznamchaInvoiceRow
     public decimal TotalQuantity { get; set; }
     public int ItemCount { get; set; }
     public string ProductSummary { get; set; } = string.Empty;
+    public string? LotNumberSummary { get; set; }
     public DateTime CreatedOnUtc { get; set; }
     public DateTime? UpdatedOnUtc { get; set; }
     public IReadOnlyList<SaleRoznamchaInvoiceLineRow> Items { get; set; } = [];

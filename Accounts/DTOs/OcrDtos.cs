@@ -106,9 +106,14 @@ public sealed class ParsedDocumentTotals
 
 // ── API response objects ─────────────────────────────────────────────────────
 
+/// <summary>Prior OCR row for the same tenant, source, and check/EFT number.</summary>
+public sealed record OcrExistingEob(int HeaderId, int UploadId, string? EobDate, decimal? TotPaidAmt);
+
 public sealed class OcrUploadResult
 {
     public bool Success { get; set; }
+    /// <summary>Successful, Partial, NeedsReview, or Failed. Success means the document was accepted; Status describes billing posting.</summary>
+    public string Status { get; set; } = "Failed";
     public bool IsAlreadyExist { get; set; }
     public int? SavedDocumentId { get; set; }
     public string? CheckEFT { get; set; }
@@ -130,7 +135,7 @@ public sealed class AllCareParseResult
 public sealed class HealthNetFileResult
 {
     public string? FileName { get; set; }
-    /// <summary>"Successful", "Partial", or "Failed"</summary>
+    /// <summary>Successful, Partial, NeedsReview, or Failed.</summary>
     public string Status { get; set; } = "Failed";
     public int PostedClaimCount { get; set; }
     public int SkippedClaimCount { get; set; }

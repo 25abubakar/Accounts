@@ -19,7 +19,7 @@ public sealed class CopayService(
 {
     private const int LegacyCopayCategoryId = 54;
     private const int LegacyBillingCategoryId = 37;
-    private const int BillingMatchLookbackDays = 30;
+    private const int BillingMatchForwardDays = 15;
     private const int LegacyCopayHoldingAccountId = 1567;
     private const int LegacyCopayMerchantClearingAccountId = 1568;
     private const int LegacyCopayMerchantAccountId = 3608;
@@ -44,110 +44,30 @@ public sealed class CopayService(
 
     // ── Child Module 1: Merchant To Bank ───────────────────────────────────────
 
-    public async Task<PagedResult<MerchantToBankItemDto>> GetMerchantToBankListAsync(
+    public Task<PagedResult<ImsReceiptItemDto>> GetMerchantToBankListAsync(
         CopayFilterDto filter, CancellationToken ct = default)
-    {
-        var tenantId = current.TenantId;
-        var config = await ResolveConfigAsync(tenantId, ct);
-        var query = db.RoznamchaEntries.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.CategoryId == config.CategoryId && !x.IsShow);
+        => QueryCopayRoznamchaGridAsync(filter, merchantBatch: true, ct);
 
-        if (filter.DateFrom.HasValue)
-            query = query.Where(x => x.TransDate >= filter.DateFrom.Value);
-
-        if (filter.DateTo.HasValue)
-            query = query.Where(x => x.TransDate <= filter.DateTo.Value);
-
-        if (filter.IsSettled.HasValue)
-            query = query.Where(x => x.IsSettled == filter.IsSettled.Value);
-
-        if (filter.StatusId.HasValue)
-            query = query.Where(x => x.EnterStatusId == filter.StatusId.Value);
-
-        if (!string.IsNullOrWhiteSpace(filter.SearchTerm))
-        {
-            var term = filter.SearchTerm.Trim();
-            query = query.Where(x =>
-                (x.Ref != null && x.Ref.Contains(term)) ||
-                (x.BankLtRef != null && x.BankLtRef.Contains(term)) ||
-                (x.BankRef != null && x.BankRef.Contains(term)) ||
-                (x.InstrumentNo != null && x.InstrumentNo.Contains(term)) ||
-                (x.Remarks != null && x.Remarks.Contains(term)));
-        }
-
-        var totalCount = await query.CountAsync(ct);
-        var page = Math.Max(1, filter.PageNumber);
-        var pageSize = Math.Clamp(filter.PageSize, 1, 200);
-
-        var entries = await query
-            .OrderByDescending(x => x.TransDate)
-            .ThenByDescending(x => x.Id)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .ToListAsync(ct);
-
-        // Pre-fetch matched bank statements for items that have BankLtRef or Ref
-        var refs = entries.Where(x => x.IsSettled && x.Ref != null).Select(x => x.Ref!).ToHashSet();
-        var bankMatches = refs.Count > 0
-            ? await db.BankStatements.AsNoTracking()
-                .Where(b => b.TenantId == tenantId && b.ReferenceNumber != null && refs.Contains(b.ReferenceNumber))
-                .ToDictionaryAsync(b => b.ReferenceNumber!, ct)
-            : new Dictionary<string, BankStatement>();
-        var statusIds = entries.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToList();
-        var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
-
-        var items = entries.Select(e =>
-        {
-            bankMatches.TryGetValue(e.Ref ?? string.Empty, out var matchedBank);
-            statuses.TryGetValue(e.EnterStatusId ?? 0, out var status);
-            return new MerchantToBankItemDto
-            {
-                Id = e.Id,
-                Ref = e.Ref,
-                TransDate = e.TransDate,
-                UsdAmount = e.UsdAmount,
-                Amount = e.Amount,
-                BankLtRef = e.BankLtRef,
-                BankRef = e.BankRef,
-                EnterStatusId = e.EnterStatusId,
-                EnterStatusName = status.Name,
-                StatusColor = status.ColorCode,
-                StatusFontColor = status.FontColor,
-                IsSettled = e.IsSettled,
-                Remarks = e.Remarks,
-                MatchedBankStatementId = matchedBank?.Id,
-                BankPostingDate = matchedBank?.PostingDate,
-                BankCredit = matchedBank?.Credit,
-                BankDebit = matchedBank?.Debit
-            };
-        }).ToList();
-
-        return new PagedResult<MerchantToBankItemDto>
-        {
-            Items = items,
-            TotalCount = totalCount,
-            PageNumber = page,
-            PageSize = pageSize
-        };
-    }
-
-    public async Task<SettlementResultDto> SettleMerchantToBankAutoAsync(
+    public Task<SettlementResultDto> SettleMerchantToBankAutoAsync(
         DateRangeDto dateRange, CancellationToken ct = default)
     {
         var tenantId = current.TenantId;
-        var config = await ResolveConfigAsync(tenantId, ct);
+        return ExecuteRetriableTransactionAsync(async token =>
+        {
+            var config = await ResolveConfigAsync(tenantId, token);
         var tolerance = Math.Clamp(dateRange.ToleranceDays ?? config.BankMatchWindowDays, 0, 30);
 
-        // Fetch unsettled batch copay entries in the specified date range
         var entries = await db.RoznamchaEntries
             .Where(x => x.TenantId == tenantId
                      && x.CategoryId == config.CategoryId
                      && !x.IsShow
+                         && !x.IsDeleted
                      && !x.IsSettled
                      && x.TransDate >= dateRange.DateFrom
                      && x.TransDate <= dateRange.DateTo)
             .OrderBy(x => x.TransDate)
-            .ToListAsync(ct);
+                .ThenBy(x => x.Id)
+                .ToListAsync(token);
 
         if (entries.Count == 0)
         {
@@ -160,79 +80,68 @@ public sealed class CopayService(
             };
         }
 
-        // Fetch candidate unsettled bank statements
-        var maxBankDate = dateRange.DateTo.AddDays(tolerance);
         var bankStatements = await db.BankStatements
-            .Where(b => b.TenantId == tenantId
-                     && !b.IsSettled
-                     && b.PostingDate != null
-                     && b.PostingDate >= dateRange.DateFrom
-                     && b.PostingDate <= maxBankDate)
-            .ToListAsync(ct);
+                .Where(b => b.TenantId == tenantId && !b.IsSettled && b.PostingDate != null)
+                .ToListAsync(token);
 
         var matchedCount = 0;
         decimal totalSettled = 0;
-        var messages = new List<string>();
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
-
+            await using var tx = await db.Database.BeginTransactionAsync(token);
         foreach (var entry in entries)
         {
             var entryAmount = entry.UsdAmount ?? entry.Amount ?? 0;
-            var matchedBank = FindUniqueBankMatch(bankStatements, entry.TransDate, entryAmount, tolerance);
+                if (entryAmount == 0)
+                    continue;
 
-            if (matchedBank != null)
-            {
-                // Update bank statement
-                matchedBank.IsSettled = true;
-                matchedBank.ReferenceNumber = entry.Ref;
-                matchedBank.StatusId = StatusSettled;
-                matchedBank.MatchedRoznamchaEntryId = entry.Id;
-                matchedBank.UpdatedByUserId = current.UserId;
-                matchedBank.UpdatedOnUtc = DateTime.UtcNow;
+                var matchedBank = FindLegacyCopayMerchantToBankMatch(bankStatements, entry.TransDate, entryAmount, tolerance);
+                if (matchedBank == null)
+                    continue;
 
-                // Update roznamcha entry
+                var bankLtRef = ResolveBankStatementLtRef(matchedBank);
+                var now = DateTime.UtcNow;
+                BankStatementRozSettlement.ApplySettledReceiptLink(
+                    matchedBank, entry, current.UserId, now, StatusSettled);
+
                 entry.IsSettled = true;
-                entry.BankLtRef = !string.IsNullOrWhiteSpace(matchedBank.BankRef)
-                    ? matchedBank.BankRef
-                    : (!string.IsNullOrWhiteSpace(matchedBank.TransactionReferenceNumber)
-                        ? matchedBank.TransactionReferenceNumber
-                        : $"BANK-{matchedBank.Id}");
+                entry.BankLtRef = bankLtRef;
                 entry.EnterStatusId = StatusSettled;
                 entry.ToAccountId = matchedBank.ChartAccountId;
                 entry.UpdatedByUserId = current.UserId;
-                entry.UpdatedOnUtc = DateTime.UtcNow;
+                entry.UpdatedOnUtc = now;
 
                 db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
                 {
                     TenantId = tenantId,
                     RoznamchaEntryId = entry.Id,
                     Action = "SettledMerchantToBank",
-                    Notes = $"Auto-matched with Bank Statement #{matchedBank.Id} (Posting: {matchedBank.PostingDate:yyyy-MM-dd}, Ref: {matchedBank.BankRef})",
+                    Notes = $"Auto-matched with Bank Statement #{matchedBank.Id} (Posting: {matchedBank.PostingDate:yyyy-MM-dd}, Ref: {bankLtRef})",
                     ProcessedByUserId = current.UserId,
-                    ProcessedOnUtc = DateTime.UtcNow
+                    ProcessedOnUtc = now
                 });
                 db.CopaySettlementLinks.Add(NewSettlementLink(
-                    tenantId, "MERCHANT_TO_BANK", entry.Ref, matchedBank.BankRef ?? matchedBank.TransactionReferenceNumber,
+                    tenantId, "MERCHANT_TO_BANK", entry.Ref, bankLtRef,
                     sourceRoznamchaEntryId: entry.Id, targetBankStatementId: matchedBank.Id,
                     statusId: StatusSettled, isManual: false));
 
                 matchedCount++;
                 totalSettled += Math.Abs(entryAmount);
-            }
         }
 
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+            await db.SaveChangesAsync(token);
+            await tx.CommitAsync(token);
 
-        messages.Add($"Settlement completed: {matchedCount} batch entries matched with bank statements totaling ${totalSettled:N2}.");
         return new SettlementResultDto
         {
             MatchedCount = matchedCount,
             FailedCount = entries.Count - matchedCount,
             TotalSettledAmount = totalSettled,
-            Messages = messages
+                Messages =
+                [
+                    $"Settlement completed: {matchedCount} batch entries matched with bank statements totaling ${totalSettled:N2}."
+                ]
         };
+        }, ct);
     }
 
     // ── Child Module 2: Copay IMS To Merchant Statement ────────────────────────
@@ -243,8 +152,7 @@ public sealed class CopayService(
         ValidateSpreadsheet(dto.File, "merchant payout");
         var tenantId = current.TenantId;
         var config = await ResolveConfigAsync(tenantId, ct);
-        var batch = await StartImportBatchAsync(tenantId, "MERCHANT_TO_BANK", dto.File, ct);
-        if (batch.Status == "Duplicate") return ToImportResult(batch);
+        var batch = await StartImportBatchAsync(tenantId, "MERCHANT_TO_BANK", dto.File, ct, allowReimportSameFile: true);
 
         var table = ReadFirstWorksheet(dto.File);
         if (table == null || table.Rows.Count == 0)
@@ -254,39 +162,63 @@ public sealed class CopayService(
         var tenantPrefix = await ResolveTenantPrefixAsync(tenantId, ct);
         var maxSeq = await GetMaxImsReceiptSequenceAsync(tenantId, tenantPrefix, ct);
         var attachmentPath = dto.Attachment == null ? null : await SaveUploadAsync(tenantId, dto.Attachment, ct);
-        var existing = (await db.CopayImportRows.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.Result == "Imported")
-            .Select(x => x.Fingerprint).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
+        var attachmentName = dto.File != null ? Path.GetFileName(dto.File.FileName) : null;
+        var clearingAccountId = config.MerchantClearingAccountId ?? config.HoldingAccountId;
         var entries = new List<RoznamchaEntry>();
         var results = new List<CopayImportRow>();
         var errors = new List<string>();
+        List<BankStatement>? unsettledBanks = dto.AutoSettle
+            ? await db.BankStatements.Where(b => b.TenantId == tenantId && !b.IsSettled).ToListAsync(ct)
+            : null;
+        var autoSettled = 0;
+        DateOnly? sheetDateFrom = null;
+        DateOnly? sheetDateTo = null;
 
+        try
+        {
         for (var r = 0; r < table.Rows.Count; r++)
         {
             var sourceRow = r + 2;
             var row = table.Rows[r];
             batch.TotalRows++;
             var amount = ParseDecimalWithBrackets(ReadString(row, headers,
-                "crdbamt", "cr_dbamt", "usdamount", "transactionamount", "amount", "payout", "net"));
+                "crdbamt", "cr_dbamt", "crdbeamt", "usdamount", "usdamt", "transactionamount", "amount", "payout", "net"));
             var date = ReadDateOnly(row, headers, dto.YearId, "transdate", "paymentdate", "date", "postingdate");
-            if (!amount.HasValue || !date.HasValue)
+            var instrument = ReadString(row, headers, "instrumentno", "instrument", "batchid", "paymentno", "reference", "authcode");
+            var description = ReadString(row, headers, "rdiscriptions", "rdescriptions", "rdiscription", "description", "memo", "remarks");
+
+            if (!amount.HasValue || !date.HasValue || string.IsNullOrWhiteSpace(description))
             {
                 AddImportError(results, batch, tenantId, sourceRow, $"invalid-payout|{sourceRow}",
-                    "A valid payout date and amount are required.", errors);
+                    "TransDate, Cr_DbAmt (amount), and RDiscriptions are required, matching legacy Copay roznamcha upload.", errors);
                 continue;
             }
 
-            var instrument = ReadString(row, headers, "instrumentno", "batchid", "paymentno", "reference", "authcode");
-            var description = ReadString(row, headers, "rdiscriptions", "rdescriptions", "description", "memo", "remarks");
-            var mode = DetectTransactionModeId(ReadString(row, headers, "trancode", "tran_code", "transmode", "mode"));
-            var fp = HashText($"{tenantId}|PAYOUT|{date:yyyyMMdd}|{amount:F2}|{mode}|{Normalize(instrument)}|{Normalize(description)}");
-            if (existing.Contains(fp))
+            if (sheetDateFrom == null || date < sheetDateFrom) sheetDateFrom = date;
+            if (sheetDateTo == null || date > sheetDateTo) sheetDateTo = date;
+
+            var legacyDuplicate = await db.RoznamchaEntries.AsNoTracking().AnyAsync(x =>
+                x.TenantId == tenantId
+                && !x.IsDeleted
+                && x.FromAccountId == config.HoldingAccountId
+                && x.Descriptions == description
+                && x.TransDate == date
+                && x.UsdAmount == amount, ct);
+            if (legacyDuplicate || entries.Any(x =>
+                    x.FromAccountId == config.HoldingAccountId
+                    && x.Descriptions == description
+                    && x.TransDate == date
+                    && x.UsdAmount == amount))
             {
                 batch.DuplicateRows++;
-                results.Add(NewImportRow(batch, tenantId, sourceRow, fp, "Duplicate", "The merchant payout row already exists."));
+                results.Add(NewImportRow(batch, tenantId, sourceRow,
+                    HashText($"{tenantId}|dup|{date:yyyyMMdd}|{amount:F2}|{Normalize(description)}"),
+                    "Duplicate", "Row already exists in Copay (legacy duplicate rule)."));
                 continue;
             }
-            existing.Add(fp);
+
+            var mode = DetectTransactionModeId(ReadString(row, headers, "trancode", "tran_code", "transmode", "mode"));
+            var fp = HashText($"{tenantId}|PAYOUT|{date:yyyyMMdd}|{amount:F2}|{mode}|{Normalize(instrument)}|{Normalize(description)}");
             maxSeq++;
             var entry = new RoznamchaEntry
             {
@@ -296,45 +228,81 @@ public sealed class CopayService(
                 Amount = 0,
                 UsdAmount = amount,
                 CategoryId = config.CategoryId,
-                FromAccountId = config.MerchantClearingAccountId ?? config.HoldingAccountId,
+                FromAccountId = config.HoldingAccountId,
+                ToAccountId = clearingAccountId,
                 RoznamchaTypeId = config.ReceiptTypeId,
                 CurrencyId = config.CurrencyId,
                 TransModeId = mode,
                 InstrumentNo = instrument,
                 Descriptions = description,
                 Remarks = description,
-                Attachment = attachmentPath,
+                Attachment = attachmentPath ?? attachmentName,
                 IsShow = false,
                 IsSettled = false,
                 EnterStatusId = StatusOpen,
                 CreatedByUserId = current.UserId,
                 CreatedOnUtc = DateTime.UtcNow
             };
+
+            if (dto.AutoSettle && unsettledBanks != null)
+            {
+                var bankMatch = FindLegacyMerchantPayoutBankMatch(unsettledBanks, date.Value, amount.Value);
+                if (bankMatch != null)
+                {
+                    var now = DateTime.UtcNow;
+                    BankStatementRozSettlement.ApplySettledReceiptLink(
+                        bankMatch, entry, current.UserId, now, StatusSettled);
+
+                    entry.IsSettled = true;
+                    entry.EnterStatusId = StatusSettled;
+                    entry.ToAccountId = bankMatch.ChartAccountId ?? clearingAccountId;
+                    entry.BankLtRef = ResolveBankStatementLtRef(bankMatch);
+                    autoSettled++;
+                }
+            }
+
             entries.Add(entry);
             results.Add(NewImportRow(batch, tenantId, sourceRow, fp, "Imported", null, entry: entry));
         }
 
-        await using (var tx = await db.Database.BeginTransactionAsync(ct))
+        var strategy = db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
         {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
             if (entries.Count > 0) await db.RoznamchaEntries.AddRangeAsync(entries, ct);
             if (results.Count > 0) await db.CopayImportRows.AddRangeAsync(results, ct);
             batch.ImportedRows = entries.Count;
             CompleteBatch(batch, errors);
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
+        });
+        }
+        finally
+        {
+            if (batch.Status == "Processing")
+            {
+                CompleteBatch(batch, errors);
+                await db.SaveChangesAsync(ct);
+            }
         }
 
         var response = ToImportResult(batch, errors);
-        if (dto.AutoSettle && entries.Count > 0)
+        response.AutoSettledRows = autoSettled;
+        response.SheetDateFrom = sheetDateFrom;
+        response.SheetDateTo = sheetDateTo;
+        if (sheetDateFrom.HasValue && sheetDateTo.HasValue && entries.Count == 0 && batch.DuplicateRows > 0)
         {
-            var settlement = await SettleMerchantToBankAutoAsync(new DateRangeDto
-            {
-                DateFrom = entries.Min(x => x.TransDate),
-                DateTo = entries.Max(x => x.TransDate),
-                ToleranceDays = config.BankMatchWindowDays
-            }, ct);
-            response.AutoSettledRows = settlement.MatchedCount;
+            response.ExistingRowsInRange = await db.RoznamchaEntries.AsNoTracking().CountAsync(x =>
+                x.TenantId == tenantId
+                && x.CategoryId == config.CategoryId
+                && !x.IsShow
+                && !x.IsDeleted
+                && x.TransDate >= sheetDateFrom
+                && x.TransDate <= sheetDateTo, ct);
         }
+
+        if (entries.Count == 0 && errors.Count > 0 && batch.DuplicateRows == 0)
+            throw new InvalidOperationException(errors[0]);
         return response;
     }
 
@@ -342,7 +310,17 @@ public sealed class CopayService(
         CopayFilterDto filter, CancellationToken ct = default)
     {
         var tenantId = current.TenantId;
+        var legacyOrgId = await db.Tenants.AsNoTracking()
+            .Where(t => t.Id == tenantId)
+            .Select(t => t.LegacyOrganizationId)
+            .FirstOrDefaultAsync(ct);
+
         var query = db.CopayStatements.AsNoTracking().Where(x => x.TenantId == tenantId);
+        if (legacyOrgId.HasValue)
+        {
+            query = query.Where(x =>
+                x.LegacyOrganizationId == null || x.LegacyOrganizationId == legacyOrgId.Value);
+        }
 
         if (filter.DateFrom.HasValue)
             query = query.Where(x => x.PaymentDate >= filter.DateFrom.Value);
@@ -446,14 +424,14 @@ public sealed class CopayService(
         var accountId = dto.AccountId ?? config.MerchantAccountId;
         if (!accountId.HasValue)
             throw new InvalidOperationException("Select a merchant account or configure the tenant Copay merchant account.");
+        if (config.MerchantAccountId.HasValue && accountId.Value != config.MerchantAccountId.Value)
+            throw new InvalidOperationException("Copay merchant statement upload must use the configured merchant account.");
         var accountExists = await db.AccountsChartAccounts.AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && x.Id == accountId.Value && x.IsActive, ct);
         if (!accountExists)
             throw new InvalidOperationException("The selected merchant account is not available for this tenant.");
 
-        var batch = await StartImportBatchAsync(tenantId, "IMS_TO_MERCHANT", dto.File, ct);
-        if (batch.Status == "Duplicate")
-            return ToImportResult(batch);
+        var batch = await StartImportBatchAsync(tenantId, "IMS_TO_MERCHANT", dto.File, ct, allowReimportSameFile: true);
         var table = ReadFirstWorksheet(dto.File);
         if (table == null || table.Rows.Count == 0)
             throw new InvalidOperationException("The uploaded statement contains no rows.");
@@ -473,35 +451,44 @@ public sealed class CopayService(
         var importedStatements = new List<CopayStatement>();
         var rowResults = new List<CopayImportRow>();
         var errors = new List<string>();
-        var attachmentPath = dto.Attachment == null ? null : await SaveUploadAsync(tenantId, dto.Attachment, ct);
+        var sheetFileName = Path.GetFileName(dto.File.FileName.Replace('/', ' '));
+        string? attachmentFileName = null;
+        string? attachmentPath = null;
+        if (dto.Attachment is { Length: > 0 })
+        {
+            attachmentFileName = Path.GetFileName(dto.Attachment.FileName.Replace('/', ' ').Replace(" ", ""));
+            attachmentPath = await SaveUploadAsync(tenantId, dto.Attachment, ct);
+        }
 
         for (var r = 0; r < table.Rows.Count; r++)
         {
             var row = table.Rows[r];
             var sourceRow = r + 2;
             batch.TotalRows++;
-            var amountStr = ReadString(row, headers, "transactionamount", "amount", "total", "amt", "net");
-            var amount = ParseDecimalWithBrackets(amountStr);
+            var amount = ReadDecimal(row, headers, "transactionamount", "amount", "total", "amt", "net", "trnamt");
+            var date = ReadDateOnly(row, headers, dto.YearId, "paymentdate", "date", "transdate", "datetime", "settlementdate");
+            var card = ReadString(row, headers, "cardnumber", "card", "account", "last4", "maskedpan");
+            var paymentNo = ReadString(row, headers, "paymentno", "paymentid", "transno", "transactionid", "receiptno", "authcode");
+            var batchId = ReadString(row, headers, "gbok_batchid", "gbokbatchid", "batchid", "batch");
+            var arn = ReadString(row, headers, "arnnumber", "arn", "referencenumber");
+            var paymentType = ReadString(row, headers, "paymenttype", "type", "transtype");
+            var interchange = ReadString(row, headers, "interchangedescription", "interchange", "intdescription");
+
+            if (!amount.HasValue && !date.HasValue && string.IsNullOrWhiteSpace(card) && string.IsNullOrWhiteSpace(paymentNo))
+                continue;
+
             if (!amount.HasValue)
             {
                 AddImportError(rowResults, batch, tenantId, sourceRow, $"invalid|{sourceRow}", "Transaction amount is missing or invalid.", errors);
                 continue;
             }
 
-            var date = ReadDateOnly(row, headers, dto.YearId, "paymentdate", "date", "transdate", "datetime");
-            var card = ReadString(row, headers, "cardnumber", "card", "account", "last4");
-            var paymentNo = ReadString(row, headers, "paymentno", "paymentid", "transno", "transactionid", "receiptno", "authcode");
-            var batchId = ReadString(row, headers, "gbok_batchid", "batchid", "batch");
-            var arn = ReadString(row, headers, "arnnumber", "arn", "referencenumber");
-            var paymentType = ReadString(row, headers, "paymenttype", "type", "transtype");
-            var interchange = ReadString(row, headers, "interchangedescription");
             if (!date.HasValue)
             {
                 AddImportError(rowResults, batch, tenantId, sourceRow, $"invalid-date|{sourceRow}", "Payment date is missing or invalid.", errors);
                 continue;
             }
 
-            // Check duplicate
             var fp = HashText($"{tenantId}|{accountId}|{date:yyyyMMdd}|{amount:F2}|{Normalize(card)}|{Normalize(paymentNo)}|{Normalize(batchId)}|{Normalize(interchange)}|{Normalize(arn)}");
             if (fingerprintSet.Contains(fp))
             {
@@ -510,10 +497,19 @@ public sealed class CopayService(
                 continue;
             }
 
+            if (await LegacyMerchantStatementExistsAsync(tenantId, amount.Value, card, paymentNo, date.Value, batchId, interchange, arn, ct))
+            {
+                batch.DuplicateRows++;
+                fingerprintSet.Add(fp);
+                rowResults.Add(NewImportRow(batch, tenantId, sourceRow, fp, "Duplicate", "The merchant statement row already exists (legacy key match)."));
+                continue;
+            }
+
             fingerprintSet.Add(fp);
             maxExistingSeq++;
 
-            var isFee = paymentType?.Contains("fee", StringComparison.OrdinalIgnoreCase) == true;
+            var isFee = string.Equals(paymentType, "Fee", StringComparison.OrdinalIgnoreCase)
+                || paymentType?.Contains("fee", StringComparison.OrdinalIgnoreCase) == true;
 
             var statement = new CopayStatement
             {
@@ -527,17 +523,17 @@ public sealed class CopayService(
                 PaymentDate = date,
                 TransactionAmount = amount,
                 FundSource = ReadString(row, headers, "fundsource", "fund", "source", "cardtype"),
-                BusinessName = ReadString(row, headers, "businessname", "business", "location"),
+                BusinessName = ReadString(row, headers, "businessname", "business", "location", "merchantname"),
                 MerchantID = ReadString(row, headers, "merchantid", "mid", "terminalid", "tid"),
                 PaymentType = paymentType,
-                AdjustmentDescription = ReadString(row, headers, "adjustmentdescription", "adjustment", "description"),
+                AdjustmentDescription = ReadString(row, headers, "adjustmentdescription", "adjustment", "adjdescription", "description"),
                 GBOK_BatchID = batchId,
                 InterchangeDescription = interchange,
                 ARNNumber = arn,
                 Remarks = ReadString(row, headers, "remarks", "note"),
                 IsSettled = false,
                 StatusId = isFee ? StatusMerchantFee : StatusOpen,
-                Attachment = attachmentPath,
+                Attachment = attachmentFileName ?? sheetFileName,
                 ImportBatchId = batch.Id,
                 SourceRowNumber = sourceRow,
                 SourceFingerprint = fp,
@@ -549,35 +545,142 @@ public sealed class CopayService(
             rowResults.Add(NewImportRow(batch, tenantId, sourceRow, fp, "Imported", null, statement: statement));
         }
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (importedStatements.Count == 0 && errors.Count == 0 && batch.DuplicateRows > 0)
+            throw new InvalidOperationException("All rows in this merchant statement file already exist in Copay.");
+        if (importedStatements.Count == 0 && errors.Count > 0)
+            throw new InvalidOperationException($"No merchant statement rows could be imported. {errors[0]}");
+
+        return await ExecuteRetriableTransactionAsync(async token =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(token);
         if (importedStatements.Count > 0)
         {
-            await db.CopayStatements.AddRangeAsync(importedStatements, ct);
-            await db.SaveChangesAsync(ct);
-        }
-        if (rowResults.Count > 0) await db.CopayImportRows.AddRangeAsync(rowResults, ct);
+                await db.CopayStatements.AddRangeAsync(importedStatements, token);
+                await db.SaveChangesAsync(token);
+                foreach (var statement in importedStatements)
+                    await EnsureMerchantStatementDocumentAsync(tenantId, statement, sheetFileName, attachmentFileName, attachmentPath, token);
+            }
+            if (rowResults.Count > 0) await db.CopayImportRows.AddRangeAsync(rowResults, token);
         batch.ImportedRows = importedStatements.Count;
         CompleteBatch(batch, errors);
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        return ToImportResult(batch, errors);
+            await db.SaveChangesAsync(token);
+            await tx.CommitAsync(token);
+
+            var response = ToImportResult(batch, errors);
+            if (importedStatements.Count > 0)
+            {
+                response.SheetDateFrom = importedStatements.Min(x => x.PaymentDate)!.Value;
+                response.SheetDateTo = importedStatements.Max(x => x.PaymentDate)!.Value;
+            }
+            return response;
+        }, ct);
     }
 
     // ── Child Module 3: Copay IMS - Excel ──────────────────────────────────────
 
-    public async Task<PagedResult<ImsReceiptItemDto>> GetImsReceiptsAsync(
+    public Task<PagedResult<ImsReceiptItemDto>> GetImsReceiptsAsync(
         CopayFilterDto filter, CancellationToken ct = default)
+        => QueryCopayRoznamchaGridAsync(filter, merchantBatch: false, ct);
+
+    public async Task<ImsReceiptItemDto> CreateImsReceiptAsync(
+        CreateImsReceiptDto dto, CancellationToken ct = default)
+    {
+        if (dto.Amount <= 0) throw new InvalidOperationException("Amount must be greater than zero.");
+        if (dto.TransDate == default) throw new InvalidOperationException("Transaction date is required.");
+
+        var tenantId = current.TenantId;
+        var config = await ResolveConfigAsync(tenantId, ct);
+        var toAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId
+                && x.Id == dto.ToAccountId
+                && x.CategoryId == config.CategoryId
+                && x.IsActive, ct)
+            ?? throw new InvalidOperationException("Select a valid Copay account.");
+
+        var statusId = dto.StatusId ?? StatusOpen;
+        var validStatus = await db.AccountsEntryStatuses.AsNoTracking()
+            .AnyAsync(x => x.Id == statusId && x.IsActive
+                && (x.TenantId == null || x.TenantId == tenantId), ct);
+        if (!validStatus) throw new InvalidOperationException("Select a valid status.");
+
+        var tenantPrefix = await ResolveTenantPrefixAsync(tenantId, ct);
+        var sequence = await GetMaxImsReceiptSequenceAsync(tenantId, tenantPrefix, ct) + 1;
+        var attachmentPath = dto.Attachment == null ? null : await SaveUploadAsync(tenantId, dto.Attachment, ct);
+        var now = DateTime.UtcNow;
+        var description = dto.PatientDescription?.Trim();
+        var remarks = dto.Remarks?.Trim();
+
+        var entry = new RoznamchaEntry
+        {
+            TenantId = tenantId,
+            Ref = $"{tenantPrefix}CR-{sequence}",
+            RoznamchaTypeId = config.ReceiptTypeId,
+            CategoryId = config.CategoryId,
+            FromAccountId = config.HoldingAccountId,
+            ToAccountId = toAccount.Id,
+            CurrencyId = config.CurrencyId,
+            Amount = 0,
+            UsdAmount = dto.Amount,
+            InstrumentNo = dto.InstrumentNo?.Trim(),
+            Descriptions = description,
+            PatientInfo = description,
+            Remarks = remarks,
+            TransDate = dto.TransDate,
+            EnterStatusId = statusId,
+            Attachment = attachmentPath,
+            IsShow = true,
+            IsSettled = statusId == StatusSettled,
+            IsManual = true,
+            CreatedByUserId = current.UserId,
+            CreatedOnUtc = now
+        };
+
+        db.RoznamchaEntries.Add(entry);
+        await db.SaveChangesAsync(ct);
+        db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+        {
+            TenantId = tenantId,
+            RoznamchaEntryId = entry.Id,
+            Action = "Created",
+            Notes = "Manual Copay IMS receipt created.",
+            ProcessedByUserId = current.UserId,
+            ProcessedOnUtc = now
+        });
+        await db.SaveChangesAsync(ct);
+
+        var created = await QueryCopayRoznamchaGridAsync(new CopayFilterDto
+        {
+            DateFrom = dto.TransDate,
+            DateTo = dto.TransDate,
+            SearchTerm = entry.Ref,
+            PageNumber = 1,
+            PageSize = 1
+        }, merchantBatch: false, ct);
+        return created.Items.First();
+    }
+
+    private async Task<PagedResult<ImsReceiptItemDto>> QueryCopayRoznamchaGridAsync(
+        CopayFilterDto filter, bool merchantBatch, CancellationToken ct)
     {
         var tenantId = current.TenantId;
         var config = await ResolveConfigAsync(tenantId, ct);
         var query = db.RoznamchaEntries.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.CategoryId == config.CategoryId && x.IsShow);
+            .Where(x => x.TenantId == tenantId
+                && x.CategoryId == config.CategoryId
+                && x.IsShow == !merchantBatch
+                && !x.IsDeleted);
+
+        if (merchantBatch)
+            query = query.Where(x => x.RoznamchaTypeId == config.ReceiptTypeId);
 
         if (filter.DateFrom.HasValue)
             query = query.Where(x => x.TransDate >= filter.DateFrom.Value);
 
         if (filter.DateTo.HasValue)
             query = query.Where(x => x.TransDate <= filter.DateTo.Value);
+
+        if (!merchantBatch)
+            query = query.Where(x => x.RoznamchaTypeId == config.ReceiptTypeId);
 
         if (filter.IsSettled.HasValue)
             query = query.Where(x => x.IsSettled == filter.IsSettled.Value);
@@ -590,6 +693,7 @@ public sealed class CopayService(
             var term = filter.SearchTerm.Trim();
             query = query.Where(x =>
                 (x.Ref != null && x.Ref.Contains(term)) ||
+                (x.Descriptions != null && x.Descriptions.Contains(term)) ||
                 (x.PatientInfo != null && x.PatientInfo.Contains(term)) ||
                 (x.InstrumentNo != null && x.InstrumentNo.Contains(term)) ||
                 (x.Reference != null && x.Reference.Contains(term)) ||
@@ -786,8 +890,22 @@ public sealed class CopayService(
 
         var tenantId = current.TenantId;
         var config = await ResolveConfigAsync(tenantId, ct);
-        var batch = await StartImportBatchAsync(tenantId, "IMS_EXCEL", dto.File, ct);
+        if (!config.MerchantClearingAccountId.HasValue)
+            throw new InvalidOperationException("Copay merchant clearing account is not configured for this tenant.");
+
+        var batch = await StartImportBatchAsync(tenantId, "IMS_EXCEL", dto.File, ct, allowReimportSameFile: true);
         if (batch.Status == "Duplicate") return ToImportResult(batch);
+
+        var sheetStoredPath = await SaveUploadAsync(tenantId, dto.File, ct);
+        var sheetFileName = Path.GetFileName(dto.File.FileName.Replace('\\', '/'));
+        string? attachmentStoredPath = null;
+        string? attachmentFileName = null;
+        if (dto.Attachment != null)
+        {
+            attachmentStoredPath = await SaveUploadAsync(tenantId, dto.Attachment, ct);
+            attachmentFileName = Path.GetFileName(dto.Attachment.FileName.Replace('\\', '/'));
+        }
+
         var table = ReadFirstWorksheet(dto.File);
         if (table == null || table.Rows.Count == 0)
             throw new InvalidOperationException("The uploaded sheet has no data rows.");
@@ -799,49 +917,49 @@ public sealed class CopayService(
         var entries = new List<RoznamchaEntry>();
         var rowResults = new List<CopayImportRow>();
         var errors = new List<string>();
-        var fingerprints = (await db.CopayImportRows.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.Result == "Imported")
-            .Select(x => x.Fingerprint).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
-        var attachmentPath = dto.Attachment == null ? null : await SaveUploadAsync(tenantId, dto.Attachment, ct);
 
         for (var r = 0; r < table.Rows.Count; r++)
         {
             var row = table.Rows[r];
             var sourceRow = r + 2;
+            if (IsSpreadsheetRowEmpty(row))
+                continue;
+
             batch.TotalRows++;
-            var amountStr = ReadString(row, headers, "crdbamt", "cr_dbamt", "crdbeamt", "usdamount", "amount", "copay", "amt", "paid");
-            var amount = ParseDecimalWithBrackets(amountStr);
+
+            var amount = ReadDecimal(row, headers, "crdbamt", "cr_dbamt", "usdamount", "amount", "copay", "amt")
+                ?? ParseDecimalWithBrackets(ReadString(row, headers, "crdbamt", "cr_dbamt", "usdamount", "amount", "copay", "amt"));
             if (!amount.HasValue)
             {
-                AddImportError(rowResults, batch, tenantId, sourceRow, $"invalid|{sourceRow}", "Copay amount is missing or invalid.", errors);
+                AddImportError(rowResults, batch, tenantId, sourceRow, $"invalid|{sourceRow}", "Copay amount (Cr_DbAmt) is missing or invalid.", errors);
                 continue;
             }
 
             var date = ReadDateOnly(row, headers, dto.YearId, "transdate", "date", "receiptdate");
             if (!date.HasValue)
             {
-                AddImportError(rowResults, batch, tenantId, sourceRow, $"invalid-date|{sourceRow}", "Transaction date is missing or invalid.", errors);
+                AddImportError(rowResults, batch, tenantId, sourceRow, $"invalid-date|{sourceRow}", "Transaction date (TransDate) is missing or invalid. Use MM/dd/yyyy or a valid Excel date.", errors);
                 continue;
             }
-            var modeRaw = ReadString(row, headers, "trancode", "tran_code", "transmode", "mode", "paymentmode", "type");
+
+            var modeRaw = ReadString(row, headers, "trancode", "tran_code", "transmode", "trans_mode", "mode", "paymentmode", "transmodeid");
             var transModeId = DetectTransactionModeId(modeRaw);
             var transTypeId = DetectTransactionTypeId(ReadString(row, headers,
                 "transtype", "trans_type", "cardtype", "card_type"));
 
-            var patientInfo = ReadString(row, headers, "rdiscriptions", "rdescriptions", "patientinfo", "patientname", "patient", "mrn", "name");
+            // Legacy CopayView maps RDiscriptions separately from PatientInfo / Remarks.
+            var description = ReadString(row, headers, "rdiscriptions", "rdescriptions", "description", "discriptions");
+            var patientInfo = ReadString(row, headers, "patientinfo", "patientname", "patient", "mrn", "name", "account");
+            if (string.IsNullOrWhiteSpace(patientInfo))
+                patientInfo = description;
             var instrumentNo = ReadString(row, headers, "instrumentno", "instrument_no", "checkno", "check_no", "cardlast4", "auth");
-            var remarks = ReadString(row, headers, "remarks", "rdiscriptions", "rdescriptions", "description", "note");
+            var remarks = ReadString(row, headers, "remarks", "note");
             var reference = ReadString(row, headers, "refrence", "reference", "receiptno", "transactionreference");
             var referralSource = ReadString(row, headers, "referralsource", "referral", "source");
-            var paidCopay = ParseDecimalWithBrackets(ReadString(row, headers, "paidcopamt", "paidcopayamount", "paid"));
-            var fp = HashText($"{tenantId}|{date:yyyyMMdd}|{amount:F2}|{transModeId}|{Normalize(instrumentNo)}|{Normalize(patientInfo)}|{Normalize(reference)}");
-            if (fingerprints.Contains(fp))
-            {
-                batch.DuplicateRows++;
-                rowResults.Add(NewImportRow(batch, tenantId, sourceRow, fp, "Duplicate", "The IMS Copay row already exists."));
-                continue;
-            }
-            fingerprints.Add(fp);
+            var paidCopay = ReadDecimal(row, headers, "paidcopamt", "paidcopayamount", "paid")
+                ?? ParseDecimalWithBrackets(ReadString(row, headers, "paidcopamt", "paidcopayamount", "paid"));
+
+            var fp = HashText($"{tenantId}|{date:yyyyMMdd}|{amount:F2}|{transModeId}|{Normalize(instrumentNo)}|{Normalize(description)}|{Normalize(patientInfo)}|{Normalize(reference)}");
 
             maxSeq++;
             var entry = new RoznamchaEntry
@@ -863,12 +981,12 @@ public sealed class CopayService(
                 EnterStatusId = transModeId == 1 ? StatusCashCopay : StatusOpen,
                 PatientInfo = patientInfo,
                 InstrumentNo = instrumentNo,
-                Descriptions = remarks,
+                Descriptions = description,
                 Remarks = remarks,
                 Reference = reference,
                 ReferralSource = referralSource,
                 PaidCopayAmount = paidCopay,
-                Attachment = attachmentPath,
+                Attachment = attachmentFileName ?? sheetFileName,
                 CreatedByUserId = current.UserId,
                 CreatedOnUtc = DateTime.UtcNow
             };
@@ -877,25 +995,44 @@ public sealed class CopayService(
             rowResults.Add(NewImportRow(batch, tenantId, sourceRow, fp, "Imported", null, entry: entry));
         }
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (entries.Count == 0 && errors.Count == 0 && batch.TotalRows > 0)
+            throw new InvalidOperationException("No IMS receipt rows could be imported. Every row was empty or skipped.");
+        if (entries.Count == 0 && errors.Count > 0)
+            throw new InvalidOperationException($"No IMS receipt rows could be imported. {errors[0]}");
+
+        return await ExecuteRetriableTransactionAsync(async token =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(token);
         if (entries.Count > 0)
         {
-            await db.RoznamchaEntries.AddRangeAsync(entries, ct);
-            await db.SaveChangesAsync(ct);
+                await db.RoznamchaEntries.AddRangeAsync(entries, token);
+                await db.SaveChangesAsync(token);
         }
-        if (rowResults.Count > 0) await db.CopayImportRows.AddRangeAsync(rowResults, ct);
+            if (rowResults.Count > 0) await db.CopayImportRows.AddRangeAsync(rowResults, token);
         batch.ImportedRows = entries.Count;
         CompleteBatch(batch, errors);
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        return ToImportResult(batch, errors);
+            foreach (var entry in entries)
+                await EnsureImsImportDocumentAsync(tenantId, entry, sheetFileName, sheetStoredPath, attachmentFileName, attachmentStoredPath, token);
+
+            await db.SaveChangesAsync(token);
+            await tx.CommitAsync(token);
+            var response = ToImportResult(batch, errors);
+            if (entries.Count > 0)
+            {
+                response.SheetDateFrom = entries.Min(x => x.TransDate);
+                response.SheetDateTo = entries.Max(x => x.TransDate);
+            }
+            return response;
+        }, ct);
     }
 
-    public async Task<SettlementResultDto> SettleImsAutoAsync(
+    public Task<SettlementResultDto> SettleImsAutoAsync(
         DateRangeDto dateRange, CancellationToken ct = default)
     {
+        return ExecuteRetriableTransactionAsync(async token =>
+    {
         var tenantId = current.TenantId;
-        var config = await ResolveConfigAsync(tenantId, ct);
+        var config = await ResolveConfigAsync(tenantId, token);
         var tolerance = Math.Clamp(dateRange.ToleranceDays ?? config.MerchantMatchWindowDays, 0, 60);
 
         // Fetch unsettled patient copay collection entries (excluding Cash (CA), which never appears on a card terminal statement)
@@ -910,7 +1047,7 @@ public sealed class CopayService(
                      && x.TransDate >= dateRange.DateFrom
                      && x.TransDate <= dateRange.DateTo)
             .OrderBy(x => x.TransDate)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         if (entries.Count == 0)
         {
@@ -932,7 +1069,7 @@ public sealed class CopayService(
                      && s.PaymentDate != null
                      && s.PaymentDate >= dateRange.DateFrom
                      && s.PaymentDate <= maxStatementDate)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         // Fetch candidate unsettled bank statements for direct -ST- instrument matches
         var bankStatements = await db.BankStatements
@@ -941,13 +1078,13 @@ public sealed class CopayService(
                      && b.PostingDate != null
                      && b.PostingDate >= dateRange.DateFrom
                      && b.PostingDate <= maxStatementDate)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         var matchedCount = 0;
         decimal totalSettled = 0;
         var messages = new List<string>();
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(token);
 
         foreach (var entry in entries)
         {
@@ -1035,8 +1172,8 @@ public sealed class CopayService(
             }
         }
 
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+        await db.SaveChangesAsync(token);
+        await tx.CommitAsync(token);
 
         messages.Add($"Auto settlement completed: {matchedCount} collection entries matched with merchant statements totaling ${totalSettled:N2}.");
         return new SettlementResultDto
@@ -1046,13 +1183,16 @@ public sealed class CopayService(
             TotalSettledAmount = totalSettled,
             Messages = messages
         };
+        }, ct);
     }
 
-    public async Task<SettlementResultDto> SettleImsWithBankAutoAsync(
+    public Task<SettlementResultDto> SettleImsWithBankAutoAsync(
         DateRangeDto dateRange, CancellationToken ct = default)
     {
+        return ExecuteRetriableTransactionAsync(async token =>
+    {
         var tenantId = current.TenantId;
-        var config = await ResolveConfigAsync(tenantId, ct);
+        var config = await ResolveConfigAsync(tenantId, token);
         var tolerance = Math.Clamp(dateRange.ToleranceDays ?? config.BankMatchWindowDays, 0, 30);
 
         // Fetch unsettled collection entries (Cheques, direct payments, etc.)
@@ -1068,7 +1208,7 @@ public sealed class CopayService(
                      && x.TransDate >= dateRange.DateFrom
                      && x.TransDate <= dateRange.DateTo)
             .OrderBy(x => x.TransDate)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         if (entries.Count == 0)
         {
@@ -1088,16 +1228,16 @@ public sealed class CopayService(
                      && b.PostingDate != null
                      && b.PostingDate >= dateRange.DateFrom
                      && b.PostingDate <= maxBankDate)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         var matchedCount = 0;
         decimal totalSettled = 0;
         var messages = new List<string>();
-        var tenantPrefix = await ResolveTenantPrefixAsync(tenantId, ct);
-        var maxReceiptSequence = await GetMaxImsReceiptSequenceAsync(tenantId, tenantPrefix, ct);
+        var tenantPrefix = await ResolveTenantPrefixAsync(tenantId, token);
+        var maxReceiptSequence = await GetMaxImsReceiptSequenceAsync(tenantId, tenantPrefix, token);
         var normalizedMatches = new List<(RoznamchaEntry Source, BankStatement Bank, RoznamchaEntry Summary)>();
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(token);
 
         foreach (var entry in entries)
         {
@@ -1144,7 +1284,7 @@ public sealed class CopayService(
             }
         }
 
-        await db.SaveChangesAsync(ct);
+        await db.SaveChangesAsync(token);
         foreach (var match in normalizedMatches)
         {
             db.CopaySettlementLinks.Add(NewSettlementLink(
@@ -1156,8 +1296,8 @@ public sealed class CopayService(
                 statusId: StatusImsWithBank,
                 isManual: false));
         }
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+        await db.SaveChangesAsync(token);
+        await tx.CommitAsync(token);
 
         messages.Add($"Direct bank settlement completed: {matchedCount} collection entries matched with bank statements totaling ${totalSettled:N2}.");
         return new SettlementResultDto
@@ -1167,15 +1307,18 @@ public sealed class CopayService(
             TotalSettledAmount = totalSettled,
             Messages = messages
         };
+        }, ct);
     }
 
-    public async Task<SettlementResultDto> SettleImsWithBillingAutoAsync(
+    public Task<SettlementResultDto> SettleImsWithBillingAutoAsync(
         DateRangeDto dateRange, CancellationToken ct = default)
     {
+        return ExecuteRetriableTransactionAsync(async token =>
+    {
         var tenantId = current.TenantId;
-        var config = await ResolveConfigAsync(tenantId, ct);
+        var config = await ResolveConfigAsync(tenantId, token);
         var settings = await db.AccountsModuleSettings.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, token);
         var billingCategoryId = settings?.BillingCategoryId ?? LegacyBillingCategoryId;
 
         var entries = await db.RoznamchaEntries
@@ -1189,7 +1332,7 @@ public sealed class CopayService(
                      && x.TransDate >= dateRange.DateFrom
                      && x.TransDate <= dateRange.DateTo)
             .OrderBy(x => x.TransDate)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         if (entries.Count == 0)
         {
@@ -1208,13 +1351,13 @@ public sealed class CopayService(
                      && !x.IsSettled
                      && !x.IsMatchedCopay
                      && !x.IsDeleted)
-            .ToListAsync(ct);
+            .ToListAsync(token);
 
         var matchedCount = 0;
         decimal totalSettled = 0;
         var messages = new List<string>();
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(token);
 
         foreach (var entry in entries)
         {
@@ -1229,14 +1372,14 @@ public sealed class CopayService(
 
             if (billingMatch == null)
             {
-                for (var dayOffset = 1; dayOffset < BillingMatchLookbackDays; dayOffset++)
+                for (var dayOffset = 1; dayOffset < BillingMatchForwardDays; dayOffset++)
                 {
-                    var lookbackDate = entry.TransDate.AddDays(-dayOffset);
+                    var forwardDate = entry.TransDate.AddDays(dayOffset);
                     billingMatch = billingCandidates.FirstOrDefault(b =>
                         !b.IsMatchedCopay
                         && !b.IsSettled
                         && (b.UsdAmount ?? b.Amount ?? 0) == amount
-                        && b.TransDate == lookbackDate);
+                        && b.TransDate == forwardDate);
                     if (billingMatch != null) break;
                 }
             }
@@ -1274,8 +1417,8 @@ public sealed class CopayService(
             totalSettled += amount;
         }
 
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+        await db.SaveChangesAsync(token);
+        await tx.CommitAsync(token);
 
         messages.Add($"Billing Roznamcha settlement completed: {matchedCount} collection entries matched totaling ${totalSettled:N2}.");
         return new SettlementResultDto
@@ -1285,6 +1428,7 @@ public sealed class CopayService(
             TotalSettledAmount = totalSettled,
             Messages = messages
         };
+        }, ct);
     }
 
     // ── Manual Reconciliation & Un-settle ───────────────────────────────────────
@@ -1294,6 +1438,11 @@ public sealed class CopayService(
     {
         if (request.EntryIds == null || request.EntryIds.Count == 0)
             throw new InvalidOperationException("Please select at least one collection row to settle.");
+        if (string.IsNullOrWhiteSpace(request.TargetType))
+            throw new InvalidOperationException("Link target type is required.");
+        request.TargetRef = CleanReference(request.TargetRef);
+        if (string.IsNullOrWhiteSpace(request.TargetRef))
+            throw new InvalidOperationException("Target reference is required.");
 
         var tenantId = current.TenantId;
         var config = await ResolveConfigAsync(tenantId, ct);
@@ -1311,168 +1460,165 @@ public sealed class CopayService(
 
         var calAmount = entries.Sum(e => e.UsdAmount ?? e.Amount ?? 0);
         var tenantPrefix = await ResolveTenantPrefixAsync(tenantId, ct);
-        var targetType = request.TargetType?.Trim().ToUpperInvariant();
-        request.TargetRef = CleanReference(request.TargetRef);
-        var manualStatus = targetType switch
+        var targetType = request.TargetType.Trim().ToUpperInvariant();
+        if (targetType is not ("BANK" or "COPAY_EXCEL" or "BILLING" or "MACHINE" or "MERCHANT"))
+            throw new InvalidOperationException("Target type must be BANK, COPAY_EXCEL, BILLING, or MACHINE.");
+
+        var now = DateTime.UtcNow;
+
+        return await ExecuteRetriableTransactionAsync(async token =>
         {
-            "BANK" => StatusImsWithBank,
-            "BILLING" => StatusWithBilling,
-            "MACHINE" or "MERCHANT" => StatusWithMachine,
-            "COPAY_EXCEL" => StatusWithCopayExcel,
-            _ => StatusSettledManually
-        };
+        RoznamchaEntry? bankSummary = null;
+        await using var tx = await db.Database.BeginTransactionAsync(token);
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
-
-        RoznamchaEntry? summaryBatch = null;
-
-        if (request.CreateSummaryBatch)
+        if (targetType == "BANK")
         {
-            // Create Consolidated Summary Batch entry (isSHow = false) ready for Child 1 Merchant-to-Bank matching!
-            var maxBatchSeq = await GetMaxBatchSequenceAsync(tenantId, tenantPrefix, ct);
-            var batchRef = $"{tenantPrefix}-CO-BATCH-{maxBatchSeq + 1}";
-            var maxDate = entries.Max(e => e.TransDate);
-
-            summaryBatch = new RoznamchaEntry
-            {
-                TenantId = tenantId,
-                Ref = batchRef,
-                TransDate = maxDate,
-                UsdAmount = calAmount,
-                Amount = 0,
-                CategoryId = config.CategoryId,
-                FromAccountId = config.HoldingAccountId,
-                ToAccountId = config.MerchantClearingAccountId,
-                RoznamchaTypeId = config.ReceiptTypeId,
-                CurrencyId = config.CurrencyId,
-                IsShow = false, // batch entry for Merchant To Bank
-                IsSettled = false,
-                EnterStatusId = StatusOpen,
-                Remarks = $"Consolidated Copay Batch for {entries.Count} collection rows. {request.Remarks}".Trim(),
-                Reference = request.TargetRef,
-                CreatedByUserId = current.UserId,
-                CreatedOnUtc = DateTime.UtcNow
-            };
-
-            await db.RoznamchaEntries.AddAsync(summaryBatch, ct);
-            await db.SaveChangesAsync(ct);
-        }
-
-        var linkedTargetRef = summaryBatch?.Ref ?? request.TargetRef;
-        var manualLinks = new List<CopaySettlementLink>();
+            var bankTarget = await ResolveBankStatementTargetAsync(tenantId, request.TargetRef!, token);
+            var bankLtRef = ResolveBankStatementLtRef(bankTarget);
+            await ClearPriorImsManualBankLinksAsync(tenantId, bankLtRef, bankTarget, token);
 
         foreach (var entry in entries)
         {
-            entry.IsSettled = true;
-            entry.EnterStatusId = manualStatus;
-            entry.Reference = linkedTargetRef;
-            entry.BankLtRef = linkedTargetRef;
-            entry.IsManual = true;
-            if (!string.IsNullOrWhiteSpace(request.Remarks))
-                entry.Remarks = $"{entry.Remarks} {request.Remarks}".Trim();
-            entry.UpdatedByUserId = current.UserId;
-            entry.UpdatedOnUtc = DateTime.UtcNow;
-
-            db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
-            {
-                TenantId = tenantId,
-                RoznamchaEntryId = entry.Id,
-                Action = "SettledImsManual",
-                Notes = $"Manually settled with {linkedTargetRef} (Sum: ${calAmount:N2})",
-                StatusId = manualStatus,
-                ProcessedByUserId = current.UserId,
-                ProcessedOnUtc = DateTime.UtcNow
-            });
-            manualLinks.Add(NewSettlementLink(
-                tenantId, $"IMS_TO_{targetType ?? "BATCH"}", entry.Ref, linkedTargetRef,
-                sourceRoznamchaEntryId: entry.Id,
-                targetRoznamchaEntryId: summaryBatch?.Id,
-                statusId: manualStatus, isManual: true, remarks: request.Remarks));
-        }
-
-        // If target reference is a merchant statement or bank statement, update it
-        CopayStatement? statementTarget = null;
-        BankStatement? bankTarget = null;
-        RoznamchaEntry? rozTarget = null;
-        if (!string.IsNullOrWhiteSpace(request.TargetRef))
-        {
-            if (targetType is "MACHINE" or "MERCHANT")
-            {
-                statementTarget = await db.CopayStatements
-                    .FirstOrDefaultAsync(s => s.TenantId == tenantId && s.Ref == request.TargetRef, ct)
-                    ?? throw new InvalidOperationException("The target merchant statement was not found for this tenant.");
-                statementTarget.IsSettled = true;
-                statementTarget.StatusId = StatusTargetSettled;
-                statementTarget.IsManual = true;
-                statementTarget.CopayRef = AppendReferences(statementTarget.CopayRef, entries.Select(x => x.Ref));
-                statementTarget.UpdatedByUserId = current.UserId;
-                statementTarget.UpdatedOnUtc = DateTime.UtcNow;
+                ApplyImsManualLinkToEntry(entry, bankLtRef, StatusImsWithBank, request.Remarks, now);
+                entry.ToAccountId = bankTarget.ChartAccountId;
+                AddImsManualProcessLog(tenantId, entry, bankLtRef, StatusImsWithBank, request.Remarks, now);
+                db.CopaySettlementLinks.Add(NewSettlementLink(
+                    tenantId, "IMS_TO_BANK", entry.Ref, bankLtRef,
+                    sourceRoznamchaEntryId: entry.Id, targetBankStatementId: bankTarget.Id,
+                    statusId: StatusImsWithBank, isManual: true, remarks: request.Remarks));
             }
-            else if (targetType == "BANK")
-            {
-                bankTarget = await db.BankStatements
-                    .FirstOrDefaultAsync(b => b.TenantId == tenantId &&
-                        (b.BankRef == request.TargetRef || b.ReferenceNumber == request.TargetRef ||
-                         b.TransactionReferenceNumber == request.TargetRef || b.Id.ToString() == request.TargetRef), ct)
-                    ?? throw new InvalidOperationException("The target bank statement was not found for this tenant.");
 
                 bankTarget.IsSettled = true;
                 bankTarget.IsManual = true;
                 bankTarget.StatusId = StatusTargetSettled;
                 bankTarget.ReferenceNumber = AppendReferences(bankTarget.ReferenceNumber, entries.Select(x => x.Ref));
                 bankTarget.UpdatedByUserId = current.UserId;
-                bankTarget.UpdatedOnUtc = DateTime.UtcNow;
+            bankTarget.UpdatedOnUtc = now;
 
-                if (summaryBatch != null)
+            var maxReceiptSequence = await GetMaxImsReceiptSequenceAsync(tenantId, tenantPrefix, token);
+            maxReceiptSequence++;
+            var anchor = entries[0];
+            bankSummary = NewBankSettlementSummary(
+                tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", anchor, bankTarget, calAmount);
+            bankSummary.UsdAmount = calAmount;
+            bankSummary.Remarks = request.Remarks;
+            bankSummary.IsManual = true;
+            await db.RoznamchaEntries.AddAsync(bankSummary, token);
+            await db.SaveChangesAsync(token);
+
+            db.CopaySettlementLinks.Add(NewSettlementLink(
+                tenantId, "IMS_TO_BANK", anchor.Ref ?? bankLtRef, bankLtRef,
+                sourceRoznamchaEntryId: anchor.Id, targetRoznamchaEntryId: bankSummary.Id,
+                targetBankStatementId: bankTarget.Id,
+                statusId: StatusSettled, isManual: true, remarks: request.Remarks));
+        }
+        else if (targetType == "COPAY_EXCEL")
+        {
+            _ = await db.RoznamchaEntries
+                .FirstOrDefaultAsync(x => x.TenantId == tenantId && !x.IsDeleted && x.Ref == request.TargetRef, token)
+                ?? throw new InvalidOperationException("The target Copay Excel entry was not found for this tenant.");
+
+            foreach (var entry in entries)
+            {
+                ApplyImsManualLinkToEntry(entry, request.TargetRef!, StatusWithCopayExcel, request.Remarks, now);
+                AddImsManualProcessLog(tenantId, entry, request.TargetRef!, StatusWithCopayExcel, request.Remarks, now);
+                db.CopaySettlementLinks.Add(NewSettlementLink(
+                    tenantId, "IMS_TO_COPAY_EXCEL", entry.Ref, request.TargetRef,
+                    sourceRoznamchaEntryId: entry.Id, statusId: StatusWithCopayExcel,
+                    isManual: true, remarks: request.Remarks));
+            }
+        }
+        else if (targetType is "MACHINE" or "MERCHANT")
+        {
+            var statementTarget = await db.CopayStatements
+                .FirstOrDefaultAsync(s => s.TenantId == tenantId && s.Ref == request.TargetRef, token)
+                ?? throw new InvalidOperationException("The target merchant statement was not found for this tenant.");
+
+            statementTarget.IsSettled = false;
+            statementTarget.CopayRef = null;
+            statementTarget.StatusId = StatusOpen;
+            statementTarget.IsManual = false;
+            statementTarget.UpdatedByUserId = current.UserId;
+            statementTarget.UpdatedOnUtc = now;
+            await db.SaveChangesAsync(token);
+
+            foreach (var entry in entries)
+            {
+                entry.IsSettled = false;
+                entry.EnterStatusId = StatusOpen;
+                entry.IsManual = false;
+                entry.BankLtRef = null;
+            }
+            await db.SaveChangesAsync(token);
+
+            foreach (var entry in entries)
+            {
+                ApplyImsManualLinkToEntry(entry, request.TargetRef!, StatusWithMachine, request.Remarks, now);
+                statementTarget.CopayRef = AppendReferences(statementTarget.CopayRef, new[] { entry.Ref });
+                AddImsManualProcessLog(tenantId, entry, request.TargetRef!, StatusWithMachine, request.Remarks, now);
+                db.CopaySettlementLinks.Add(NewSettlementLink(
+                    tenantId, "IMS_TO_MERCHANT", entry.Ref, request.TargetRef,
+                    sourceRoznamchaEntryId: entry.Id, targetCopayStatementId: statementTarget.Id,
+                    statusId: StatusWithMachine, isManual: true, remarks: request.Remarks));
+            }
+
+            statementTarget.IsSettled = true;
+            statementTarget.IsManual = true;
+            statementTarget.StatusId = StatusTargetSettled;
+            statementTarget.UpdatedByUserId = current.UserId;
+            statementTarget.UpdatedOnUtc = now;
+        }
+        else // BILLING
+        {
+            var billingTarget = await db.RoznamchaEntries
+                .FirstOrDefaultAsync(x => x.TenantId == tenantId && !x.IsDeleted && x.Ref == request.TargetRef, token)
+                ?? throw new InvalidOperationException("The target Billing Roznamcha entry was not found for this tenant.");
+
+            billingTarget.IsSettled = false;
+            billingTarget.IsManual = false;
+            billingTarget.IsClosed = false;
+            billingTarget.BankLtRef = null;
+            billingTarget.EnterStatusId = StatusOpen;
+            billingTarget.UpdatedByUserId = current.UserId;
+            billingTarget.UpdatedOnUtc = now;
+            await db.SaveChangesAsync(token);
+
+            foreach (var entry in entries)
+            {
+                var linkRef = request.TargetRef!;
+                if (entry.EnterStatusId is StatusImsWithBank or StatusWithMachine)
                 {
-                    summaryBatch.ToAccountId = bankTarget.ChartAccountId;
-                    summaryBatch.BankLtRef = bankTarget.BankRef ?? $"BANK-{bankTarget.Id}";
+                    billingTarget.BankLtRef = AppendReferences(billingTarget.BankLtRef, new[] { entry.Ref });
                 }
+
+                ApplyImsManualLinkToEntry(entry, linkRef, StatusWithBilling, request.Remarks, now);
+                AddImsManualProcessLog(tenantId, entry, linkRef, StatusWithBilling, request.Remarks, now);
+                db.CopaySettlementLinks.Add(NewSettlementLink(
+                    tenantId, "IMS_TO_BILLING", entry.Ref, linkRef,
+                    sourceRoznamchaEntryId: entry.Id, targetRoznamchaEntryId: billingTarget.Id,
+                    statusId: StatusWithBilling, isManual: true, remarks: request.Remarks));
             }
-            else if (targetType == "BILLING")
-            {
-                rozTarget = await db.RoznamchaEntries
-                    .FirstOrDefaultAsync(x => x.TenantId == tenantId && !x.IsDeleted && x.Ref == request.TargetRef, ct)
-                    ?? throw new InvalidOperationException("The target Billing Roznamcha entry was not found for this tenant.");
-                rozTarget.BankLtRef = AppendReferences(rozTarget.BankLtRef, entries.Select(x => x.Ref));
-                rozTarget.IsSettled = true;
-                rozTarget.IsManual = true;
-                rozTarget.IsClosed = true;
-                rozTarget.EnterStatusId = StatusTargetSettled;
-                rozTarget.UpdatedByUserId = current.UserId;
-                rozTarget.UpdatedOnUtc = DateTime.UtcNow;
-            }
-            else if (targetType != "COPAY_EXCEL")
-            {
-                throw new InvalidOperationException("Target type must be BANK, COPAY_EXCEL, BILLING, or MACHINE.");
-            }
-        }
-        else if (summaryBatch == null)
-        {
-            throw new InvalidOperationException("Target reference is required when a summary batch is not created.");
+
+            billingTarget.IsSettled = true;
+            billingTarget.IsManual = true;
+            billingTarget.IsClosed = true;
+            billingTarget.EnterStatusId = StatusTargetSettled;
+            billingTarget.UpdatedByUserId = current.UserId;
+            billingTarget.UpdatedOnUtc = now;
         }
 
-        foreach (var link in manualLinks)
-        {
-            if (summaryBatch == null)
-            {
-                link.TargetCopayStatementId = statementTarget?.Id;
-                link.TargetBankStatementId = bankTarget?.Id;
-                link.TargetRoznamchaEntryId = rozTarget?.Id;
-            }
-            db.CopaySettlementLinks.Add(link);
-        }
+        await db.SaveChangesAsync(token);
+        await tx.CommitAsync(token);
 
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-
+        var linkLabel = bankSummary?.Ref ?? request.TargetRef;
         return new SettlementResultDto
         {
             MatchedCount = entries.Count,
             FailedCount = 0,
             TotalSettledAmount = calAmount,
-            Messages = [$"Successfully manually settled {entries.Count} entries with summary batch {linkedTargetRef} totaling ${calAmount:N2}."]
+            Messages = [$"Successfully linked {entries.Count} IMS receipt row(s) to {linkLabel} totaling ${calAmount:N2}."]
         };
+        }, ct);
     }
 
     public async Task<SettlementResultDto> SettleMerchantStatementsManualAsync(
@@ -1497,11 +1643,14 @@ public sealed class CopayService(
         CopayStatement? statementTarget = null;
         RoznamchaEntry? rozTarget = null;
 
+        string? linkedTargetDisplayRef = targetRef;
+
         if (targetType == "BANK")
         {
             bankTarget = await db.BankStatements.FirstOrDefaultAsync(x => x.TenantId == tenantId &&
                 (x.BankRef == targetRef || x.ReferenceNumber == targetRef || x.TransactionReferenceNumber == targetRef || x.Id.ToString() == targetRef), ct)
                 ?? throw new InvalidOperationException("The selected bank statement was not found for this tenant.");
+            linkedTargetDisplayRef = ResolveBankStatementLtRef(bankTarget);
         }
         else if (targetType is "MACHINE" or "MERCHANT")
         {
@@ -1509,18 +1658,31 @@ public sealed class CopayService(
                 ?? throw new InvalidOperationException("The target merchant statement was not found for this tenant.");
             if (entries.Any(x => x.Id == statementTarget.Id))
                 throw new InvalidOperationException("The target merchant statement cannot also be a selected source row.");
+
+            statementTarget.IsSettled = false;
+            statementTarget.CopayRef = null;
+            statementTarget.StatusId = StatusOpen;
+            statementTarget.IsManual = false;
         }
         else if (targetType == "BILLING")
         {
             rozTarget = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.TenantId == tenantId && !x.IsDeleted && x.Ref == targetRef, ct)
                 ?? throw new InvalidOperationException("The target Billing Roznamcha entry was not found for this tenant.");
+
+            rozTarget.BankLtRef = null;
+            rozTarget.IsSettled = false;
+            rozTarget.EnterStatusId = StatusOpen;
+            rozTarget.IsManual = false;
+            rozTarget.IsClosed = false;
         }
         else if (targetType != "COPAY_EXCEL")
         {
             throw new InvalidOperationException("Target type must be BANK, COPAY_EXCEL, BILLING, or MACHINE.");
         }
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        return await ExecuteRetriableTransactionAsync(async token =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(token);
         var sourceStatus = targetType switch
         {
             "BANK" => StatusImsWithBank,
@@ -1530,14 +1692,14 @@ public sealed class CopayService(
 
         foreach (var entry in entries)
         {
-            entry.CopayRef = targetRef;
+                entry.CopayRef = linkedTargetDisplayRef;
             entry.IsSettled = true;
             entry.IsManual = true;
             entry.StatusId = sourceStatus;
             entry.UpdatedByUserId = current.UserId;
             entry.UpdatedOnUtc = now;
             db.CopaySettlementLinks.Add(NewSettlementLink(
-                tenantId, $"STATEMENT_TO_{targetType}", entry.Ref, targetRef,
+                    tenantId, $"STATEMENT_TO_{targetType}", entry.Ref, linkedTargetDisplayRef,
                 sourceCopayStatementId: entry.Id,
                 targetRoznamchaEntryId: rozTarget?.Id,
                 targetCopayStatementId: statementTarget?.Id,
@@ -1548,9 +1710,10 @@ public sealed class CopayService(
         if (bankTarget != null)
         {
             bankTarget.IsSettled = true;
+                bankTarget.IsMatched = true;
             bankTarget.IsManual = true;
             bankTarget.StatusId = StatusTargetSettled;
-            bankTarget.ReferenceNumber = AppendReferences(bankTarget.ReferenceNumber, entries.Select(x => x.Ref));
+                bankTarget.Remarks = AppendReferences(bankTarget.Remarks, entries.Select(x => x.Ref));
             bankTarget.UpdatedByUserId = current.UserId;
             bankTarget.UpdatedOnUtc = now;
         }
@@ -1574,14 +1737,226 @@ public sealed class CopayService(
             rozTarget.UpdatedOnUtc = now;
         }
 
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+            await db.SaveChangesAsync(token);
+            await tx.CommitAsync(token);
         return new SettlementResultDto
         {
             MatchedCount = entries.Count,
             TotalSettledAmount = entries.Sum(x => Math.Abs(x.TransactionAmount ?? 0)),
-            Messages = [$"{entries.Count} merchant statement row(s) linked to {targetType} {targetRef}."]
-        };
+                Messages = [$"{entries.Count} merchant statement row(s) linked to {targetType} {linkedTargetDisplayRef}."]
+            };
+        }, ct);
+    }
+
+    public async Task<bool> UnsettleMerchantStatementsManualAsync(ManualSettleRequestDto request, CancellationToken ct = default)
+    {
+        if (request.EntryIds is not { Count: > 0 })
+            return false;
+
+        var tenantId = current.TenantId;
+        var targetType = request.TargetType?.Trim().ToUpperInvariant();
+        if (string.IsNullOrEmpty(targetType))
+            return false;
+
+        var entries = await db.CopayStatements
+            .Where(x => x.TenantId == tenantId && request.EntryIds.Contains(x.Id))
+            .ToListAsync(ct);
+        if (entries.Count == 0)
+            return false;
+
+        var linkedRefs = entries
+            .Select(x => x.CopayRef)
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return await ExecuteRetriableTransactionAsync(async token =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(token);
+            var now = DateTime.UtcNow;
+            foreach (var statementId in entries.Select(x => x.Id))
+                await DeactivateSettlementLinksAsync(tenantId, null, statementId, request.Remarks, token);
+
+            if (targetType == "BANK" && linkedRefs.Count > 0)
+            {
+                var banks = await db.BankStatements
+                    .Where(b => b.TenantId == tenantId &&
+                        (linkedRefs.Contains(b.ReferenceNumber!) || linkedRefs.Contains(b.BankRef!) ||
+                         linkedRefs.Contains(b.TransactionReferenceNumber!)))
+                    .ToListAsync(token);
+                foreach (var bank in banks)
+                {
+                    bank.IsSettled = false;
+                    bank.IsMatched = false;
+                    bank.IsManual = false;
+                    bank.MatchedRoznamchaEntryId = null;
+                    bank.StatusId = StatusOpen;
+                    bank.Remarks = null;
+                    bank.UpdatedByUserId = current.UserId;
+                    bank.UpdatedOnUtc = now;
+                }
+            }
+            else if (targetType is "MACHINE" or "MERCHANT" && linkedRefs.Count > 0)
+            {
+                var hubs = await db.CopayStatements
+                    .Where(s => s.TenantId == tenantId && linkedRefs.Contains(s.Ref!))
+                    .ToListAsync(token);
+                foreach (var hub in hubs)
+                {
+                    hub.IsSettled = false;
+                    hub.IsManual = false;
+                    hub.CopayRef = null;
+                    hub.StatusId = StatusOpen;
+                    hub.UpdatedByUserId = current.UserId;
+                    hub.UpdatedOnUtc = now;
+                }
+            }
+            else if (targetType == "BILLING" && linkedRefs.Count > 0)
+            {
+                var billingRows = await db.RoznamchaEntries
+                    .Where(r => r.TenantId == tenantId && !r.IsDeleted && linkedRefs.Contains(r.Ref!))
+                    .ToListAsync(token);
+                foreach (var billing in billingRows)
+                {
+                    billing.BankLtRef = null;
+                    billing.IsSettled = false;
+                    billing.EnterStatusId = StatusOpen;
+                    billing.IsManual = false;
+                    billing.IsClosed = false;
+                    billing.UpdatedByUserId = current.UserId;
+                    billing.UpdatedOnUtc = now;
+                }
+            }
+
+            foreach (var entry in entries)
+            {
+                entry.IsSettled = false;
+                entry.IsManual = false;
+                entry.CopayRef = null;
+                entry.StatusId = StatusOpen;
+                entry.UpdatedByUserId = current.UserId;
+                entry.UpdatedOnUtc = now;
+            }
+
+            await db.SaveChangesAsync(token);
+            await tx.CommitAsync(token);
+            return true;
+        }, ct);
+    }
+
+    public async Task<bool> UnsettleCopayReceiptAsync(long roznamchaEntryId, CancellationToken ct = default)
+    {
+        var tenantId = current.TenantId;
+        var data = await db.RoznamchaEntries
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == roznamchaEntryId, ct);
+        if (data is null)
+            return false;
+
+        if (data.EnterStatusId != StatusSettled || data.IsSettled != true)
+            return true;
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+
+        await ClearLinkedBankStatementsForCopayRozAsync(data, tenantId, ct);
+
+        var machineStatements = await db.CopayStatements
+            .Where(s => s.TenantId == tenantId && s.CopayRef == data.Ref)
+            .ToListAsync(ct);
+        foreach (var stmt in machineStatements)
+        {
+            stmt.IsSettled = false;
+            stmt.CopayRef = null;
+            stmt.StatusId = StatusOpen;
+            stmt.UpdatedByUserId = current.UserId;
+            stmt.UpdatedOnUtc = DateTime.UtcNow;
+        }
+
+        data.EnterStatusId = StatusOpen;
+        data.IsSettled = false;
+        data.IsApproved = true;
+        data.BankLtRef = null;
+        data.UpdatedByUserId = current.UserId;
+        data.UpdatedOnUtc = DateTime.UtcNow;
+
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    public Task<bool> UnsettleImsManualAsync(ManualSettleRequestDto request, CancellationToken ct = default)
+    {
+        if (request.EntryIds is not { Count: > 0 })
+            return Task.FromResult(false);
+
+        var tenantId = current.TenantId;
+        var targetType = request.TargetType?.Trim().ToUpperInvariant();
+        if (string.IsNullOrEmpty(targetType))
+            return Task.FromResult(false);
+
+        return ExecuteRetriableTransactionAsync(async token =>
+        {
+        var entries = await db.RoznamchaEntries
+            .Where(x => x.TenantId == tenantId && request.EntryIds.Contains(x.Id) && !x.IsDeleted)
+            .ToListAsync(token);
+        if (entries.Count == 0)
+            return false;
+
+        await using var tx = await db.Database.BeginTransactionAsync(token);
+        var now = DateTime.UtcNow;
+
+        foreach (var entry in entries)
+        {
+            var linkRef = entry.BankLtRef;
+            if (!string.IsNullOrEmpty(linkRef))
+            {
+                if (targetType == "BANK")
+                {
+                    await ClearLinkedBankStatementsForCopayRozAsync(entry, tenantId, token);
+                }
+                else if (targetType == "COPAY_EXCEL")
+                {
+                    var roz = await db.RoznamchaEntries
+                        .FirstOrDefaultAsync(x => x.TenantId == tenantId && !x.IsDeleted && x.Ref == linkRef, token);
+                    if (roz != null)
+                    {
+                        roz.IsSettled = false;
+                        roz.IsManual = false;
+                        roz.BankLtRef = null;
+                        roz.EnterStatusId = StatusOpen;
+                        roz.UpdatedByUserId = current.UserId;
+                        roz.UpdatedOnUtc = now;
+                    }
+                }
+                else if (targetType is "MACHINE" or "MERCHANT")
+                {
+                    var stmt = await db.CopayStatements
+                        .FirstOrDefaultAsync(s => s.TenantId == tenantId && s.Ref == linkRef, token);
+                    if (stmt != null)
+                    {
+                        stmt.IsSettled = false;
+                        stmt.IsManual = false;
+                        stmt.CopayRef = null;
+                        stmt.StatusId = StatusOpen;
+                        stmt.UpdatedByUserId = current.UserId;
+                        stmt.UpdatedOnUtc = now;
+                    }
+                }
+            }
+
+            entry.IsSettled = false;
+            entry.EnterStatusId = StatusOpen;
+            entry.IsManual = false;
+            entry.BankLtRef = null;
+            entry.Reference = null;
+            entry.UpdatedByUserId = current.UserId;
+            entry.UpdatedOnUtc = now;
+        }
+
+        await db.SaveChangesAsync(token);
+        await tx.CommitAsync(token);
+        return true;
+        }, ct);
     }
 
     public async Task<bool> UnsettleEntryAsync(UnsettleRequestDto request, CancellationToken ct = default)
@@ -1645,23 +2020,8 @@ public sealed class CopayService(
                 }
 
                 // 3. Clear any linked BankStatement
-                if (!hasNormalizedLinks && !string.IsNullOrEmpty(entry.Ref))
-                {
-                    var bankStatements = await db.BankStatements
-                        .Where(b => b.TenantId == tenantId &&
-                                    (b.ReferenceNumber == entry.Ref || b.MatchedRoznamchaEntryId == entry.Id))
-                        .ToListAsync(ct);
-
-                    foreach (var bank in bankStatements)
-                    {
-                        bank.IsSettled = false;
-                        bank.ReferenceNumber = null;
-                        bank.StatusId = StatusOpen;
-                        bank.MatchedRoznamchaEntryId = null;
-                        bank.UpdatedByUserId = current.UserId;
-                        bank.UpdatedOnUtc = DateTime.UtcNow;
-                    }
-                }
+                if (!hasNormalizedLinks)
+                    await ClearLinkedBankStatementsForCopayRozAsync(entry, tenantId, ct);
 
                 // 4. Reset entry itself
                 entry.IsSettled = false;
@@ -1730,15 +2090,18 @@ public sealed class CopayService(
     public async Task<CopayLookupsDto> GetLookupsAsync(CancellationToken ct = default)
     {
         var tenantId = current.TenantId;
-        var accounts = await db.AccountsChartAccounts.AsNoTracking()
-            .Where(a => a.TenantId == tenantId && a.IsActive)
-            .OrderBy(a => a.AccountName)
+        var config = await ResolveConfigAsync(tenantId, ct);
+        // Legacy CopayStatment upload: Acct dropdown was only tblAccounts.Id == 3608 (merchant statement account).
+        var accounts = config.MerchantAccountId is int merchantAccountId
+            ? await db.AccountsChartAccounts.AsNoTracking()
+                .Where(a => a.TenantId == tenantId && a.IsActive && a.Id == merchantAccountId)
             .Select(a => new LookupItemDto
             {
                 Id = a.Id,
-                DisplayText = $"{a.AccountNumber} - {a.AccountName}"
+                    DisplayText = (a.AccountNumber ?? string.Empty) + " (" + a.AccountName + ")"
             })
-            .ToListAsync(ct);
+                .ToListAsync(ct)
+            : [];
 
         var rawStatuses = await db.AccountsEntryStatuses.AsNoTracking()
             .Where(x => x.IsActive && (x.TenantId == null || x.TenantId == tenantId))
@@ -1756,19 +2119,66 @@ public sealed class CopayService(
             .Select(x => new LookupItemDto { Id = x.Id, DisplayText = x.Name })
             .ToListAsync(ct);
 
+        var copayAccounts = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.IsActive && x.CategoryId == config.CategoryId)
+            .OrderBy(x => x.AccountName)
+            .Select(x => new LookupItemDto
+            {
+                Id = x.Id,
+                DisplayText = x.AccountNumber + " (" + x.AccountName + ")"
+            })
+            .ToListAsync(ct);
+        var categoryName = await db.AccountsCategories.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == config.CategoryId)
+            .Select(x => x.Name)
+            .FirstOrDefaultAsync(ct) ?? "Copay";
+        var holdingAccountName = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == config.HoldingAccountId)
+            .Select(x => x.AccountNumber + " (" + x.AccountName + ")")
+            .FirstOrDefaultAsync(ct) ?? string.Empty;
+        var currencyCode = await db.AccountsCurrencies.AsNoTracking()
+            .Where(x => x.Id == config.CurrencyId)
+            .Select(x => x.Code)
+            .FirstOrDefaultAsync(ct) ?? "USD";
+
         var currentYear = DateTime.UtcNow.Year;
         var years = Enumerable.Range(currentYear - 4, 6).OrderByDescending(y => y).ToList();
 
         return new CopayLookupsDto
         {
             Accounts = accounts,
+            CopayAccounts = copayAccounts,
             Statuses = statuses,
             TransactionModes = modes,
-            AvailableYears = years
+            AvailableYears = years,
+            CopayCategoryId = config.CategoryId,
+            CopayCategoryName = categoryName,
+            HoldingAccountId = config.HoldingAccountId,
+            HoldingAccountName = holdingAccountName,
+            CurrencyId = config.CurrencyId,
+            CurrencyCode = currencyCode,
+            DefaultStatusId = StatusOpen
         };
     }
 
     // ── Helper Utilities ───────────────────────────────────────────────────────
+
+    private async Task<T> ExecuteRetriableTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
+    {
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            try
+            {
+                return await work(ct);
+            }
+            catch
+            {
+                db.ChangeTracker.Clear();
+                throw;
+            }
+        });
+    }
 
     private async Task<bool> DeactivateSettlementLinksAsync(
         int tenantId, long? sourceRoznamchaId, long? sourceStatementId, string? remarks, CancellationToken ct)
@@ -1800,9 +2210,14 @@ public sealed class CopayService(
                 var target = await db.BankStatements.FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == targetId, ct);
                 if (target != null)
                 {
-                    target.IsSettled = false; target.IsManual = false; target.StatusId = null;
-                    target.ReferenceNumber = null; target.MatchedRoznamchaEntryId = null;
-                    target.UpdatedByUserId = current.UserId; target.UpdatedOnUtc = now;
+                    target.IsSettled = false;
+                    target.IsMatched = false;
+                    target.IsManual = false;
+                    target.StatusId = StatusOpen;
+                    target.Remarks = null;
+                    target.MatchedRoznamchaEntryId = null;
+                    target.UpdatedByUserId = current.UserId;
+                    target.UpdatedOnUtc = now;
                 }
             }
         }
@@ -1871,6 +2286,123 @@ public sealed class CopayService(
         CreatedOnUtc = DateTime.UtcNow
     };
 
+    private async Task<BankStatement> ResolveBankStatementTargetAsync(int tenantId, string targetRef, CancellationToken ct)
+    {
+        var trimmed = targetRef.Trim();
+        return await db.BankStatements
+            .FirstOrDefaultAsync(b => b.TenantId == tenantId && (
+                b.BankRef == trimmed
+                || b.ReferenceNumber == trimmed
+                || b.TransactionReferenceNumber == trimmed
+                || b.Id.ToString() == trimmed), ct)
+            ?? throw new InvalidOperationException("The target bank statement was not found for this tenant.");
+    }
+
+    private async Task ClearPriorImsManualBankLinksAsync(
+        int tenantId, string bankLtRef, BankStatement bankTarget, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var priorVisible = await db.RoznamchaEntries
+            .Where(x => x.TenantId == tenantId && x.IsShow && !x.IsDeleted && x.BankLtRef == bankLtRef)
+            .ToListAsync(ct);
+        foreach (var row in priorVisible)
+        {
+            row.IsSettled = false;
+            row.IsManual = false;
+            row.EnterStatusId = StatusOpen;
+            row.BankLtRef = null;
+            row.UpdatedByUserId = current.UserId;
+            row.UpdatedOnUtc = now;
+        }
+
+        var hiddenSummary = await db.RoznamchaEntries
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && !x.IsShow && !x.IsDeleted && x.BankLtRef == bankLtRef, ct);
+        if (hiddenSummary != null)
+        {
+            hiddenSummary.EnterStatusId = StatusDeleted;
+            hiddenSummary.IsDeleted = true;
+            hiddenSummary.UpdatedByUserId = current.UserId;
+            hiddenSummary.UpdatedOnUtc = now;
+        }
+
+        bankTarget.IsSettled = false;
+        bankTarget.IsManual = false;
+        bankTarget.StatusId = StatusOpen;
+        bankTarget.ReferenceNumber = null;
+        bankTarget.UpdatedByUserId = current.UserId;
+        bankTarget.UpdatedOnUtc = now;
+        await db.SaveChangesAsync(ct);
+    }
+
+    private static void ApplyImsManualLinkToEntry(
+        RoznamchaEntry entry, string bankLtRef, int statusId, string? remarks, DateTime utcNow)
+    {
+        entry.IsSettled = true;
+        entry.IsManual = true;
+        entry.EnterStatusId = statusId;
+        entry.BankLtRef = bankLtRef;
+        if (!string.IsNullOrWhiteSpace(remarks))
+            entry.Remarks = $"{entry.Remarks} {remarks}".Trim();
+        entry.UpdatedOnUtc = utcNow;
+    }
+
+    private void AddImsManualProcessLog(
+        int tenantId, RoznamchaEntry entry, string settledRef, int statusId, string? remarks, DateTime utcNow)
+    {
+        entry.UpdatedByUserId = current.UserId;
+        db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+        {
+            TenantId = tenantId,
+            RoznamchaEntryId = entry.Id,
+            Action = "SettledImsManual",
+            Notes = string.IsNullOrWhiteSpace(remarks)
+                ? $"Manually linked with {settledRef}"
+                : $"Manually linked with {settledRef}. {remarks}",
+            StatusId = statusId,
+            ProcessedByUserId = current.UserId,
+            ProcessedOnUtc = utcNow
+        });
+    }
+
+    private async Task EnsureImsImportDocumentAsync(
+        int tenantId,
+        RoznamchaEntry entry,
+        string sheetFileName,
+        string sheetStoredPath,
+        string? attachmentFileName,
+        string? attachmentStoredPath,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(entry.Ref))
+            return;
+
+        await UpsertDocumentProcessAsync(tenantId, entry.Ref, sheetFileName, sheetStoredPath, ct);
+        if (!string.IsNullOrWhiteSpace(attachmentFileName))
+            await UpsertDocumentProcessAsync(tenantId, entry.Ref, attachmentFileName, attachmentStoredPath ?? attachmentFileName, ct);
+    }
+
+    private async Task UpsertDocumentProcessAsync(
+        int tenantId, string entryRef, string attachment, string attachmentPath, CancellationToken ct)
+    {
+        var existing = await db.BillingDocumentProcesses
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.EntryRef == entryRef && x.Attachment == attachment, ct);
+        if (existing != null)
+            return;
+
+        var docCount = await db.BillingDocumentProcesses
+            .CountAsync(x => x.TenantId == tenantId && x.EntryRef == entryRef, ct);
+
+        db.BillingDocumentProcesses.Add(new BillingDocumentProcess
+        {
+            TenantId = tenantId,
+            EntryRef = entryRef,
+            D_Ref = $"Doc-{entryRef}-{docCount + 1}",
+            Attachment = attachment,
+            AttachmentPath = attachmentPath,
+            CreatedDate = DateTime.UtcNow
+        });
+    }
+
     private RoznamchaEntry NewBankSettlementSummary(
         int tenantId,
         string reference,
@@ -1893,7 +2425,7 @@ public sealed class CopayService(
         UsdAmount = amount,
         EnterStatusId = StatusSettled,
         BankLtRef = bank.BankRef ?? bank.TransactionReferenceNumber ?? $"BANK-{bank.Id}",
-        TransDate = source.TransDate,
+        TransDate = bank.PostingDate ?? source.TransDate,
         IsShow = false,
         IsSettled = true,
         IsApproved = source.IsApproved,
@@ -1914,6 +2446,105 @@ public sealed class CopayService(
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         return refs.Count == 0 ? null : string.Join(',', refs);
+    }
+
+    private static string ResolveBankStatementLtRef(BankStatement bank) =>
+        !string.IsNullOrWhiteSpace(bank.ReferenceNumber)
+            ? bank.ReferenceNumber.Trim()
+            : !string.IsNullOrWhiteSpace(bank.BankRef)
+                ? bank.BankRef.Trim()
+                : !string.IsNullOrWhiteSpace(bank.TransactionReferenceNumber)
+                    ? bank.TransactionReferenceNumber.Trim()
+                    : $"BANK-{bank.Id}";
+
+    private static bool BankAmountMatches(decimal? bankSide, decimal signedAmount)
+    {
+        if (!bankSide.HasValue)
+            return false;
+        return decimal.Round(bankSide.Value, 2, MidpointRounding.AwayFromZero)
+               == decimal.Round(Math.Abs(signedAmount), 2, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>Legacy Copay/Index SettledCopayMainEntry: first unsettled bank line by amount, date, then +N days forward.</summary>
+    private static BankStatement? FindLegacyCopayMerchantToBankMatch(
+        IEnumerable<BankStatement> candidates, DateOnly sourceDate, decimal signedAmount, int toleranceDays)
+    {
+        if (signedAmount == 0)
+            return null;
+
+        for (var offset = 0; offset <= toleranceDays; offset++)
+        {
+            var date = sourceDate.AddDays(offset);
+            BankStatement? match;
+            if (signedAmount > 0)
+            {
+                match = candidates.FirstOrDefault(x =>
+                    !x.IsSettled && x.PostingDate == date && BankAmountMatches(x.Credit, signedAmount));
+            }
+            else
+            {
+                match = candidates.FirstOrDefault(x =>
+                    !x.IsSettled && x.PostingDate == date && BankAmountMatches(x.Debit, signedAmount));
+            }
+
+            if (match != null)
+                return match;
+        }
+
+        return null;
+    }
+
+    private async Task ClearLinkedBankStatementsForCopayRozAsync(
+        RoznamchaEntry entry, int tenantId, CancellationToken ct)
+    {
+        var banks = await QueryLinkedBankStatementsForCopayRoz(entry, tenantId).ToListAsync(ct);
+        var now = DateTime.UtcNow;
+        foreach (var bank in banks)
+            ResetBankStatementAfterCopayUnsettle(bank, entry, now);
+    }
+
+    private IQueryable<BankStatement> QueryLinkedBankStatementsForCopayRoz(RoznamchaEntry entry, int tenantId)
+    {
+        var refText = entry.Ref?.Trim();
+        var bankLtRef = entry.BankLtRef?.Trim();
+        return db.BankStatements.Where(b => b.TenantId == tenantId && (
+            b.MatchedRoznamchaEntryId == entry.Id
+            || (refText != null && b.Remarks == refText)
+            || (bankLtRef != null && (b.ReferenceNumber == bankLtRef || b.BankRef == bankLtRef))));
+    }
+
+    private void ResetBankStatementAfterCopayUnsettle(BankStatement bank, RoznamchaEntry entry, DateTime utcNow)
+    {
+        var rozRef = entry.Ref?.Trim();
+        if (!string.IsNullOrEmpty(rozRef) &&
+            string.Equals(bank.Remarks?.Trim(), rozRef, StringComparison.OrdinalIgnoreCase))
+        {
+            bank.Remarks = null;
+        }
+
+        bank.IsSettled = false;
+        bank.IsMatched = false;
+        bank.MatchedRoznamchaEntryId = null;
+        bank.StatusId = StatusOpen;
+        bank.IsManual = false;
+        bank.UpdatedByUserId = current.UserId;
+        bank.UpdatedOnUtc = utcNow;
+    }
+
+    private static BankStatement? FindLegacyMerchantPayoutBankMatch(
+        IEnumerable<BankStatement> candidates, DateOnly sourceDate, decimal amount)
+    {
+        for (var offset = 0; offset <= 2; offset++)
+        {
+            var date = sourceDate.AddDays(offset);
+            var match = candidates.FirstOrDefault(x =>
+                !x.IsSettled
+                && x.PostingDate == date
+                && BankAmountMatches(x.Credit, amount));
+            if (match != null)
+                return match;
+        }
+        return null;
     }
 
     private static BankStatement? FindUniqueBankMatch(
@@ -2074,6 +2705,56 @@ public sealed class CopayService(
         return ds.Tables.Cast<DataTable>().FirstOrDefault(t => t.Rows.Count > 0);
     }
 
+    private async Task<bool> LegacyMerchantStatementExistsAsync(
+        int tenantId,
+        decimal amount,
+        string? cardNumber,
+        string? paymentNo,
+        DateOnly paymentDate,
+        string? batchId,
+        string? interchange,
+        string? arn,
+        CancellationToken ct)
+    {
+        return await db.CopayStatements.AsNoTracking().AnyAsync(x =>
+            x.TenantId == tenantId
+            && x.TransactionAmount == amount
+            && x.CardNumber == cardNumber
+            && x.PaymentNo == paymentNo
+            && x.PaymentDate == paymentDate
+            && x.GBOK_BatchID == batchId
+            && x.InterchangeDescription == interchange
+            && x.ARNNumber == arn, ct);
+    }
+
+    private async Task EnsureMerchantStatementDocumentAsync(
+        int tenantId,
+        CopayStatement statement,
+        string sheetFileName,
+        string? attachmentFileName,
+        string? attachmentPath,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(statement.Ref))
+            return;
+        await UpsertDocumentProcessAsync(tenantId, statement.Ref, sheetFileName, sheetFileName, ct);
+        if (!string.IsNullOrWhiteSpace(attachmentFileName))
+            await UpsertDocumentProcessAsync(tenantId, statement.Ref, attachmentFileName, attachmentPath ?? attachmentFileName, ct);
+    }
+
+    private static bool IsSpreadsheetRowEmpty(DataRow row)
+    {
+        foreach (var item in row.ItemArray)
+        {
+            if (item == null || item == DBNull.Value)
+                continue;
+            if (item is string s && string.IsNullOrWhiteSpace(s))
+                continue;
+            return false;
+        }
+        return true;
+    }
+
     private static Dictionary<string, int> BuildHeaderIndexMap(DataTable table)
     {
         var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -2094,11 +2775,50 @@ public sealed class CopayService(
             var clean = Regex.Replace(c, @"[^a-zA-Z0-9]", "").ToLowerInvariant();
             if (headers.TryGetValue(clean, out var idx) && idx < row.ItemArray.Length)
             {
-                var val = row[idx]?.ToString()?.Trim();
+                var val = FormatCellAsString(row[idx]);
                 if (!string.IsNullOrEmpty(val)) return val;
             }
         }
         return null;
+    }
+
+    private static decimal? ReadDecimal(DataRow row, Dictionary<string, int> headers, params string[] candidates)
+    {
+        foreach (var c in candidates)
+        {
+            var clean = Regex.Replace(c, @"[^a-zA-Z0-9]", "").ToLowerInvariant();
+            if (!headers.TryGetValue(clean, out var idx) || idx >= row.ItemArray.Length)
+                continue;
+
+            var val = row[idx];
+            if (val == null || val == DBNull.Value)
+                continue;
+            if (val is decimal dec)
+                return dec;
+            if (val is double dbl)
+                return (decimal)dbl;
+            if (val is float fl)
+                return (decimal)fl;
+            if (val is int i)
+                return i;
+
+            var text = FormatCellAsString(val);
+            var parsed = ParseDecimalWithBrackets(text);
+            if (parsed.HasValue)
+                return parsed;
+        }
+        return null;
+    }
+
+    private static string? FormatCellAsString(object? val)
+    {
+        if (val == null || val == DBNull.Value)
+            return null;
+        return val switch
+        {
+            DateTime dt => dt.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture),
+            _ => val.ToString()?.Trim()
+        };
     }
 
     private static DateOnly? ReadDateOnly(DataRow row, Dictionary<string, int> headers, params string[] candidates)
@@ -2106,6 +2826,22 @@ public sealed class CopayService(
 
     private static DateOnly? ReadDateOnly(DataRow row, Dictionary<string, int> headers, int? defaultYear, params string[] candidates)
     {
+        foreach (var c in candidates)
+        {
+            var clean = Regex.Replace(c, @"[^a-zA-Z0-9]", "").ToLowerInvariant();
+            if (headers.TryGetValue(clean, out var idx) && idx < row.ItemArray.Length)
+            {
+                var val = row[idx];
+                if (val is DateTime cellDate)
+                    return DateOnly.FromDateTime(cellDate);
+                if (val is double oa && oa > 0)
+                {
+                    try { return DateOnly.FromDateTime(DateTime.FromOADate(oa)); }
+                    catch { /* fall through to text parsing */ }
+                }
+            }
+        }
+
         var raw = ReadString(row, headers, candidates);
         if (string.IsNullOrWhiteSpace(raw)) return null;
 
@@ -2222,14 +2958,33 @@ public sealed class CopayService(
             throw new InvalidOperationException("Supported file types are .xlsx, .xls, and .csv.");
     }
 
-    private async Task<CopayImportBatch> StartImportBatchAsync(int tenantId, string stage, IFormFile file, CancellationToken ct)
+    private async Task<CopayImportBatch> StartImportBatchAsync(
+        int tenantId, string stage, IFormFile file, CancellationToken ct, bool allowReimportSameFile = false)
     {
         var fileHash = await HashFileAsync(file, ct);
-        var existing = await db.CopayImportBatches.AsNoTracking()
+        var existing = await db.CopayImportBatches
             .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Stage == stage && x.FileHash == fileHash, ct);
+
         if (existing != null)
         {
+            if (!allowReimportSameFile)
+        {
             existing.Status = "Duplicate";
+                return existing;
+            }
+
+            // Legacy Copay allowed uploading the same workbook again; reuse the batch row (unique index).
+            existing.FileName = Path.GetFileName(file.FileName);
+            existing.Status = "Processing";
+            existing.TotalRows = 0;
+            existing.ImportedRows = 0;
+            existing.DuplicateRows = 0;
+            existing.InvalidRows = 0;
+            existing.ErrorSummary = null;
+            existing.CompletedOnUtc = null;
+            existing.CreatedByUserId = current.UserId;
+            existing.CreatedOnUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
             return existing;
         }
 

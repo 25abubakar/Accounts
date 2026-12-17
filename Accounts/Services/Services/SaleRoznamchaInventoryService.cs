@@ -88,16 +88,64 @@ public sealed class SaleRoznamchaInventoryService(
             SpListQuery.Bit("@ActiveOnly", activeOnly));
 
     public async Task<IReadOnlyList<SaleRoznamchaInventoryPurchaseRow>> ListPurchasesAsync(
-        int? companyId, int? platformId, int? productCategoryId,
+        int? companyId,
+        int? platformId,
+        int? productCategoryId,
+        bool eMarketingOnly = true,
         CancellationToken ct = default) =>
         await SpListQuery.ExecAsync<SaleRoznamchaInventoryPurchaseRow>(
             db,
-            "EXEC dbo.usp_SaleRoznamcha_InventoryPurchaseList @TenantId, @CompanyId, @PlatformId, @ProductCategoryId",
+            "EXEC dbo.usp_SaleRoznamcha_InventoryPurchaseList @TenantId, @CompanyId, @PlatformId, @ProductCategoryId, @EmarketingOnly",
             ct,
             SpListQuery.TenantId(current.TenantId),
             SpListQuery.IntNullable("@CompanyId", companyId),
             SpListQuery.IntNullable("@PlatformId", platformId),
-            SpListQuery.IntNullable("@ProductCategoryId", productCategoryId));
+            SpListQuery.IntNullable("@ProductCategoryId", productCategoryId),
+            SpListQuery.Bit("@EmarketingOnly", eMarketingOnly));
+
+    public async Task<IReadOnlyList<SaleRoznamchaDailySaleLotRow>> ListAvailableLotsForDailySaleAsync(
+        CancellationToken ct = default)
+    {
+        var tenantId = current.TenantId;
+        return await (
+            from receipt in db.SaleRoznamchaStockReceipts.AsNoTracking()
+            join product in db.SaleRoznamchaProducts.AsNoTracking()
+                on new { receipt.TenantId, ProductId = receipt.ProductId }
+                equals new { product.TenantId, ProductId = product.Id }
+            join category in db.SaleRoznamchaProductCategories.AsNoTracking()
+                on product.ProductCategoryId equals category.Id
+            join platform in db.SaleRoznamchaPlatforms.AsNoTracking()
+                on category.PlatformId equals platform.Id
+            join company in db.SaleRoznamchaCompanies.AsNoTracking()
+                on platform.CompanyId equals company.Id
+            join currency in db.AccountsCurrencies.AsNoTracking()
+                on receipt.CurrencyId equals currency.Id
+            where receipt.TenantId == tenantId
+                  && receipt.RemainingQuantity > 0
+                  && !product.IsDeleted
+                  && product.IsActive
+            orderby receipt.PurchasedDate descending, receipt.Id descending
+            select new SaleRoznamchaDailySaleLotRow
+            {
+                Id = receipt.Id,
+                ProductId = product.Id,
+                LotNumber = receipt.LotNumber ?? receipt.Reference,
+                ProductCode = product.ProductCode,
+                ProductName = product.Name,
+                CompanyId = company.Id,
+                CompanyName = company.Name,
+                PlatformId = platform.Id,
+                PlatformName = platform.Name,
+                ProductCategoryId = category.Id,
+                ProductCategoryName = category.Name,
+                RemainingQuantity = receipt.RemainingQuantity,
+                UnitCost = receipt.UnitCost,
+                CurrencyCode = currency.Code,
+                PurchasedDate = receipt.PurchasedDate,
+            })
+            .Take(500)
+            .ToListAsync(ct);
+    }
 
     public async Task<SaleRoznamchaInventoryRow> SaveProductAsync(
         long? id,
@@ -160,6 +208,19 @@ public sealed class SaleRoznamchaInventoryService(
         AddSaleRoznamchaStockRequest request,
         CancellationToken ct = default)
     {
+        if (request.RoznamchaEntryId is > 0
+            && string.IsNullOrWhiteSpace(CleanLotNumber(request.LotNumber)))
+        {
+            if (request.PlatformId is not > 0 || request.ProductCategoryId is not > 0)
+                throw new InvalidOperationException("Platform and product category are required to generate the inventory lot number.");
+            request.LotNumber = await GenerateLotNumberAsync(
+                id,
+                request.PlatformId.Value,
+                request.ProductCategoryId.Value,
+                request.PurchasedDate ?? BusinessClock.Today(BusinessClock.DefaultTimeZoneId),
+                ct);
+        }
+        await ValidateLinkedPaymentAsync(id, request, ct);
         var totalPurchaseCost = ResolveTotalPurchaseCost(request);
         var unitCost = ResolvePurchaseUnitCost(request.Quantity, totalPurchaseCost);
         ValidatePurchase(request.Quantity, unitCost, totalPurchaseCost, request.CurrencyId);
@@ -174,7 +235,7 @@ public sealed class SaleRoznamchaInventoryService(
         {
             var result = await SpListQuery.ExecAsync<SaleRoznamchaCreatedId>(
                 db,
-                "EXEC dbo.usp_SaleRoznamcha_InventoryStockAdd @TenantId, @ProductId, @Reference, @Quantity, @UnitCost, @TotalPurchaseCost, @UsdAmount, @ExchangeRate, @CurrencyId, @FromAccountId, @ToAccountId, @PurchasedDate, @Description, @UserId",
+                "EXEC dbo.usp_SaleRoznamcha_InventoryStockAdd @TenantId, @ProductId, @Reference, @Quantity, @UnitCost, @TotalPurchaseCost, @UsdAmount, @ExchangeRate, @CurrencyId, @FromAccountId, @ToAccountId, @PurchasedDate, @Description, @UserId, @RoznamchaEntryId, @LotNumber, @PlatformBatchId",
                 ct,
                 SpListQuery.TenantId(current.TenantId),
                 SpListQuery.BigInt("@ProductId", id),
@@ -189,7 +250,10 @@ public sealed class SaleRoznamchaInventoryService(
                 SpListQuery.IntNullable("@ToAccountId", request.ToAccountId),
                 SpListQuery.Date("@PurchasedDate", purchasedDate),
                 SpListQuery.NVarChar("@Description", description),
-                SpListQuery.NVarChar("@UserId", current.UserId));
+                SpListQuery.NVarChar("@UserId", current.UserId),
+                SpListQuery.BigIntNullable("@RoznamchaEntryId", request.RoznamchaEntryId),
+                SpListQuery.NVarChar("@LotNumber", CleanLotNumber(request.LotNumber)),
+                SpListQuery.BigIntNullable("@PlatformBatchId", request.PlatformBatchId));
             var savedId = result.SingleOrDefault()?.Id
                 ?? throw new InvalidOperationException("Stock purchase could not be saved.");
             return await ReloadAsync(savedId, ct);
@@ -198,6 +262,317 @@ public sealed class SaleRoznamchaInventoryService(
         {
             throw new InvalidOperationException(ex.Message, ex);
         }
+    }
+
+    public Task<string> PreviewLotNumberAsync(
+        long productId,
+        int platformId,
+        int productCategoryId,
+        DateOnly purchasedDate,
+        CancellationToken ct = default) =>
+        GenerateLotNumberAsync(productId, platformId, productCategoryId, purchasedDate, ct);
+
+    public Task<(long ProductId, int PlatformId, int ProductCategoryId)> ResolveCatalogFromChartAccountAsync(
+        int productChartAccountId,
+        int? departmentChartAccountId,
+        CancellationToken ct = default) =>
+        ResolveSaleRozCatalogFromChartAccountsAsync(productChartAccountId, departmentChartAccountId, ct);
+
+    public async Task ValidatePlatformCategoryMappingAsync(
+        int platformId,
+        int productCategoryId,
+        CancellationToken ct = default)
+    {
+        if (platformId <= 0 || productCategoryId <= 0)
+            throw new InvalidOperationException("Platform and product category are required.");
+
+        if (!await IsCategoryMappedToPlatformAsync(platformId, productCategoryId, ct))
+            throw new InvalidOperationException("Product category does not belong to the selected platform.");
+    }
+
+    public async Task ValidatePlatformProductSelectionAsync(
+        long productId,
+        int platformId,
+        int productCategoryId,
+        CancellationToken ct = default)
+    {
+        if (productId <= 0)
+            throw new InvalidOperationException("Select the Sale Roznamcha product for this platform row.");
+
+        await ValidatePlatformCategoryMappingAsync(platformId, productCategoryId, ct);
+
+        var product = await db.SaleRoznamchaProducts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == productId && !row.IsDeleted && row.IsActive)
+            .Select(row => new { row.ProductCategoryId, row.Name })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected inventory product was not found or is inactive.");
+
+        if (product.ProductCategoryId != productCategoryId)
+            throw new InvalidOperationException("Selected product does not belong to the chosen product category.");
+
+        if (!await IsProductMappedToPlatformAsync(productId, platformId, ct))
+            throw new InvalidOperationException("Selected product is not linked to the chosen platform in Sale Roznamcha E-Marketing.");
+    }
+
+    public async Task<long> ResolveProductIdInCategoryAsync(
+        int productChartAccountId,
+        int productCategoryId,
+        int platformId,
+        CancellationToken ct = default)
+    {
+        await ValidatePlatformCategoryMappingAsync(platformId, productCategoryId, ct);
+        var productAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == productChartAccountId && row.IsActive)
+            .Select(row => new { row.AccountName, row.AccountNumber, row.AccountCode })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected product account was not found.");
+
+        var productCode = (productAccount.AccountNumber ?? productAccount.AccountCode ?? string.Empty).Trim();
+        var products = await db.SaleRoznamchaProducts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId
+                          && !row.IsDeleted
+                          && row.IsActive
+                          && row.ProductCategoryId == productCategoryId)
+            .Select(row => new { row.Id, row.ProductCode, row.Name })
+            .ToListAsync(ct);
+
+        var product = products.FirstOrDefault(row =>
+                (!string.IsNullOrWhiteSpace(productCode)
+                 && string.Equals(row.ProductCode, productCode, StringComparison.OrdinalIgnoreCase))
+                || string.Equals(row.Name, productAccount.AccountName, StringComparison.OrdinalIgnoreCase))
+            ?? products.FirstOrDefault(row =>
+                !string.IsNullOrWhiteSpace(productCode)
+                && string.Equals(CanonicalProductCode(row.ProductCode), CanonicalProductCode(productCode), StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException(
+                $"No catalog product matches \"{productAccount.AccountName}\" in the selected category for this platform.");
+
+        if (!await IsProductMappedToPlatformAsync(product.Id, platformId, ct))
+            throw new InvalidOperationException(
+                $"\"{productAccount.AccountName}\" is not linked to the selected platform in Sale Roznamcha E-Marketing.");
+
+        return product.Id;
+    }
+
+    public async Task<string> PreviewLotNumberForChartAccountAsync(
+        int productChartAccountId,
+        int? departmentChartAccountId,
+        DateOnly purchasedDate,
+        CancellationToken ct = default)
+    {
+        var (departmentName, productName, productCode) = await LoadChartAccountPairAsync(
+            productChartAccountId,
+            departmentChartAccountId,
+            ct);
+        var prefix = BuildNameBasedLotPrefix(departmentName, productName, productCode, purchasedDate);
+        return await AllocateNameBasedLotNumberAsync(prefix, ct);
+    }
+
+    private async Task<(string DepartmentName, string ProductName, string? ProductCode)> LoadChartAccountPairAsync(
+        int productChartAccountId,
+        int? departmentChartAccountId,
+        CancellationToken ct)
+    {
+        var productAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == productChartAccountId && row.IsActive)
+            .Select(row => new { row.ParentId, row.AccountName, row.AccountNumber, row.AccountCode })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected product account was not found.");
+
+        var departmentId = departmentChartAccountId.GetValueOrDefault() > 0
+            ? departmentChartAccountId!.Value
+            : productAccount.ParentId
+                ?? throw new InvalidOperationException("Select a department (To Category) before choosing a product.");
+
+        var departmentName = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == departmentId && row.IsActive)
+            .Select(row => row.AccountName)
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected department account was not found.");
+
+        if (productAccount.ParentId.HasValue && productAccount.ParentId.Value != departmentId)
+            throw new InvalidOperationException("Selected product does not belong to the selected department.");
+
+        return (departmentName, productAccount.AccountName, productAccount.AccountNumber ?? productAccount.AccountCode);
+    }
+
+    private static string BuildNameBasedLotPrefix(
+        string departmentAccountName,
+        string productAccountName,
+        string? productCode,
+        DateOnly purchasedDate)
+    {
+        var departmentLabel = DepartmentAccountLabel(departmentAccountName);
+        var platformToken = PlatformLotCode(null, departmentAccountName);
+        var categoryToken = LotCodeToken(departmentLabel, null, 2);
+        var productToken = LotCodeToken(productAccountName, productCode, 2);
+        return $"{platformToken}-{categoryToken}-{productToken}-{purchasedDate.Year:D4}";
+    }
+
+    private static string DepartmentAccountLabel(string departmentAccountName)
+    {
+        var parts = departmentAccountName.Split(" - ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 1 ? parts[^1] : departmentAccountName;
+    }
+
+    private async Task<string> AllocateNameBasedLotNumberAsync(string prefix, CancellationToken ct)
+    {
+        var receiptLots = await db.SaleRoznamchaStockReceipts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.LotNumber != null && row.LotNumber.StartsWith(prefix))
+            .Select(row => row.LotNumber!)
+            .ToListAsync(ct);
+        var paymentLots = await db.RoznamchaEntries.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && !row.IsDeleted && row.LotNumber != null && row.LotNumber.StartsWith(prefix))
+            .Select(row => row.LotNumber!)
+            .ToListAsync(ct);
+
+        var usedSequences = new HashSet<int>();
+        foreach (var lot in receiptLots.Concat(paymentLots))
+        {
+            if (lot.Length <= prefix.Length) continue;
+            var suffix = lot[prefix.Length..];
+            if (int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out var sequence))
+                usedSequences.Add(sequence);
+        }
+
+        for (var sequence = 1; sequence <= 99; sequence++)
+        {
+            if (usedSequences.Contains(sequence)) continue;
+            return $"{prefix}{sequence:D2}";
+        }
+
+        throw new InvalidOperationException($"No lot numbers remain for {prefix}.");
+    }
+
+    private async Task<(long ProductId, int PlatformId, int ProductCategoryId)> ResolveSaleRozCatalogFromChartAccountsAsync(
+        int productChartAccountId,
+        int? departmentChartAccountId,
+        CancellationToken ct)
+    {
+        var productAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == productChartAccountId && row.IsActive)
+            .Select(row => new
+            {
+                row.Id,
+                row.ParentId,
+                row.AccountName,
+                row.AccountNumber,
+                row.AccountCode,
+            })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected product account was not found.");
+
+        var departmentId = departmentChartAccountId.GetValueOrDefault() > 0
+            ? departmentChartAccountId!.Value
+            : productAccount.ParentId
+                ?? throw new InvalidOperationException("Select a department (To Category) before choosing a product.");
+
+        var departmentAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == departmentId && row.IsActive)
+            .Select(row => new { row.Id, row.AccountName })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected department account was not found.");
+
+        if (productAccount.ParentId.HasValue && productAccount.ParentId.Value != departmentId)
+            throw new InvalidOperationException("Selected product does not belong to the selected department.");
+
+        var categories = await db.SaleRoznamchaProductCategories.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.IsActive)
+            .Select(row => new { row.Id, row.Name, row.PlatformId })
+            .ToListAsync(ct);
+        var category = categories.FirstOrDefault(row => ChartAccountNamesMatch(row.Name, departmentAccount.AccountName))
+            ?? throw new InvalidOperationException(
+                $"No E-Marketing product category matches department \"{departmentAccount.AccountName}\".");
+
+        var productCode = (productAccount.AccountNumber ?? productAccount.AccountCode ?? string.Empty).Trim();
+        var products = await db.SaleRoznamchaProducts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId
+                          && !row.IsDeleted
+                          && row.IsActive
+                          && row.ProductCategoryId == category.Id)
+            .Select(row => new { row.Id, row.ProductCode, row.Name })
+            .ToListAsync(ct);
+
+        var product = products.FirstOrDefault(row =>
+                (!string.IsNullOrWhiteSpace(productCode)
+                 && string.Equals(row.ProductCode, productCode, StringComparison.OrdinalIgnoreCase))
+                || string.Equals(row.Name, productAccount.AccountName, StringComparison.OrdinalIgnoreCase))
+            ?? products.FirstOrDefault(row =>
+                !string.IsNullOrWhiteSpace(productCode)
+                && string.Equals(CanonicalProductCode(row.ProductCode), CanonicalProductCode(productCode), StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException(
+                $"No E-Marketing product matches chart account \"{productAccount.AccountName}\" under \"{departmentAccount.AccountName}\".");
+
+        return (product.Id, category.PlatformId, category.Id);
+    }
+
+    private static bool ChartAccountNamesMatch(string catalogName, string chartAccountName)
+    {
+        var left = NormalizeMatchText(catalogName);
+        var right = NormalizeMatchText(chartAccountName);
+        if (left == right) return true;
+        var rightTail = chartAccountName.Split(" - ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? chartAccountName;
+        return left == NormalizeMatchText(rightTail);
+    }
+
+    private async Task<string> GenerateLotNumberAsync(
+        long productId,
+        int platformId,
+        int productCategoryId,
+        DateOnly purchasedDate,
+        CancellationToken ct)
+    {
+        var product = await db.SaleRoznamchaProducts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == productId && !row.IsDeleted && row.IsActive)
+            .Select(row => new { row.Id, row.Name, row.ProductCode, row.ProductCategoryId })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected product was not found or is inactive.");
+        if (product.ProductCategoryId != productCategoryId)
+            throw new InvalidOperationException("Selected product does not belong to the selected product category.");
+
+        var category = await db.SaleRoznamchaProductCategories.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == productCategoryId && row.IsActive)
+            .Select(row => new { row.Name, row.Code })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected product category was not found or is inactive.");
+        var platform = await db.SaleRoznamchaPlatforms.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == platformId && row.IsActive)
+            .Select(row => new { row.Name, row.Code })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected platform was not found or is inactive.");
+
+        var platformToken = PlatformLotCode(platform.Code, platform.Name);
+        var categoryToken = LotCodeToken(category.Name, category.Code, 2);
+        var productToken = LotCodeToken(product.Name, product.ProductCode, 2);
+        var prefix = $"{platformToken}-{categoryToken}-{productToken}-{purchasedDate.Year:D4}";
+        return await AllocateNameBasedLotNumberAsync(prefix, ct);
+    }
+
+    private static string LotCodeToken(string? primary, string? fallback, int maxLength)
+    {
+        var raw = primary ?? fallback ?? string.Empty;
+        var lastSection = raw.Split(" - ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? raw;
+        var words = System.Text.RegularExpressions.Regex.Matches(lastSection.ToUpperInvariant(), "[A-Z0-9]+")
+            .Select(match => match.Value)
+            .Where(word => word is not "AND" and not "THE" and not "OF")
+            .ToArray();
+        if (words.Length == 0) return "X";
+
+        var token = words.Length == 1
+            ? words[0][..Math.Min(maxLength, words[0].Length)]
+            : string.Concat(words.Take(maxLength).Select(word => word[0]));
+        return token.Length > maxLength ? token[..maxLength] : token;
+    }
+
+    private static string PlatformLotCode(string? code, string? name)
+    {
+        var searchable = $"{code} {name}".ToUpperInvariant();
+        if (searchable.Contains("AMAZON", StringComparison.Ordinal) || searchable.Contains("AMZ", StringComparison.Ordinal)) return "AMZ";
+        if (searchable.Contains("WALMART", StringComparison.Ordinal) || searchable.Contains("WMT", StringComparison.Ordinal)) return "WMT";
+        if (searchable.Contains("SHOPIFY", StringComparison.Ordinal) || searchable.Contains("SHP", StringComparison.Ordinal)) return "SHP";
+        if (searchable.Contains("EBAY", StringComparison.Ordinal) || searchable.Contains("EBY", StringComparison.Ordinal)) return "EBY";
+
+        var firstCodePart = System.Text.RegularExpressions.Regex.Match((code ?? string.Empty).ToUpperInvariant(), "[A-Z]+[A-Z0-9]*").Value;
+        return LotCodeToken(firstCodePart, name, 4);
     }
 
     public async Task<SaleRoznamchaPurchaseImportResult> ImportPurchasesAsync(
@@ -568,24 +943,95 @@ public sealed class SaleRoznamchaInventoryService(
         await db.SaveChangesAsync(ct);
     }
 
+    private async Task<bool> IsCategoryMappedToPlatformAsync(
+        int platformId,
+        int productCategoryId,
+        CancellationToken ct)
+    {
+        var linked = await db.Database.SqlQueryRaw<int>(
+            """
+            SELECT CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM dbo.SaleRoznamchaPlatformProductCategories mapping
+                    WHERE mapping.TenantId = {0}
+                      AND mapping.PlatformId = {1}
+                      AND mapping.ProductCategoryId = {2}
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM dbo.SaleRoznamchaProductCategories category
+                    WHERE category.TenantId = {0}
+                      AND category.Id = {2}
+                      AND category.PlatformId = {1}
+                      AND category.IsActive = 1
+                )
+                THEN 1 ELSE 0
+            END AS [Value]
+            """,
+            current.TenantId,
+            platformId,
+            productCategoryId).FirstOrDefaultAsync(ct);
+        return linked == 1;
+    }
+
+    private async Task<bool> IsProductMappedToPlatformAsync(long productId, int platformId, CancellationToken ct)
+    {
+        var linked = await db.Database.SqlQueryRaw<int>(
+            """
+            SELECT CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM dbo.SaleRoznamchaPlatformProducts mapping
+                    WHERE mapping.TenantId = {0}
+                      AND mapping.PlatformId = {1}
+                      AND mapping.ProductId = {2}
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM dbo.SaleRoznamchaProducts product
+                    INNER JOIN dbo.SaleRoznamchaProductCategories category
+                        ON category.TenantId = product.TenantId
+                       AND category.Id = product.ProductCategoryId
+                    WHERE product.TenantId = {0}
+                      AND product.Id = {2}
+                      AND category.PlatformId = {1}
+                      AND product.IsDeleted = 0
+                      AND product.IsActive = 1
+                )
+                THEN 1 ELSE 0
+            END AS [Value]
+            """,
+            current.TenantId,
+            platformId,
+            productId).FirstOrDefaultAsync(ct);
+        return linked == 1;
+    }
+
     private async Task ValidateHierarchyAsync(SaveSaleRoznamchaProductRequest request, CancellationToken ct)
     {
         if (request.CompanyId <= 0 || request.PlatformId <= 0 || request.ProductCategoryId <= 0)
             throw new InvalidOperationException("Company, platform and product category are required.");
 
-        var valid = await (
-            from productCategory in db.SaleRoznamchaProductCategories.AsNoTracking()
-            join platform in db.SaleRoznamchaPlatforms.AsNoTracking()
-                on productCategory.PlatformId equals platform.Id
-            join company in db.SaleRoznamchaCompanies.AsNoTracking()
-                on platform.CompanyId equals company.Id
-            where productCategory.Id == request.ProductCategoryId &&
-                  platform.Id == request.PlatformId &&
-                  company.Id == request.CompanyId &&
-                  productCategory.IsActive && platform.IsActive && company.IsActive
-            select productCategory.Id).AnyAsync(ct);
+        if (!await IsCategoryMappedToPlatformAsync(request.PlatformId, request.ProductCategoryId, ct))
+            throw new InvalidOperationException("Product category does not belong to the selected platform.");
 
-        if (!valid)
+        var categoryCompanyId = await (
+            from productCategory in db.SaleRoznamchaProductCategories.AsNoTracking()
+            join categoryPlatform in db.SaleRoznamchaPlatforms.AsNoTracking()
+                on productCategory.PlatformId equals categoryPlatform.Id
+            join company in db.SaleRoznamchaCompanies.AsNoTracking()
+                on categoryPlatform.CompanyId equals company.Id
+            where productCategory.Id == request.ProductCategoryId &&
+                  company.Id == request.CompanyId &&
+                  productCategory.IsActive && categoryPlatform.IsActive && company.IsActive
+            select (int?)company.Id).SingleOrDefaultAsync(ct);
+
+        var selectedPlatformValid = await db.SaleRoznamchaPlatforms.AsNoTracking().AnyAsync(platform =>
+            platform.Id == request.PlatformId &&
+            platform.IsActive, ct);
+
+        if (categoryCompanyId is null || !selectedPlatformValid)
             throw new InvalidOperationException("The selected hierarchy is invalid or contains an inactive item.");
     }
 
@@ -673,6 +1119,106 @@ public sealed class SaleRoznamchaInventoryService(
             value.Value is < -9999999999999999.99m or > 9999999999999999.99m ||
             decimal.Round(value.Value, scale) != value.Value)
             throw new InvalidOperationException($"{label} is outside the supported range or has more than {scale} decimal places.");
+    }
+
+    private async Task ValidateLinkedPaymentAsync(long productId, AddSaleRoznamchaStockRequest request, CancellationToken ct)
+    {
+        if (request.RoznamchaEntryId is not long entryId || entryId <= 0)
+            return;
+
+        var payment = await db.RoznamchaEntries.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == entryId)
+            .Select(row => new
+            {
+                row.Id,
+                row.RoznamchaTypeId,
+                row.ProjectId,
+                row.ProductId,
+                row.FromAccountId,
+                row.ToAccountId,
+                row.StockReceiptId,
+                row.LotNumber,
+                row.Ref,
+                row.TransDate,
+                row.Descriptions,
+                row.IsDeleted,
+                row.IsSettled,
+                row.IsLocked,
+            })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Selected Payment Roz entry was not found for the current tenant.");
+
+        var paymentType = await db.AccountsRoznamchaTypes.AsNoTracking()
+            .Where(type => type.Id == payment.RoznamchaTypeId)
+            .Select(type => type.Code)
+            .SingleOrDefaultAsync(ct);
+        if (!string.Equals(paymentType, "PAYMENT", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Only a Payment Roz entry can create an inventory purchase.");
+        if (payment.IsDeleted || payment.IsSettled || payment.IsLocked)
+            throw new InvalidOperationException("Deleted, settled, or locked Payment Roz entries cannot create inventory purchases.");
+
+        var projectName = payment.ProjectId.HasValue
+            ? await db.AccountsProjects.AsNoTracking()
+                .Where(project => project.TenantId == current.TenantId && project.Id == payment.ProjectId.Value)
+                .Select(project => project.Name)
+                .SingleOrDefaultAsync(ct)
+            : null;
+        var normalizedProject = new string((projectName ?? string.Empty)
+            .Where(char.IsLetterOrDigit)
+            .ToArray())
+            .ToLowerInvariant();
+        if (normalizedProject is not ("emarketing" or "lwonders" or "lalwonders"))
+            throw new InvalidOperationException("The linked Payment Roz entry is not an E Marketing purchase.");
+        if (payment.StockReceiptId.HasValue)
+            throw new InvalidOperationException("This payment is an installment against an existing lot; it must not create another inventory row.");
+
+        var purchaseLines = PaymentRozInventoryPurchaseLines.Deserialize(
+            await db.RoznamchaEntries.AsNoTracking()
+                .Where(row => row.Id == entryId)
+                .Select(row => row.InventoryPurchaseLinesJson)
+                .SingleAsync(ct));
+        if (purchaseLines.Count > 0)
+        {
+            var chartAccountId = request.ToAccountId ?? payment.ToAccountId;
+            var line = purchaseLines.FirstOrDefault(item => item.ChartAccountId == chartAccountId);
+            if (line == null)
+                throw new InvalidOperationException("This product is not part of the linked Payment Roz purchase.");
+            if (line.StockReceiptId.HasValue || line.PlatformBatchId.HasValue)
+                throw new InvalidOperationException("Inventory has already been posted for this product on the payment.");
+        }
+        else if (payment.ProductId.HasValue && payment.ProductId.Value != productId)
+        {
+            throw new InvalidOperationException("The inventory product does not match the linked Payment Roz entry.");
+        }
+        else if (request.PlatformBatchId is not > 0
+                 && await db.SaleRoznamchaStockReceipts.AsNoTracking()
+                     .AnyAsync(receipt => receipt.TenantId == current.TenantId
+                                          && receipt.RoznamchaEntryId == entryId
+                                          && receipt.PlatformBatchId == null, ct))
+        {
+            throw new InvalidOperationException("Inventory has already been posted for this Payment Roz entry.");
+        }
+
+        var requestedLot = CleanLotNumber(request.LotNumber);
+        if (string.IsNullOrWhiteSpace(requestedLot))
+            throw new InvalidOperationException("The inventory lot number could not be generated.");
+        if (request.FromAccountId != payment.FromAccountId)
+            throw new InvalidOperationException("Inventory from account must match the linked Payment Roz entry.");
+        if (purchaseLines.Count == 0
+            && request.ToAccountId != payment.ToAccountId)
+            throw new InvalidOperationException("Inventory accounts must match the linked Payment Roz entry.");
+
+        request.LotNumber = requestedLot;
+        request.Reference ??= payment.Ref;
+        request.PurchasedDate ??= payment.TransDate;
+        request.Description ??= payment.Descriptions;
+    }
+
+    private static string? CleanLotNumber(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var trimmed = value.Trim();
+        return trimmed.Length > 50 ? trimmed[..50] : trimmed;
     }
 
     private static string? CleanReference(string? value)

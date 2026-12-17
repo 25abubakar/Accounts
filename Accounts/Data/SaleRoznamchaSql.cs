@@ -38,14 +38,18 @@ internal static class SaleRoznamchaSql
                 UNION ALL
 
                 SELECT product.Id, CAST(N'product-category' AS nvarchar(30)), product.Name, product.Code,
-                       product.PlatformId, platform.Name,
-                       company.Id, company.Name, platform.Id, platform.Name,
+                       mappedPlatform.Id, mappedPlatform.Name,
+                       company.Id, company.Name, mappedPlatform.Id, mappedPlatform.Name,
                        product.IsActive, product.CreatedOnUtc, product.UpdatedOnUtc
                 FROM dbo.SaleRoznamchaProductCategories product
                 INNER JOIN dbo.SaleRoznamchaPlatforms platform
                     ON platform.TenantId = product.TenantId AND platform.Id = product.PlatformId
                 INNER JOIN dbo.SaleRoznamchaCompanies company
                     ON company.TenantId = platform.TenantId AND company.Id = platform.CompanyId
+                INNER JOIN dbo.SaleRoznamchaPlatformProductCategories mapping
+                    ON mapping.TenantId = product.TenantId AND mapping.ProductCategoryId = product.Id
+                INNER JOIN dbo.SaleRoznamchaPlatforms mappedPlatform
+                    ON mappedPlatform.TenantId = mapping.TenantId AND mappedPlatform.Id = mapping.PlatformId
                 WHERE product.TenantId = @TenantId
             )
             SELECT Id, EntityType, Name, Code, ParentId, ParentName,
@@ -79,8 +83,8 @@ internal static class SaleRoznamchaSql
                    product.Description,
                    company.Id CompanyId,
                    company.Name CompanyName,
-                   platform.Id PlatformId,
-                   platform.Name PlatformName,
+                   COALESCE(selectedPlatform.Id, platform.Id) PlatformId,
+                   COALESCE(selectedPlatform.Name, platform.Name) PlatformName,
                    productCategory.Id ProductCategoryId,
                    productCategory.Name ProductCategoryName,
                    product.QuantityOnHand,
@@ -106,13 +110,16 @@ internal static class SaleRoznamchaSql
             INNER JOIN dbo.SaleRoznamchaCompanies company
                 ON company.TenantId = platform.TenantId
                AND company.Id = platform.CompanyId
+            LEFT JOIN dbo.SaleRoznamchaPlatforms selectedPlatform
+                ON selectedPlatform.TenantId = product.TenantId
+               AND selectedPlatform.Id = @PlatformId
             LEFT JOIN dbo.AccountsCurrencies currency
                 ON currency.Id = product.CurrencyId
             OUTER APPLY
             (
                 SELECT SUM(receipt.PurchasedQuantity) TotalPurchasedQuantity,
                        MAX(receipt.PurchasedOnUtc) LastPurchasedOnUtc
-                FROM dbo.PaymentRoznamcha receipt
+                FROM dbo.SaleRoznamchaStockReceipts receipt
                 WHERE receipt.TenantId = product.TenantId AND receipt.ProductId = product.Id
             ) receiptTotals
             OUTER APPLY
@@ -124,7 +131,7 @@ internal static class SaleRoznamchaSql
             OUTER APPLY
             (
                 SELECT CAST(COALESCE(SUM(receipt.RemainingQuantity * receipt.UnitCost), 0) AS decimal(38,2)) TotalStockValue
-                FROM dbo.PaymentRoznamcha receipt
+                FROM dbo.SaleRoznamchaStockReceipts receipt
                 WHERE receipt.TenantId = product.TenantId AND receipt.ProductId = product.Id
                   AND receipt.CurrencyId = product.CurrencyId AND receipt.RemainingQuantity > 0
             ) latestCurrencyValue
@@ -134,7 +141,7 @@ internal static class SaleRoznamchaSql
                 (
                     SELECT receipt.CurrencyId currencyId, stockCurrency.Code currencyCode,
                            CAST(SUM(receipt.RemainingQuantity * receipt.UnitCost) AS decimal(38,2)) amount
-                    FROM dbo.PaymentRoznamcha receipt
+                    FROM dbo.SaleRoznamchaStockReceipts receipt
                     INNER JOIN dbo.AccountsCurrencies stockCurrency ON stockCurrency.Id = receipt.CurrencyId
                     WHERE receipt.TenantId = product.TenantId AND receipt.ProductId = product.Id
                       AND receipt.RemainingQuantity > 0
@@ -146,7 +153,12 @@ internal static class SaleRoznamchaSql
             WHERE product.TenantId = @TenantId
               AND product.IsDeleted = 0
               AND (@CompanyId IS NULL OR company.Id = @CompanyId)
-              AND (@PlatformId IS NULL OR platform.Id = @PlatformId)
+              AND (@PlatformId IS NULL OR EXISTS
+                  (SELECT 1
+                   FROM dbo.SaleRoznamchaPlatformProducts platformProduct
+                   WHERE platformProduct.TenantId = product.TenantId
+                     AND platformProduct.PlatformId = @PlatformId
+                     AND platformProduct.ProductId = product.Id))
               AND (@ProductCategoryId IS NULL OR productCategory.Id = @ProductCategoryId)
               AND (@ActiveOnly = 0 OR product.IsActive = 1)
             ORDER BY company.Name, platform.Name, productCategory.Name, product.Name;
@@ -214,6 +226,11 @@ internal static class SaleRoznamchaSql
                      NULLIF(LTRIM(RTRIM(@Description)), N''), 0, NULL, NULL,
                      @IsActive, 0, @UserId, SYSUTCDATETIME());
                 SET @ProductId = SCOPE_IDENTITY();
+
+                INSERT INTO dbo.SaleRoznamchaPlatformProducts (TenantId, PlatformId, ProductId)
+                SELECT @TenantId, targetPlatform.Id, @ProductId
+                FROM dbo.SaleRoznamchaPlatforms targetPlatform
+                WHERE targetPlatform.TenantId = @TenantId;
 
                 COMMIT TRANSACTION;
                 SELECT @ProductId Id;
@@ -301,9 +318,14 @@ internal static class SaleRoznamchaSql
                      @IsActive, 0, @UserId, SYSUTCDATETIME());
                 SET @ProductId = SCOPE_IDENTITY();
 
+                INSERT INTO dbo.SaleRoznamchaPlatformProducts (TenantId, PlatformId, ProductId)
+                SELECT @TenantId, targetPlatform.Id, @ProductId
+                FROM dbo.SaleRoznamchaPlatforms targetPlatform
+                WHERE targetPlatform.TenantId = @TenantId;
+
                 IF @Quantity > 0
                 BEGIN
-                    INSERT INTO dbo.PaymentRoznamcha
+                    INSERT INTO dbo.SaleRoznamchaStockReceipts
                         (TenantId, ProductId, PurchasedQuantity, RemainingQuantity, UnitCost, CurrencyId,
                          FromAccountId, ToAccountId, Description,
                          PurchasedOnUtc, CreatedByUserId, CreatedOnUtc)
@@ -361,6 +383,15 @@ internal static class SaleRoznamchaSql
                 Description = NULLIF(LTRIM(RTRIM(@Description)), N''),
                 IsActive = @IsActive, UpdatedByUserId = @UserId, UpdatedOnUtc = SYSUTCDATETIME()
             WHERE TenantId = @TenantId AND Id = @ProductId AND IsDeleted = 0;
+
+            DELETE FROM dbo.SaleRoznamchaPlatformProducts
+            WHERE TenantId = @TenantId AND ProductId = @ProductId;
+
+            INSERT INTO dbo.SaleRoznamchaPlatformProducts (TenantId, PlatformId, ProductId)
+            SELECT @TenantId, targetPlatform.Id, @ProductId
+            FROM dbo.SaleRoznamchaPlatforms targetPlatform
+            WHERE targetPlatform.TenantId = @TenantId;
+
             SELECT @ProductId Id;
         END;
         """;
@@ -421,7 +452,7 @@ internal static class SaleRoznamchaSql
                 @PurchasedDate = receipt.PurchasedDate,
                 @Description = receipt.Description,
                 @Attachment = receipt.AttachmentOriginalName
-            FROM dbo.PaymentRoznamcha receipt WITH (UPDLOCK, HOLDLOCK)
+            FROM dbo.SaleRoznamchaStockReceipts receipt WITH (UPDLOCK, HOLDLOCK)
             WHERE receipt.TenantId = @TenantId AND receipt.Id = @ReceiptId;
 
             IF @ProductId IS NULL THROW 51000, 'Inventory purchase was not found.', 1;
@@ -513,7 +544,7 @@ internal static class SaleRoznamchaSql
                  1, 0, 0, 0, 1, 1, 0, 0, @UserId, SYSUTCDATETIME());
             SET @EntryId = SCOPE_IDENTITY();
 
-            UPDATE dbo.PaymentRoznamcha
+            UPDATE dbo.SaleRoznamchaStockReceipts
             SET RoznamchaEntryId = @EntryId
             WHERE TenantId = @TenantId AND Id = @ReceiptId;
 
@@ -526,6 +557,8 @@ internal static class SaleRoznamchaSql
 
     internal const string InventoryStockAddProcedure =
         """
+        SET ANSI_NULLS ON;
+        SET QUOTED_IDENTIFIER ON;
         CREATE OR ALTER PROCEDURE dbo.usp_SaleRoznamcha_InventoryStockAdd
             @TenantId int,
             @ProductId bigint,
@@ -541,7 +574,8 @@ internal static class SaleRoznamchaSql
             @PurchasedDate date = NULL,
             @Description nvarchar(1000) = NULL,
             @UserId nvarchar(450) = NULL,
-            @RoznamchaEntryId bigint = NULL
+            @RoznamchaEntryId bigint = NULL,
+            @LotNumber nvarchar(50) = NULL
         AS
         BEGIN
             SET NOCOUNT ON;
@@ -560,19 +594,86 @@ internal static class SaleRoznamchaSql
 
             BEGIN TRANSACTION;
             BEGIN TRY
-                DECLARE @CurrentBalance decimal(18,4), @BalanceAfter decimal(18,4), @ReceiptId bigint;
+                DECLARE @CurrentBalance decimal(18,4), @BalanceAfter decimal(18,4), @ReceiptId bigint,
+                        @NormalizedLot nvarchar(50) = NULLIF(LTRIM(RTRIM(@LotNumber)), N''),
+                        @LotLockResult int, @LotLockResource nvarchar(255);
+
+                IF @RoznamchaEntryId IS NOT NULL
+                BEGIN
+                    DECLARE @PaymentLot nvarchar(50);
+                    UPDATE entry
+                    SET ProductId = COALESCE(entry.ProductId, @ProductId),
+                        LotNumber = COALESCE(@NormalizedLot, NULLIF(LTRIM(RTRIM(entry.LotNumber)), N'')),
+                        UpdatedByUserId = @UserId,
+                        UpdatedOnUtc = SYSUTCDATETIME()
+                    FROM dbo.RoznamchaEntries entry
+                    INNER JOIN dbo.AccountsRoznamchaTypes entryType ON entryType.Id = entry.RoznamchaTypeId
+                    INNER JOIN dbo.AccountsProjects project ON project.Id = entry.ProjectId AND project.TenantId = entry.TenantId
+                    WHERE entry.TenantId = @TenantId
+                      AND entry.Id = @RoznamchaEntryId
+                      AND entry.IsDeleted = 0
+                      AND entry.IsSettled = 0
+                      AND entry.IsLocked = 0
+                      AND entry.StockReceiptId IS NULL
+                      AND (entry.ProductId IS NULL OR entry.ProductId = @ProductId)
+                      AND UPPER(entryType.Code) = N'PAYMENT'
+                      AND LOWER(REPLACE(REPLACE(REPLACE(project.Name, N' ', N''), N'-', N''), N'_', N''))
+                            IN (N'emarketing', N'lwonders', N'lalwonders')
+                      AND entry.FromAccountId = @FromAccountId
+                      AND (entry.ToAccountId = @ToAccountId OR (entry.ToAccountId IS NULL AND @ToAccountId IS NULL));
+
+                    SELECT @PaymentLot = NULLIF(LTRIM(RTRIM(entry.LotNumber)), N'')
+                    FROM dbo.RoznamchaEntries entry WITH (UPDLOCK, HOLDLOCK)
+                    INNER JOIN dbo.AccountsRoznamchaTypes entryType ON entryType.Id = entry.RoznamchaTypeId
+                    INNER JOIN dbo.AccountsProjects project ON project.Id = entry.ProjectId AND project.TenantId = entry.TenantId
+                    WHERE entry.TenantId = @TenantId
+                      AND entry.Id = @RoznamchaEntryId
+                      AND entry.IsDeleted = 0
+                      AND entry.IsSettled = 0
+                      AND entry.IsLocked = 0
+                      AND entry.StockReceiptId IS NULL
+                      AND entry.ProductId = @ProductId
+                      AND UPPER(entryType.Code) = N'PAYMENT'
+                      AND LOWER(REPLACE(REPLACE(REPLACE(project.Name, N' ', N''), N'-', N''), N'_', N''))
+                            IN (N'emarketing', N'lwonders', N'lalwonders')
+                      AND entry.FromAccountId = @FromAccountId
+                      AND (entry.ToAccountId = @ToAccountId OR (entry.ToAccountId IS NULL AND @ToAccountId IS NULL));
+
+                    IF @PaymentLot IS NULL
+                        THROW 51000, 'The linked Payment Roz entry is invalid, already posted, or belongs to another tenant.', 1;
+                    IF @NormalizedLot IS NOT NULL AND UPPER(@NormalizedLot) <> UPPER(@PaymentLot)
+                        THROW 51000, 'The inventory lot does not match the linked Payment Roz entry.', 1;
+                    SET @NormalizedLot = @PaymentLot;
+                    SET @LotNumber = @PaymentLot;
+                END;
+
+                IF @NormalizedLot IS NOT NULL
+                BEGIN
+                    SET @LotLockResource = CONCAT(N'SaleRoz:InventoryLot:', @TenantId, N':', UPPER(@NormalizedLot));
+                    EXEC @LotLockResult = sys.sp_getapplock
+                        @Resource = @LotLockResource,
+                        @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 15000;
+                    IF @LotLockResult < 0
+                        THROW 51000, 'Could not allocate the inventory lot. Please retry.', 1;
+                    IF EXISTS (SELECT 1 FROM dbo.SaleRoznamchaStockReceipts WITH (UPDLOCK, HOLDLOCK)
+                               WHERE TenantId = @TenantId AND UPPER(LotNumber) = UPPER(@NormalizedLot))
+                        THROW 51000, 'This inventory lot already exists. Select the existing lot for an installment or generate a new lot.', 1;
+                END;
+
                 SELECT @CurrentBalance = QuantityOnHand
                 FROM dbo.SaleRoznamchaProducts WITH (UPDLOCK, HOLDLOCK)
                 WHERE TenantId = @TenantId AND Id = @ProductId AND IsDeleted = 0;
                 IF @CurrentBalance IS NULL THROW 51000, 'Inventory product was not found.', 1;
                 SET @BalanceAfter = @CurrentBalance + @Quantity;
 
-                INSERT INTO dbo.PaymentRoznamcha
-                    (TenantId, ProductId, Reference, PurchasedQuantity, RemainingQuantity, UnitCost,
+                INSERT INTO dbo.SaleRoznamchaStockReceipts
+                    (TenantId, ProductId, Reference, LotNumber, PurchasedQuantity, RemainingQuantity, UnitCost,
                      Debit, UsdAmt, ExchangeRate, CurrencyId,
                      FromAccountId, ToAccountId, RoznamchaEntryId, PurchasedDate, Description,
                      PurchasedOnUtc, CreatedByUserId, CreatedOnUtc)
-                VALUES (@TenantId, @ProductId, NULLIF(LTRIM(RTRIM(@Reference)), N''), @Quantity, @Quantity, @UnitCost,
+                VALUES (@TenantId, @ProductId, NULLIF(LTRIM(RTRIM(@Reference)), N''),
+                        NULLIF(LTRIM(RTRIM(@LotNumber)), N''),
+                        @Quantity, @Quantity, @UnitCost,
                         @TotalPurchaseCost, @UsdAmount, @ExchangeRate, @CurrencyId,
                         @FromAccountId, @ToAccountId, @RoznamchaEntryId,
                         COALESCE(@PurchasedDate, CONVERT(date, SYSUTCDATETIME())),
@@ -598,7 +699,10 @@ internal static class SaleRoznamchaSql
                         @UserId = @UserId;
                 ELSE
                     UPDATE dbo.RoznamchaEntries
-                    SET IsLocked = 1, UpdatedByUserId = @UserId, UpdatedOnUtc = SYSUTCDATETIME()
+                    SET StockReceiptId = @ReceiptId,
+                        LotNumber = COALESCE(NULLIF(LTRIM(RTRIM(LotNumber)), N''), NULLIF(LTRIM(RTRIM(@LotNumber)), N'')),
+                        UpdatedByUserId = @UserId,
+                        UpdatedOnUtc = SYSUTCDATETIME()
                     WHERE TenantId = @TenantId AND Id = @RoznamchaEntryId;
 
                 COMMIT TRANSACTION;
@@ -680,6 +784,9 @@ internal static class SaleRoznamchaSql
                receipt.Id,
                product.Id ProductId,
                receipt.Reference,
+               NULLIF(LTRIM(RTRIM(receipt.LotNumber)), N'') LotNumber,
+               receipt.RoznamchaEntryId,
+               roz.Ref PaymentReference,
                product.ProductCode,
                product.Name ProductName,
                company.Id CompanyId,
@@ -719,8 +826,16 @@ internal static class SaleRoznamchaSql
                    WHEN receipt.RemainingQuantity <= 0 THEN N'Fully Sold'
                    WHEN receipt.RemainingQuantity < receipt.PurchasedQuantity THEN N'Partially Sold'
                    ELSE N'Available'
-               END AS nvarchar(30)) BatchStatus
-        FROM dbo.PaymentRoznamcha receipt
+               END AS nvarchar(30)) BatchStatus,
+               CONVERT(bit, CASE
+                   WHEN receipt.RoznamchaEntryId IS NOT NULL
+                    AND LOWER(REPLACE(REPLACE(REPLACE(payProject.Name, N' ', N''), N'-', N''), N'_', N'')) IN (N'emarketing', N'lwonders', N'lalwonders')
+                   THEN 1 ELSE 0 END) IsEMarketingPayment
+        FROM dbo.SaleRoznamchaStockReceipts receipt
+        LEFT JOIN dbo.RoznamchaEntries roz
+            ON roz.TenantId = receipt.TenantId AND roz.Id = receipt.RoznamchaEntryId
+        LEFT JOIN dbo.AccountsProjects payProject
+            ON payProject.Id = roz.ProjectId
         INNER JOIN dbo.SaleRoznamchaProducts product
             ON product.TenantId = receipt.TenantId AND product.Id = receipt.ProductId
         INNER JOIN dbo.SaleRoznamchaProductCategories productCategory
@@ -745,12 +860,14 @@ internal static class SaleRoznamchaSql
             @TenantId int,
             @CompanyId int = NULL,
             @PlatformId int = NULL,
-            @ProductCategoryId int = NULL
+            @ProductCategoryId int = NULL,
+            @EmarketingOnly bit = 1
         AS
         BEGIN
             SET NOCOUNT ON;
 
-            SELECT Id, ProductId, Reference, ProductCode, ProductName,
+            SELECT Id, ProductId, Reference, LotNumber, RoznamchaEntryId, PaymentReference,
+                   ProductCode, ProductName,
                    CompanyId, CompanyName, PlatformId, PlatformName,
                    ProductCategoryId, ProductCategoryName, PurchasedQuantity, SoldQuantity,
                    RemainingQuantity, UnitCost, CurrencyId, CurrencyCode,
@@ -765,6 +882,7 @@ internal static class SaleRoznamchaSql
               AND (@CompanyId IS NULL OR CompanyId = @CompanyId)
               AND (@PlatformId IS NULL OR PlatformId = @PlatformId)
               AND (@ProductCategoryId IS NULL OR ProductCategoryId = @ProductCategoryId)
+              AND (@EmarketingOnly = 0 OR IsEMarketingPayment = 1)
             ORDER BY PurchasedOnUtc DESC, Id DESC;
         END;
         """;
@@ -996,7 +1114,7 @@ internal static class SaleRoznamchaSql
                 BEGIN
                     SET @RequiredStock = -@InventoryDelta;
                     SELECT @AvailableBatchStock = COALESCE(SUM(RemainingQuantity), 0)
-                    FROM dbo.PaymentRoznamcha WITH (UPDLOCK, HOLDLOCK)
+                    FROM dbo.SaleRoznamchaStockReceipts WITH (UPDLOCK, HOLDLOCK)
                     WHERE TenantId = @TenantId AND ProductId = @ProductId AND RemainingQuantity > 0;
                     IF @AvailableBatchStock < @RequiredStock
                         THROW 51001, 'Sale quantity exceeds available FIFO stock.', 1;
@@ -1005,7 +1123,7 @@ internal static class SaleRoznamchaSql
                     (
                         SELECT Id, RemainingQuantity, UnitCost, CurrencyId,
                                SUM(RemainingQuantity) OVER (ORDER BY PurchasedOnUtc, Id ROWS UNBOUNDED PRECEDING) RunningQuantity
-                        FROM dbo.PaymentRoznamcha
+                        FROM dbo.SaleRoznamchaStockReceipts
                         WHERE TenantId = @TenantId AND ProductId = @ProductId AND RemainingQuantity > 0
                     )
                     INSERT INTO @Allocations (StockReceiptId, Quantity, UnitCost, CurrencyId)
@@ -1021,7 +1139,7 @@ internal static class SaleRoznamchaSql
 
                     UPDATE receipt
                     SET RemainingQuantity = receipt.RemainingQuantity - allocation.Quantity
-                    FROM dbo.PaymentRoznamcha receipt
+                    FROM dbo.SaleRoznamchaStockReceipts receipt
                     INNER JOIN @Allocations allocation ON allocation.StockReceiptId = receipt.Id
                     WHERE receipt.TenantId = @TenantId;
                 END
@@ -1191,6 +1309,8 @@ internal static class SaleRoznamchaSql
         AS
         BEGIN
             SET NOCOUNT ON;
+            SET ANSI_NULLS ON;
+            SET QUOTED_IDENTIFIER ON;
             SET @SettingType = LOWER(LTRIM(RTRIM(@SettingType)));
 
             IF @SettingType = N'transaction-type'
@@ -1238,6 +1358,15 @@ internal static class SaleRoznamchaSql
                 RETURN;
             END;
 
+            IF @SettingType = N'location'
+            BEGIN
+                SELECT Id, @SettingType SettingType, Code, Name, SortOrder,
+                       CAST(0 AS smallint) InventoryEffect, IsActive, CAST(0 AS bit) IsPlatform
+                FROM dbo.SaleRoznamchaLocations WHERE TenantId = @TenantId
+                ORDER BY SortOrder, Name;
+                RETURN;
+            END;
+
             THROW 51000, 'Unknown Sale Roznamcha setting type.', 1;
         END;
         """;
@@ -1257,6 +1386,8 @@ internal static class SaleRoznamchaSql
         BEGIN
             SET NOCOUNT ON;
             SET XACT_ABORT ON;
+            SET ANSI_NULLS ON;
+            SET QUOTED_IDENTIFIER ON;
             SET @SettingType = LOWER(LTRIM(RTRIM(@SettingType)));
             SET @Code = UPPER(LTRIM(RTRIM(@Code)));
             SET @Name = LTRIM(RTRIM(@Name));
@@ -1364,6 +1495,24 @@ internal static class SaleRoznamchaSql
                 RETURN;
             END;
 
+            IF @SettingType = N'location'
+            BEGIN
+                IF @Id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.SaleRoznamchaLocations WHERE Id = @Id AND TenantId = @TenantId)
+                    THROW 51000, 'Location was not found.', 1;
+                IF EXISTS (SELECT 1 FROM dbo.SaleRoznamchaLocations WHERE TenantId = @TenantId AND (Code = @Code OR Name = @Name) AND (@Id IS NULL OR Id <> @Id))
+                    THROW 51000, 'A location with this code or name already exists.', 1;
+                IF @Id IS NULL
+                BEGIN
+                    INSERT dbo.SaleRoznamchaLocations (TenantId, Code, Name, SortOrder, IsActive)
+                    VALUES (@TenantId, @Code, @Name, @SortOrder, @IsActive);
+                    SET @Id = SCOPE_IDENTITY();
+                END
+                ELSE UPDATE dbo.SaleRoznamchaLocations SET Code = @Code, Name = @Name, SortOrder = @SortOrder, IsActive = @IsActive WHERE Id = @Id AND TenantId = @TenantId;
+                SELECT Id, @SettingType SettingType, Code, Name, SortOrder, CAST(0 AS smallint) InventoryEffect, IsActive, CAST(0 AS bit) IsPlatform
+                FROM dbo.SaleRoznamchaLocations WHERE Id = @Id AND TenantId = @TenantId;
+                RETURN;
+            END;
+
             THROW 51000, 'Unknown Sale Roznamcha setting type.', 1;
         END;
         """;
@@ -1378,6 +1527,8 @@ internal static class SaleRoznamchaSql
         BEGIN
             SET NOCOUNT ON;
             SET XACT_ABORT ON;
+            SET ANSI_NULLS ON;
+            SET QUOTED_IDENTIFIER ON;
             SET @SettingType = LOWER(LTRIM(RTRIM(@SettingType)));
 
             IF @SettingType = N'transaction-type'
@@ -1390,6 +1541,8 @@ internal static class SaleRoznamchaSql
                 UPDATE dbo.SaleRoznamchaPaidStatuses SET IsActive = 0 WHERE Id = @Id AND TenantId = @TenantId;
             ELSE IF @SettingType = N'status'
                 UPDATE dbo.SaleRoznamchaSaleStatuses SET IsActive = 0 WHERE Id = @Id AND TenantId = @TenantId;
+            ELSE IF @SettingType = N'location'
+                UPDATE dbo.SaleRoznamchaLocations SET IsActive = 0 WHERE Id = @Id AND TenantId = @TenantId;
             ELSE
                 THROW 51000, 'Unknown Sale Roznamcha setting type.', 1;
 
@@ -1406,6 +1559,8 @@ internal static class SaleRoznamchaSql
         AS
         BEGIN
             SET NOCOUNT ON;
+            SET ANSI_NULLS ON;
+            SET QUOTED_IDENTIFIER ON;
             SET @SettingType = LOWER(LTRIM(RTRIM(@SettingType)));
 
             IF @SettingType = N'transaction-type'
@@ -1458,6 +1613,16 @@ internal static class SaleRoznamchaSql
                 RETURN;
             END;
 
+            IF @SettingType = N'location'
+            BEGIN
+                SELECT Id, @SettingType SettingType, Code, Name,
+                       CAST(NULL AS nvarchar(20)) ColorCode, SortOrder,
+                       CAST(0 AS smallint) InventoryEffect, IsActive, CAST(0 AS bit) IsPlatform
+                FROM dbo.SaleRoznamchaLocations WHERE TenantId = @TenantId
+                ORDER BY SortOrder, Name;
+                RETURN;
+            END;
+
             THROW 51000, 'Unknown Sale Roznamcha setting type.', 1;
         END;
         """;
@@ -1478,6 +1643,8 @@ internal static class SaleRoznamchaSql
         BEGIN
             SET NOCOUNT ON;
             SET XACT_ABORT ON;
+            SET ANSI_NULLS ON;
+            SET QUOTED_IDENTIFIER ON;
             SET @SettingType = LOWER(LTRIM(RTRIM(@SettingType)));
             SET @Code = UPPER(LTRIM(RTRIM(@Code)));
             SET @Name = LTRIM(RTRIM(@Name));
@@ -1580,6 +1747,24 @@ internal static class SaleRoznamchaSql
                 SELECT Id, @SettingType SettingType, Code, Name, ColorCode,
                        CAST(0 AS int) SortOrder, InventoryEffect, IsActive, CAST(0 AS bit) IsPlatform
                 FROM dbo.SaleRoznamchaSaleStatuses WHERE Id = @Id AND TenantId = @TenantId;
+                RETURN;
+            END;
+
+            IF @SettingType = N'location'
+            BEGIN
+                IF @Id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.SaleRoznamchaLocations WHERE Id = @Id AND TenantId = @TenantId)
+                    THROW 51000, 'Location was not found.', 1;
+                IF EXISTS (SELECT 1 FROM dbo.SaleRoznamchaLocations WHERE TenantId = @TenantId AND (Code = @Code OR Name = @Name) AND (@Id IS NULL OR Id <> @Id))
+                    THROW 51000, 'A location with this code or name already exists.', 1;
+                IF @Id IS NULL
+                BEGIN
+                    INSERT dbo.SaleRoznamchaLocations (TenantId, Code, Name, SortOrder, IsActive) VALUES (@TenantId, @Code, @Name, @SortOrder, @IsActive);
+                    SET @Id = SCOPE_IDENTITY();
+                END
+                ELSE UPDATE dbo.SaleRoznamchaLocations SET Code = @Code, Name = @Name, SortOrder = @SortOrder, IsActive = @IsActive WHERE Id = @Id AND TenantId = @TenantId;
+                SELECT Id, @SettingType SettingType, Code, Name, CAST(NULL AS nvarchar(20)) ColorCode,
+                       SortOrder, CAST(0 AS smallint) InventoryEffect, IsActive, CAST(0 AS bit) IsPlatform
+                FROM dbo.SaleRoznamchaLocations WHERE Id = @Id AND TenantId = @TenantId;
                 RETURN;
             END;
 

@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.SignalR;
 
 namespace Accounts.Hubs;
 
-[Authorize]
+[Authorize(Policy = "ChatParticipant")]
 public sealed class ChatHub(
     IChatService chatService,
     Accounts.Data.ApplicationDbContext db,

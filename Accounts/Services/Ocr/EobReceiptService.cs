@@ -88,38 +88,62 @@ public sealed class EobReceiptService : IEobReceiptService
         var displayName = string.IsNullOrWhiteSpace(insuranceName) ? "Unknown Insurance" : insuranceName.Trim();
         var attachment = NormalizeAttachment(attachmentFileName);
 
-        var existing = await _db.RoznamchaEntries.FirstOrDefaultAsync(
-            x => x.TenantId == tenantId &&
-                 x.RoznamchaTypeId == BillingReceiptTypeId &&
-                 (x.InstrumentNo == check || x.EobCheckNo == check) &&
-                 !x.IsDeleted,
-            ct);
+        var existingReceipts = await _db.RoznamchaEntries
+            .Where(x => x.TenantId == tenantId
+                && x.RoznamchaTypeId == BillingReceiptTypeId
+                && (x.InstrumentNo == check || x.EobCheckNo == check)
+                && !x.IsDeleted)
+            .ToListAsync(ct);
+        if (existingReceipts.Count > 1)
+            throw new InvalidOperationException($"More than one receipt exists for EOB check {check}; automatic OCR update was stopped.");
 
-        var toAccountId = await ResolveEobToAccountIdAsync(tenantId, ct);
+        var existing = existingReceipts.SingleOrDefault();
 
         if (existing != null)
         {
-            ApplyReceiptValues(existing, check, displayName, checkAmount, statementDate, attachment, userId, toAccountId);
+            var workflowAdvanced = existing.IsSettled || existing.IsLocked
+                || (existing.EnterStatusId.HasValue && existing.EnterStatusId != BillingReceiptEnteredStatusId);
+            if (!workflowAdvanced)
+            {
+                var existingToAccountId = await ResolveEobToAccountIdAsync(tenantId, ct);
+                ApplyReceiptValues(existing, check, displayName, checkAmount, statementDate, attachment, userId,
+                    existingToAccountId);
+            }
+            else
+            {
+                existing.EobCheckNo = check;
+                if (!string.IsNullOrWhiteSpace(attachment))
+                    existing.Attachment = attachment;
+                existing.UpdatedByUserId = userId;
+                existing.UpdatedOnUtc = DateTime.UtcNow;
+            }
             await EnsureReceiptDocumentProcessAsync(existing, ct);
             await _db.SaveChangesAsync(ct);
             return;
         }
 
-        var existingByInstrument = await _db.RoznamchaEntries.FirstOrDefaultAsync(
-            x => x.TenantId == tenantId && x.InstrumentNo == check && !x.IsDeleted,
-            ct);
+        var instrumentMatches = await _db.RoznamchaEntries
+            .Where(x => x.TenantId == tenantId && x.InstrumentNo == check && !x.IsDeleted)
+            .ToListAsync(ct);
+        if (instrumentMatches.Count > 1)
+            throw new InvalidOperationException($"More than one transaction uses instrument {check}; automatic OCR receipt linking was stopped.");
+
+        var existingByInstrument = instrumentMatches.SingleOrDefault();
         if (existingByInstrument != null)
         {
+            // Legacy behavior: an existing non-receipt transaction is only tagged
+            // with the EOB check. Never convert or overwrite its accounting fields.
             existingByInstrument.EobCheckNo = check;
-            ApplyReceiptValues(existingByInstrument, check, displayName, checkAmount, statementDate, attachment, userId, toAccountId);
-            await EnsureReceiptDocumentProcessAsync(existingByInstrument, ct);
+            existingByInstrument.UpdatedByUserId = userId;
+            existingByInstrument.UpdatedOnUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
             return;
         }
 
+        var toAccountId = await ResolveEobToAccountIdAsync(tenantId, ct);
         var fromAccount = await GetOrCreateInsuranceAccountAsync(displayName, tenantId, userId, ct);
         var transDate = DateOnly.FromDateTime(statementDate);
-        var reference = await _references.ReceiptReferenceAsync(tenantId, ct);
+        var reference = await _references.AllocateReceiptReferenceAsync(tenantId, ct);
 
         var entry = new RoznamchaEntry
         {
@@ -163,7 +187,6 @@ public sealed class EobReceiptService : IEobReceiptService
         receipt.CategoryId = BillingReceiptCategoryId;
         receipt.ToAccountId = toAccountId;
         receipt.CurrencyId = BillingReceiptCurrencyId;
-        receipt.EnterStatusId = BillingReceiptEnteredStatusId;
         receipt.Descriptions = insuranceName;
         receipt.InstrumentNo = checkNumber;
         receipt.EobCheckNo = checkNumber;

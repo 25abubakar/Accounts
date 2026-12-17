@@ -81,10 +81,315 @@ public sealed class AvailityEobParser : IAvailityEobParser
                 .SelectMany(p => p.Procedures)
                 .Sum(p => p.ProviderDiscount ?? 0m);
 
+        if (header.Patients.Count == 0 || header.Patients.All(patient => patient.Procedures.Count == 0))
+        {
+            header.Patients.Clear();
+            ParseCompactTextLayout(pages, header);
+        }
+
         if (header.DocumentTotals == null) header.Warnings.Add("Availity document totals could not be read.");
         if (header.Patients.Count == 0) header.Warnings.Add("Availity patient claims could not be read.");
         return header;
     }
+
+    /// <summary>
+    /// Availity remittance variants (UMR/LMA/UHC) often pack POS/NOS/CPT and amounts on one line.
+    /// Legacy LT OCR used token parsing; the X-position path above misses those layouts.
+    /// </summary>
+    private static void ParseCompactTextLayout(IReadOnlyList<PdfPageLines> pages, ParsedEobHeader header)
+    {
+        var lines = pages
+            .SelectMany(page => page.Lines)
+            .Select(line => Normalize(line.Text))
+            .Where(line => !string.IsNullOrWhiteSpace(line))
+            .TakeWhile(line => !line.StartsWith("GLOSSARY", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        for (var index = 0; index < lines.Count; index++)
+        {
+            var line = lines[index];
+            if (!line.StartsWith("NAME", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var patient = ParseCompactPatientHeader(line);
+            if (patient == null) continue;
+
+            patient.Procedures.AddRange(ExtractCompactProcedures(lines, index));
+            ApplyCompactPatientTotals(lines, index, patient);
+            ApplyCompactPatientAdjustments(lines, index, patient);
+            header.Patients.Add(patient);
+        }
+
+        if (header.DocumentTotals == null)
+            header.DocumentTotals = ParseCompactDocumentTotals(lines);
+    }
+
+    private static ParsedPatient? ParseCompactPatientHeader(string line)
+    {
+        var match = Regex.Match(line,
+            @"NAME\s+(.*?)\s+MID\s*(.*?)\s+ACNT\s+(\S+)\s+ICN\s+(\S+)",
+            RegexOptions.IgnoreCase);
+        if (!match.Success) return null;
+        return new ParsedPatient
+        {
+            PatientName = match.Groups[1].Value.Trim(),
+            MID = NullIfEmpty(match.Groups[2].Value.Trim()),
+            PatientNo = match.Groups[3].Value.Trim(),
+            ICN = match.Groups[4].Value.Trim()
+        };
+    }
+
+    private static List<ParsedProcedure> ExtractCompactProcedures(IReadOnlyList<string> lines, int patientIndex)
+    {
+        var procedures = new List<ParsedProcedure>();
+        for (var i = patientIndex + 1; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            if (IsPatientOrTotalsBoundary(line)) break;
+            if (line.StartsWith("REM:", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("SUB NOS:", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(line, @"^[A-Z]{2}-[A-Z0-9]+$", RegexOptions.IgnoreCase))
+                continue;
+
+            if (!TryParseCompactProcedureLine(line, out var procedure)) continue;
+            CollectCompactProcedureContinuations(lines, i, procedure);
+            procedures.Add(procedure);
+        }
+
+        return procedures;
+    }
+
+    private static bool TryParseCompactProcedureLine(string line, out ParsedProcedure procedure)
+    {
+        procedure = null!;
+        var tokens = Regex.Split(line.Trim(), @"\s+")
+            .Where(token => !string.IsNullOrWhiteSpace(token))
+            .ToList();
+        if (tokens.Count < 8) return false;
+
+        var index = 0;
+        string? rend = null;
+        if (Regex.IsMatch(tokens[index], @"^\d{8,12}$"))
+        {
+            rend = tokens[index++];
+            if (index >= tokens.Count) return false;
+        }
+
+        var dayMonth = tokens[index++];
+        var dateOfService = index < tokens.Count ? tokens[index++] : null;
+        if (index >= tokens.Count) return false;
+
+        var validPos = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "01", "02", "03", "11", "12", "20", "21", "22", "23", "31", "32", "33", "41", "49", "50", "51", "52",
+            "53", "54", "55", "56", "57", "60", "61", "62", "65", "71", "72", "81", "99"
+        };
+
+        string? pos;
+        string? nos;
+        if (index + 1 < tokens.Count
+            && validPos.Contains(tokens[index])
+            && Regex.IsMatch(tokens[index + 1], @"^\d{1,2}$"))
+        {
+            pos = tokens[index++];
+            nos = tokens[index++];
+        }
+        else
+        {
+            pos = null;
+            nos = tokens[index++];
+        }
+
+        if (index >= tokens.Count) return false;
+        var procedureCode = tokens[index++];
+
+        var modifiers = new List<string>();
+        while (index < tokens.Count && !IsMoneyToken(tokens[index]))
+        {
+            if (Regex.IsMatch(tokens[index], @"^[A-Za-z0-9]{1,4}$"))
+                modifiers.Add(tokens[index]);
+            index++;
+        }
+
+        if (index + 3 >= tokens.Count) return false;
+        TryMoney(tokens[index++], out var billed);
+        TryMoney(tokens[index++], out var allowed);
+        TryMoney(tokens[index++], out var deduct);
+        TryMoney(tokens[index++], out var coins);
+
+        procedure = new ParsedProcedure
+        {
+            RenderingProviderId = rend,
+            DayMonth = dayMonth,
+            DateOfService = dateOfService,
+            DateOfServiceParsed = ServiceDateParser.Parse(dateOfService),
+            POS = pos,
+            NOS = nos,
+            ProcedureCode = procedureCode,
+            Modifiers = NullIfEmpty(string.Join(" ", modifiers)),
+            Billed = billed,
+            Allowed = allowed,
+            Deductible = deduct,
+            CoInsurance = coins
+        };
+
+        var remaining = tokens.Skip(index).ToList();
+        if (remaining.Count >= 3
+            && Regex.IsMatch(remaining[0], @"^[A-Z]{2}-[A-Z0-9]+$", RegexOptions.IgnoreCase))
+        {
+            if (TryMoney(remaining[1], out var rcAmt))
+            {
+                var group = new ParsedGrp { GRPCode = remaining[0], RcAmt = rcAmt, Remark = remaining[0] };
+                procedure.GrpRows.Add(group);
+                ApplyGroupAmount(procedure, group);
+            }
+
+            if (remaining.Count >= 3 && TryMoney(remaining[2], out var paidFromGroup))
+                procedure.ProviderPaid = paidFromGroup;
+        }
+        else if (remaining.Count > 0 && TryMoney(remaining[0], out var paid))
+        {
+            procedure.ProviderPaid = paid;
+        }
+
+        foreach (Match groupMatch in Regex.Matches(line, @"([A-Z]{2}-[A-Z0-9]+)\s+(-?[\d.]+)"))
+        {
+            if (!TryMoney(groupMatch.Groups[2].Value, out var amount)) continue;
+            if (procedure.GrpRows.Any(row => string.Equals(row.GRPCode, groupMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var group = new ParsedGrp
+            {
+                GRPCode = groupMatch.Groups[1].Value,
+                RcAmt = amount,
+                Remark = groupMatch.Groups[1].Value
+            };
+            procedure.GrpRows.Add(group);
+            ApplyGroupAmount(procedure, group);
+        }
+
+        return true;
+    }
+
+    private static void CollectCompactProcedureContinuations(
+        IReadOnlyList<string> lines,
+        int procedureLineIndex,
+        ParsedProcedure procedure)
+    {
+        for (var j = procedureLineIndex + 1; j < lines.Count; j++)
+        {
+            var nextLine = lines[j];
+            if (IsPatientOrTotalsBoundary(nextLine)) break;
+            if (Regex.IsMatch(nextLine, @"^\d{8,12}\s")) break;
+
+            foreach (Match match in Regex.Matches(nextLine, @"([A-Z]{2}-[A-Z0-9]+)\s+(-?[\d.]+)"))
+            {
+                if (!TryMoney(match.Groups[2].Value, out var amount)) continue;
+                var group = new ParsedGrp
+                {
+                    GRPCode = match.Groups[1].Value,
+                    RcAmt = amount,
+                    Remark = match.Groups[1].Value
+                };
+                procedure.GrpRows.Add(group);
+                ApplyGroupAmount(procedure, group);
+            }
+
+            if (!nextLine.StartsWith("REM:", StringComparison.OrdinalIgnoreCase)) continue;
+            var remCodes = Regex.Matches(nextLine, @"[A-Z]{1,2}\d+", RegexOptions.IgnoreCase)
+                .Select(match => match.Value)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var code in remCodes) procedure.Remarks.Add(code);
+        }
+    }
+
+    private static void ApplyCompactPatientTotals(IReadOnlyList<string> lines, int patientIndex, ParsedPatient patient)
+    {
+        for (var j = patientIndex + 1; j < lines.Count; j++)
+        {
+            var line = lines[j];
+            if (line.StartsWith("NAME", StringComparison.OrdinalIgnoreCase)) break;
+
+            var combined = Regex.Match(line,
+                @"PT RESP\s+(-?[\d.]+)\s+CLAIM TOTALS\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\b",
+                RegexOptions.IgnoreCase);
+            if (!combined.Success) continue;
+
+            if (TryMoney(combined.Groups[1].Value, out var ptResp)) patient.PatientResponsibility = ptResp;
+            if (TryMoney(combined.Groups[2].Value, out var billed)) patient.Billed = billed;
+            if (TryMoney(combined.Groups[3].Value, out var allowed)) patient.Allowed = allowed;
+            if (TryMoney(combined.Groups[4].Value, out var deduct)) patient.Deductible = deduct;
+            if (TryMoney(combined.Groups[5].Value, out var coins)) patient.CoInsurance = coins;
+            if (TryMoney(combined.Groups[6].Value, out var rc)) patient.RcAmount = rc;
+            if (TryMoney(combined.Groups[7].Value, out var paid)) patient.ProviderPaid = paid;
+            patient.ProviderDiscount = patient.Procedures.Sum(proc => proc.ProviderDiscount ?? 0m);
+            patient.OtherAdjustments = patient.Procedures.Sum(proc => proc.OtherAdjustments ?? 0m);
+            return;
+        }
+    }
+
+    private static void ApplyCompactPatientAdjustments(IReadOnlyList<string> lines, int patientIndex, ParsedPatient patient)
+    {
+        for (var j = patientIndex + 1; j < lines.Count; j++)
+        {
+            var line = lines[j];
+            if (line.StartsWith("NAME", StringComparison.OrdinalIgnoreCase)) break;
+            if (!line.StartsWith("ADJ TO TOTALS", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var interest = Regex.Match(line, @"INTEREST\s+(-?[\d.]+)", RegexOptions.IgnoreCase);
+            if (interest.Success && TryMoney(interest.Groups[1].Value, out var interestAmt)) patient.Interest = interestAmt;
+            var late = Regex.Match(line, @"LATE FILING CHARGE\s+(-?[\d.]+)", RegexOptions.IgnoreCase);
+            if (late.Success && TryMoney(late.Groups[1].Value, out var lateAmt)) patient.LateFiling = lateAmt;
+            var net = Regex.Match(line, @"NET\s+(-?[\d.]+)", RegexOptions.IgnoreCase);
+            if (net.Success && TryMoney(net.Groups[1].Value, out var netAmt)) patient.Net = netAmt;
+            return;
+        }
+    }
+
+    private static ParsedDocumentTotals? ParseCompactDocumentTotals(IReadOnlyList<string> lines)
+    {
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (!lines[i].StartsWith("TOTALS:", StringComparison.OrdinalIgnoreCase)) continue;
+            if (i + 2 >= lines.Count) return null;
+
+            var tokens = Regex.Split(lines[i + 2].Trim(), @"\s+")
+                .Where(token => !string.IsNullOrWhiteSpace(token))
+                .ToArray();
+            if (tokens.Length < 9 || !int.TryParse(tokens[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var claims))
+                return null;
+
+            TryMoney(tokens[1], out var billed);
+            TryMoney(tokens[2], out var allowed);
+            TryMoney(tokens[3], out var deduct);
+            TryMoney(tokens[4], out var coins);
+            TryMoney(tokens[5], out var rc);
+            TryMoney(tokens[6], out var paid);
+            TryMoney(tokens[7], out var adj);
+            TryMoney(tokens[8], out var check);
+
+            return new ParsedDocumentTotals
+            {
+                ClaimCount = claims,
+                Billed = billed,
+                Allowed = allowed,
+                Deductible = deduct,
+                CoInsurance = coins,
+                RC = rc,
+                ProviderPaid = paid,
+                Adjustment = adj,
+                CheckAmount = check
+            };
+        }
+
+        return null;
+    }
+
+    private static bool IsPatientOrTotalsBoundary(string line) =>
+        line.StartsWith("NAME", StringComparison.OrdinalIgnoreCase)
+        || line.StartsWith("TOTALS", StringComparison.OrdinalIgnoreCase)
+        || line.StartsWith("ADJ TO TOTALS", StringComparison.OrdinalIgnoreCase)
+        || line.StartsWith("PT RESP", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMoneyToken(string token) => TryMoney(token, out _);
 
     private static void ParseHeader(PdfPageLines page, ParsedEobHeader header)
     {
@@ -126,22 +431,10 @@ public sealed class AvailityEobParser : IAvailityEobParser
     }
 
     private static bool IsPatientHeader(string text) =>
-        Regex.IsMatch(text, @"^NAME\s*:?.*\bMID\s*:?.*\bACNT\s*:?.*\bICN\s*:?", RegexOptions.IgnoreCase);
+        Regex.IsMatch(text, @"^NAME\s+.*\bMID\b.*\bACNT\b.*\bICN\b", RegexOptions.IgnoreCase);
 
-    private static ParsedPatient? ParsePatient(TextLine line)
-    {
-        var match = Regex.Match(Normalize(line.Text),
-            @"^NAME\s*:?[ ]*(?<name>.+?)[ ]+MID\s*:?[ ]*(?<mid>\S+)[ ]+ACNT\s*:?[ ]*(?<account>\S+)[ ]+ICN\s*:?[ ]*(?<icn>\S+)",
-            RegexOptions.IgnoreCase);
-        if (!match.Success) return null;
-        return new ParsedPatient
-        {
-            PatientName = match.Groups["name"].Value.Trim(),
-            MID = match.Groups["mid"].Value.Trim(),
-            PatientNo = match.Groups["account"].Value.Trim(),
-            ICN = match.Groups["icn"].Value.Trim()
-        };
-    }
+    private static ParsedPatient? ParsePatient(TextLine line) =>
+        ParseCompactPatientHeader(Normalize(line.Text));
 
     private static bool TryParseProcedure(TextLine line, out ParsedProcedure procedure)
     {

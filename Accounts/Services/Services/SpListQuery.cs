@@ -60,6 +60,9 @@ public static class SpListQuery
         params object[] parameters)
     {
         db.Database.SetCommandTimeout(180);
-        return db.Database.SqlQueryRaw<T>(sql, parameters).ToListAsync(ct);
+        // Required for procs/views that touch indexed views (e.g. chart hierarchy).
+        return db.Database.SqlQueryRaw<T>(
+            "SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; " + sql,
+            parameters).ToListAsync(ct);
     }
 }

@@ -45,6 +45,8 @@ public sealed class BillingPerson
 public sealed class BillingAppointment
 {
     [Key] public int AppointmentId { get; set; }
+    /// <summary>LTAccounts vgetPatientAppointment.Id for grid tracing parity with legacy Patients/Index.</summary>
+    public int? LegacyAppointmentId { get; set; }
     public int? TenantId { get; set; }
     public int? PatientId { get; set; }
     public int? OrgId { get; set; }
@@ -99,10 +101,13 @@ public sealed class BillingApptCodeView
     public int? AppointmentId { get; set; }
     public int? ClaimId { get; set; }
     public int? PatientId { get; set; }
+    [MaxLength(200)] public string? PatientNo { get; set; }
+    public int? TenantId { get; set; }
     public int? OrgId { get; set; }
     [MaxLength(50)] public string? ProcedureCode { get; set; }
     public int? ProcedureCodeId { get; set; }
-    [MaxLength(50)] public string? DateOfService { get; set; }
+    /// <summary>Appointment DOS from view (<c>ap.DOS</c>); legacy entity uses <c>DateTime?</c>.</summary>
+    public DateTime? Dos { get; set; }
     [MaxLength(200)] public string? PolicyNo { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal? Paid { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal? PatientResponsibility { get; set; }
@@ -286,6 +291,16 @@ public sealed class BillingBaseInsurance
 {
     [Key] public int Id { get; set; }
     [MaxLength(500)] public string? InsuranceName { get; set; }
+}
+
+[Table("tblPatientInsurance")]
+public sealed class BillingPatientInsurance
+{
+    [Key] public int Id { get; set; }
+    public int? PatientId { get; set; }
+    public int? InsuranceId { get; set; }
+    public int? InsTypeId { get; set; }
+    [MaxLength(200)] public string? PolicyNo { get; set; }
 }
 
 [Table("tblInsuranceNew")]

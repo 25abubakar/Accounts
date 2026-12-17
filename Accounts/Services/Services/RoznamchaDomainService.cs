@@ -16,252 +16,9 @@ public sealed class RoznamchaService(
     ICurrentUserService current,
     IReferenceGeneratorService references,
     IFileStorageService files,
-    ILibraryService library) : IRoznamchaService
+    ILibraryService library,
+    ISaleRoznamchaInventoryService saleRoznamchaInventory) : IRoznamchaService
 {
-    public async Task<PaymentRozExcelImportResult> ImportPaymentsAsync(IFormFile excelFile, CancellationToken ct = default)
-    {
-        if (excelFile == null || excelFile.Length == 0)
-            throw new InvalidOperationException("Excel payment file is required.");
-
-        var extension = Path.GetExtension(excelFile.FileName).ToLowerInvariant();
-        if (extension is not (".xlsx" or ".xls" or ".csv"))
-            throw new InvalidOperationException("Please upload a valid .xlsx, .xls, or .csv file.");
-
-        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
-        DataTable table;
-        try
-        {
-            await using var upload = excelFile.OpenReadStream();
-            await using var source = new MemoryStream();
-            await upload.CopyToAsync(source, ct);
-            source.Position = 0;
-            using var reader = extension == ".csv"
-                ? ExcelReaderFactory.CreateCsvReader(source)
-                : ExcelReaderFactory.CreateReader(source);
-            var dataSet = reader.AsDataSet(new ExcelDataSetConfiguration
-            {
-                ConfigureDataTable = _ => new ExcelDataTableConfiguration { UseHeaderRow = true }
-            });
-            table = dataSet.Tables.Cast<DataTable>().FirstOrDefault(x => x.Rows.Count > 0)
-                ?? throw new InvalidOperationException("The uploaded file has no payment rows.");
-        }
-        catch (InvalidOperationException) { throw; }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            throw new InvalidOperationException(
-                "The uploaded file could not be read as a valid Excel or CSV file. " + (ex.InnerException?.Message ?? ex.Message));
-        }
-
-        var headers = table.Columns.Cast<DataColumn>()
-            .GroupBy(x => NormalizeExcelHeader(x.ColumnName))
-            .Where(x => x.Key.Length > 0)
-            .ToDictionary(x => x.Key, x => x.First().Ordinal, StringComparer.OrdinalIgnoreCase);
-        if (!HasAnyExcelHeader(headers, "ref", "oldref", "reference", "acctname", "fromaccount", "toacctname", "debit", "amount", "transdate"))
-        {
-            var found = table.Columns.Cast<DataColumn>()
-                .Select(x => x.ColumnName?.Trim())
-                .Where(x => !string.IsNullOrWhiteSpace(x));
-            throw new InvalidOperationException(
-                "The Excel header row was not recognized as Payment (ROZ) columns. Expected headers such as Ref, AcctName, ToAcctName, Debit, and TransDate. Found: "
-                + string.Join(", ", found)
-                + ".");
-        }
-        var accounts = await db.AccountsChartAccounts.AsNoTracking().Where(x => x.IsActive).ToListAsync(ct);
-        var categories = await db.AccountsCategories.AsNoTracking().Where(x => x.IsActive).ToListAsync(ct);
-        var currencies = await db.AccountsCurrencies.AsNoTracking().Where(x => x.IsActive).ToListAsync(ct);
-        var transTypes = await db.AccountsTransTypes.AsNoTracking().Where(x => x.IsActive).ToListAsync(ct);
-        var transModes = await db.AccountsTransModes.AsNoTracking().Where(x => x.IsActive).ToListAsync(ct);
-        var statuses = await RoznamchaStatusCatalog.Query(db, "Payment").ToListAsync(ct);
-        var projects = await db.AccountsProjects.Where(x => x.IsActive).ToListAsync(ct);
-        var products = await db.SaleRoznamchaProducts.AsNoTracking().Where(x => x.IsActive && !x.IsDeleted).ToListAsync(ct);
-        var stockReceipts = await db.SaleRoznamchaStockReceipts
-            .Where(x => x.Reference != null)
-            .ToListAsync(ct);
-        var stockByReference = stockReceipts
-            .GroupBy(x => NormalizeMatchText(x.Reference))
-            .ToDictionary(x => x.Key, x => x.ToList(), StringComparer.OrdinalIgnoreCase);
-        var existingOldRefs = (await db.RoznamchaEntries.AsNoTracking()
-                .Where(x => x.OldRef != null)
-                .Select(x => x.OldRef!)
-                .ToListAsync(ct))
-            .Select(NormalizeMatchText)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var result = new PaymentRozExcelImportResult { TotalRows = table.Rows.Count };
-        var fileReferences = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var defaultPaymentType = transTypes.FirstOrDefault(x => EqualsLookup(x.Code, "PAYMENT"))
-            ?? transTypes.FirstOrDefault(x => EqualsLookup(x.Name, "PAYMENT"));
-        var defaultStatus = statuses.FirstOrDefault(x => EqualsLookup(x.Code, "ENTERED"))
-            ?? statuses.FirstOrDefault(x => EqualsLookup(x.Code, "DRAFT"));
-        var pkr = FindConfiguredCurrency(currencies, "PKR", "RS", "RUPEE", "RUPEES", "PRS");
-        var usd = FindConfiguredCurrency(currencies, "USD");
-
-        for (var index = 0; index < table.Rows.Count; index++)
-        {
-            ct.ThrowIfCancellationRequested();
-            var excelRow = index + 2;
-            var row = table.Rows[index];
-            if (row.ItemArray.All(x => string.IsNullOrWhiteSpace(Convert.ToString(x, CultureInfo.InvariantCulture))))
-            {
-                result.SkippedRows++;
-                continue;
-            }
-
-            try
-            {
-                if (ReadBool(row, headers, "isdeleted", "deleted"))
-                {
-                    result.SkippedRows++;
-                    continue;
-                }
-
-                var oldRef = ReadText(row, headers, "oldref", "oldreference", "oldreferenceno", "ref", "reference", "referenceno");
-                var normalizedRef = NormalizeMatchText(oldRef);
-                if (string.IsNullOrEmpty(normalizedRef))
-                    throw new InvalidOperationException("Ref / Old_Ref is required so the same payment is not imported twice.");
-                if (existingOldRefs.Contains(normalizedRef) || !fileReferences.Add(normalizedRef))
-                {
-                    result.SkippedRows++;
-                    result.DuplicateRows++;
-                    continue;
-                }
-
-                stockByReference.TryGetValue(normalizedRef, out var matchedStocks);
-                var matchedStock = matchedStocks?.Count == 1 ? matchedStocks[0] : null;
-                var fromAccount = ResolveAccount(accounts,
-                    ReadInt(row, headers, "fromaccountid", "fromacctid"),
-                    ReadText(row, headers, "acctname", "accountname", "fromaccount", "fromaccountname", "fromacct", "fromaccountcode", "bankname", "bank"),
-                    ReadText(row, headers, "fromaccno", "fromaccountno", "fromaccountnumber", "fromacctno"));
-                if (fromAccount == null && matchedStock != null)
-                    fromAccount = accounts.FirstOrDefault(x => x.Id == matchedStock.FromAccountId);
-
-                var toAccount = ResolveAccount(accounts,
-                    ReadInt(row, headers, "toacctid", "toaccountid"),
-                    ReadText(row, headers, "toacctname", "toaccountname", "toaccount", "toacct", "tobankname", "tobank"),
-                    ReadText(row, headers, "toacctno", "toaccountno", "toaccountnumber"));
-                if (toAccount == null && matchedStock?.ToAccountId is int matchedToId)
-                    toAccount = accounts.FirstOrDefault(x => x.Id == matchedToId);
-
-                var product = ResolveProduct(products,
-                    ReadLong(row, headers, "productid"),
-                    ReadText(row, headers, "productcode", "itemcode"),
-                    ReadText(row, headers, "productname", "product", "itemname"));
-                if (toAccount == null && product != null)
-                    throw new InvalidOperationException($"To Account was not matched. Product '{product.ProductCode}' was found — add ToAcctName / To Account.");
-
-                if (fromAccount == null)
-                    throw new InvalidOperationException("From Account was not matched by AcctName / from Acc No.");
-                if (toAccount == null)
-                    throw new InvalidOperationException("To Account was not matched by ToAcctName / To Acct No.");
-                if (fromAccount.Id == toAccount.Id) throw new InvalidOperationException("From and To accounts cannot be the same.");
-
-                var categoryText = ReadText(row, headers, "category", "fromcategory");
-                var category = ResolveLookup(categories, categoryText, x => x.Code, x => x.Name)
-                    ?? categories.FirstOrDefault(x => x.Id == fromAccount.CategoryId);
-                var usdAmount = ReadDecimal(row, headers, "usdamt", "usdamount", "usddebit");
-                var pkrAmount = ReadDecimal(row, headers, "totalpurchasecost", "amount", "debit", "pkramount", "credit");
-                var quantity = ReadDecimal(row, headers, "qty", "quantity", "purchasedquantity");
-                var rate = ReadDecimal(row, headers, "rate", "unitcost", "purchaseprice");
-                var isUsd = usdAmount != 0 && pkrAmount == 0;
-                var amount = isUsd ? usdAmount : pkrAmount;
-                if (amount == 0 && quantity > 0 && rate != 0)
-                    amount = decimal.Round(quantity * rate, 2, MidpointRounding.AwayFromZero);
-                if (amount == 0) throw new InvalidOperationException("Debit / Amount is missing or zero.");
-                var currencyText = ReadText(row, headers, "currency", "currencycode");
-                var currency = ResolveLookup(currencies, currencyText, x => x.Code, x => x.Name);
-                if (currency == null && IsLocalCurrencyAlias(currencyText))
-                    currency = pkr;
-                currency ??= isUsd ? usd : pkr;
-                if (currency == null)
-                    throw new InvalidOperationException(isUsd
-                        ? "USD currency is not configured. Add it on Create Accounts → Account Type → Currency."
-                        : "PKR currency is not configured. Add PKR, RS, or Rupee on Create Accounts → Account Type → Currency.");
-
-                var transType = ResolveLookup(transTypes,
-                    ReadText(row, headers, "transtype", "transactiontype", "rtype", "type"), x => x.Code, x => x.Name)
-                    ?? defaultPaymentType;
-                var transMode = ResolveLookup(transModes,
-                    ReadText(row, headers, "transmode", "transactionmode", "mode"), x => x.Code, x => x.Name);
-                var statusText = ReadText(row, headers, "status", "entrystatus");
-                var explicitStatusId = ReadInt(row, headers, "statusid", "entrystatusid");
-                var status = explicitStatusId.HasValue
-                    ? statuses.FirstOrDefault(x => x.Id == explicitStatusId.Value)
-                    : ResolveLookup(statuses, statusText, x => x.Code, x => x.Name);
-                if ((explicitStatusId.HasValue || !string.IsNullOrWhiteSpace(statusText)) && status == null)
-                    throw new InvalidOperationException($"Status '{statusText ?? explicitStatusId?.ToString()}' is not configured for Payment in Settings / Configuration.");
-                if (explicitStatusId.HasValue && !string.IsNullOrWhiteSpace(statusText) &&
-                    ResolveLookup(statuses, statusText, x => x.Code, x => x.Name)?.Id != explicitStatusId.Value)
-                    throw new InvalidOperationException("Status ID and status name refer to different configured statuses.");
-                status ??= defaultStatus;
-                var project = await EnsureProjectAsync(
-                    projects,
-                    ReadInt(row, headers, "projectid", "project_id"),
-                    ReadText(row, headers, "project", "projectname"),
-                    ct);
-                var transactionDate = ReadDate(row, headers, "transdate", "transactiondate", "purchaseddate", "transdateadjustment", "date")
-                    ?? throw new InvalidOperationException("TransDate is missing or invalid.");
-
-                var request = new SaveRoznamchaEntryRequest
-                {
-                    OldReferenceNo = oldRef,
-                    CategoryId = category?.Id,
-                    FromAccountId = fromAccount.Id,
-                    ToAccountId = toAccount.Id,
-                    TransactionTypeId = transType?.Id,
-                    TransactionModeId = transMode?.Id,
-                    InstrumentNo = ReadText(row, headers, "instrumentno", "instrumentnumber", "chequeno"),
-                    Description = ReadText(row, headers, "discriptions", "descriptions", "description", "rdiscriptions"),
-                    CurrencyId = currency.Id,
-                    Adjustment = ReadDecimal(row, headers, "adjustment"),
-                    Amount = amount,
-                    Quantity = quantity,
-                    Rate = rate,
-                    EntryStatusId = status?.Id,
-                    Remarks = ReadText(row, headers, "remarks", "remark"),
-                    BankReference = ReadText(row, headers, "bankref", "bankreference"),
-                    BankLTReference = ReadText(row, headers, "libref", "ltref", "bankltref"),
-                    TransactionDate = transactionDate,
-                    IsSettled = EqualsLookup(status?.Code, "SETTLED") || EqualsLookup(status?.Name, "SETTLED"),
-                    IsManual = true,
-                    ProjectId = project?.Id,
-                    ProductId = matchedStock == null ? product?.Id : null,
-                    LibraryDocumentIds = []
-                };
-
-                // Historical Excel already represents individual ledger sides. Do not
-                // synthesize receipts when importing legacy payment rows.
-                var created = await CreateCoreAsync(1, request, false, ct);
-                var createdEntity = await db.RoznamchaEntries.FirstAsync(x => x.Id == created.Id, ct);
-                var createdOn = ReadDateTime(row, headers, "createddate", "createdon", "createdatutc");
-                if (createdOn.HasValue) createdEntity.CreatedOnUtc = createdOn.Value;
-                createdEntity.IsApproved = EqualsLookup(status?.Code, "APPROVED") || EqualsLookup(status?.Name, "APPROVED");
-                createdEntity.Attachment = Clean(ReadText(row, headers, "attachment", "attachmentname"), 500);
-                createdEntity.ImagePath = Clean(ReadText(row, headers, "image", "imagename", "imagepath"), 500);
-
-                if (matchedStock != null && matchedStock.RoznamchaEntryId == null)
-                {
-                    // Successful previous rows are detached to keep large imports bounded.
-                    if (db.Entry(matchedStock).State == EntityState.Detached)
-                        db.SaleRoznamchaStockReceipts.Attach(matchedStock);
-                    matchedStock.RoznamchaEntryId = created.Id;
-                    createdEntity.IsLocked = true;
-                    result.InventoryLinksRestored++;
-                }
-                await db.SaveChangesAsync(ct);
-                if (!string.IsNullOrEmpty(normalizedRef)) existingOldRefs.Add(normalizedRef);
-                result.ImportedRows++;
-                db.ChangeTracker.Clear();
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                db.ChangeTracker.Clear();
-                result.Errors.Add($"Row {excelRow}: {FormatImportError(ex)}");
-            }
-        }
-
-        return result;
-    }
-
     public async Task<IReadOnlyList<RoznamchaEntryDto>> ListAsync(int entryTypeId, DateOnly? from, DateOnly? to, CancellationToken ct = default)
     {
         EnsureEntryType(entryTypeId);
@@ -271,8 +28,14 @@ public sealed class RoznamchaService(
         return await query.OrderByDescending(x => x.TransactionDate).ThenByDescending(x => x.Id).ToListAsync(ct);
     }
 
-    public Task<RoznamchaEntryDto?> GetAsync(long id, CancellationToken ct = default) =>
-        EntryQuery().FirstOrDefaultAsync(x => x.Id == id, ct);
+    public async Task<RoznamchaEntryDto?> GetAsync(long id, CancellationToken ct = default)
+    {
+        var row = await EntryQuery().FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (row == null)
+            return null;
+        await EnrichEntryDtoAsync(row, ct);
+        return row;
+    }
 
     public Task<RoznamchaEntryDto> CreateAsync(int entryTypeId, SaveRoznamchaEntryRequest request, CancellationToken ct = default) =>
         CreateCoreAsync(entryTypeId, request, true, ct);
@@ -312,9 +75,13 @@ public sealed class RoznamchaService(
         await ExecuteInTransactionAsync(async () =>
         {
             await AcquireJournalReferenceLockAsync(ct);
+            // Lot allocation must run under the same tenant-scoped application
+            // lock as reference allocation. Concurrent purchases of the same
+            // product therefore receive different new lot numbers.
+            await ApplyEMarketingRozMetadataAsync(entryTypeId, row, request, ct);
             row.Ref = entryTypeId == 1
-                ? await references.PaymentReferenceAsync(current.TenantId, ct)
-                : await references.ReceiptReferenceAsync(current.TenantId, ct);
+                ? await references.AllocatePaymentReferenceAsync(current.TenantId, ct)
+                : await references.AllocateReceiptReferenceAsync(current.TenantId, ct);
             var counterpart = isTransfer ? await NewTransferCounterpartAsync(row, entryTypeId, ct) : null;
             await EnsureEnteredStatusAsync(row, entryTypeId, ct);
             if (counterpart != null)
@@ -328,7 +95,8 @@ public sealed class RoznamchaService(
             await db.SaveChangesAsync(ct);
             await ReconcileLibraryDocumentsAsync(row, request.LibraryDocumentIds ?? [], ct);
             await db.SaveChangesAsync(ct);
-            await ApplyInventoryPurchaseFromPaymentAsync(entryTypeId, row, request, isUsd, ct);
+            if (!await ShouldDeferInventoryPostingAsync(entryTypeId, request, ct))
+                await ApplyInventoryPurchaseFromPaymentAsync(entryTypeId, row, request, isUsd, ct);
             if (counterpart != null)
             {
                 await ReconcileLibraryDocumentsAsync(counterpart, request.LibraryDocumentIds ?? [], ct);
@@ -346,6 +114,8 @@ public sealed class RoznamchaService(
             ?? throw new KeyNotFoundException("Transaction was not found.");
         if (row.RoznamchaTypeId != await ResolveRoznamchaTypeIdAsync(entryTypeId, ct))
             throw new KeyNotFoundException("Transaction was not found for the requested Payment/Receipt type.");
+        if (await HasActiveSettlementAsync(row, ct))
+            throw new InvalidOperationException("Settled transaction is final and cannot be edited. Reverse its settlement through the authorized Unsettle workflow first.");
         var inventoryPurchase = entryTypeId == 1
             ? await db.SaleRoznamchaStockReceipts.FirstOrDefaultAsync(x => x.RoznamchaEntryId == id, ct)
             : null;
@@ -378,6 +148,7 @@ public sealed class RoznamchaService(
         Apply(row, request, net, tax, isUsd);
         await ExecuteInTransactionAsync(async () =>
         {
+            await ApplyEMarketingRozMetadataAsync(entryTypeId, row, request, ct);
             if (isTransfer)
             {
                 row.InternalTransferGroupId ??= Guid.NewGuid();
@@ -415,6 +186,8 @@ public sealed class RoznamchaService(
         var entries = counterpart == null ? new[] { row } : new[] { row, counterpart };
         foreach (var entry in entries)
         {
+            if (await HasActiveSettlementAsync(entry, ct))
+                throw new InvalidOperationException("Settled transaction is final and cannot be deleted. Reverse its settlement through the authorized Unsettle workflow first.");
             if (entry.IsLocked) throw new InvalidOperationException("An internal transfer side or transaction is locked and cannot be deleted.");
             await EnsureNotInventoryPostedAsync(entry.Id, "deleted", ct);
         }
@@ -440,12 +213,23 @@ public sealed class RoznamchaService(
     {
         var row = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Transaction was not found.");
+        if (await HasActiveSettlementAsync(row, ct))
+            throw new InvalidOperationException("Settled transaction is final. Its status can only be changed through the authorized Unsettle workflow.");
         if (request.EntryStatusId.HasValue)
         {
             var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, row.RoznamchaTypeId, ct);
-            if (!await RoznamchaStatusCatalog.Query(db, processName).AnyAsync(x => x.Id == request.EntryStatusId, ct))
+            var statusMeta = await RoznamchaStatusCatalog.Query(db, processName)
+                .FirstOrDefaultAsync(x => x.Id == request.EntryStatusId, ct);
+            if (statusMeta is null)
                 throw new InvalidOperationException("Status is not configured for this process in Settings / Configuration.");
             row.EnterStatusId = request.EntryStatusId;
+            if (IsApprovedStatusCode(statusMeta.Code))
+            {
+                row.IsApproved = true;
+                row.IsLocked = false;
+                if (string.IsNullOrWhiteSpace(row.BankLtRef))
+                    row.IsSettled = false;
+            }
         }
         if (request.IsSettled.HasValue) row.IsSettled = request.IsSettled.Value;
         if (request.IsShownHidden.HasValue) row.IsShow = !request.IsShownHidden.Value;
@@ -456,22 +240,58 @@ public sealed class RoznamchaService(
         row.UpdatedByUserId = current.UserId;
         row.UpdatedOnUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
-        await AddProcessLogAsync(row.Id, "StatusUpdated", request.Remarks, ct);
+        await AddProcessLogAsync(row.Id, "StatusUpdated", request.Remarks, ct, row.EnterStatusId);
         return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Updated transaction could not be reloaded.");
     }
 
-    public async Task<RoznamchaEntryDto> ApproveAsync(long id, CancellationToken ct = default)
+    public async Task<bool> HasActiveSettlementAsync(long roznamchaEntryId, CancellationToken ct = default)
+    {
+        var row = await db.RoznamchaEntries.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == roznamchaEntryId && !x.IsDeleted, ct);
+        return row != null && await HasActiveSettlementAsync(row, ct);
+    }
+
+    public async Task<RoznamchaEntryDto> ApproveAsync(
+        long id,
+        CancellationToken ct = default,
+        string? remarks = null)
     {
         var row = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Transaction was not found.");
+        if (await HasActiveSettlementAsync(row, ct))
+            throw new InvalidOperationException("Settled transaction cannot be approved again. Reverse its settlement through the authorized Unsettle workflow first.");
+
+        var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, row.RoznamchaTypeId, ct);
+        var approvedStatusId = await RoznamchaStatusCatalog.Query(db, processName)
+            .Where(status => status.Code == "APPROVED" || status.Code == "APPROVE")
+            .Select(status => (int?)status.Id)
+            .FirstOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("Approved status is not configured for this process.");
+
+        // Old LTAccount updates the current row and its process log to the same status.
+        // Keep these values in one SaveChanges call so the log can never say Approved while
+        // the grid row remains Verified.
+        row.EnterStatusId = approvedStatusId;
         row.IsApproved = true;
-        row.IsLocked = true;
+        // Approval is not the terminal state. The row remains editable until a
+        // statement line is matched and the transaction is actually settled.
+        row.IsLocked = false;
         if (string.IsNullOrWhiteSpace(row.BankLtRef))
             row.IsSettled = false;
         row.UpdatedByUserId = current.UserId;
         row.UpdatedOnUtc = DateTime.UtcNow;
+
+        db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+        {
+            TenantId = current.TenantId,
+            RoznamchaEntryId = row.Id,
+            Action = "Approved",
+            Notes = Clean(remarks, 2000),
+            StatusId = approvedStatusId,
+            ProcessedByUserId = current.UserId,
+            ProcessedOnUtc = DateTime.UtcNow
+        });
         await db.SaveChangesAsync(ct);
-        await AddProcessLogAsync(row.Id, "Approved", null, ct);
         return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Approved transaction could not be reloaded.");
     }
 
@@ -494,25 +314,87 @@ public sealed class RoznamchaService(
             .FirstOrDefaultAsync(ct) ?? 20;
         var isReceipt = roznamchaTypeId == 2;
         var statementAccountIds = await db.AccountsChartAccounts.AsNoTracking()
-            .Where(x => x.IsStatement && x.BankAccountNumber != null && x.BankAccountNumber != "")
+            // BankStatements already carry the canonical ChartAccountId. A
+            // legacy statement account may not have a printable bank number,
+            // so IsStatement is the authoritative eligibility flag.
+            .Where(x => x.IsStatement)
             .Select(x => x.Id)
             .ToListAsync(ct);
 
-        var query = db.RoznamchaEntries.Where(x =>
+        var eligibleQuery = db.RoznamchaEntries.Where(x =>
             !x.IsDeleted &&
             !x.IsSettled &&
             x.RoznamchaTypeId == roznamchaTypeId &&
             (x.BankLtRef == null || x.BankLtRef == "") &&
-            ((x.FromAccountId.HasValue && statementAccountIds.Contains(x.FromAccountId.Value)) ||
-             (x.ToAccountId.HasValue && statementAccountIds.Contains(x.ToAccountId.Value))) &&
-            (x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId)));
+            (((x.FromAccountId.HasValue && statementAccountIds.Contains(x.FromAccountId.Value)) ||
+              (x.ToAccountId.HasValue && statementAccountIds.Contains(x.ToAccountId.Value))) ||
+             (roznamchaTypeId == 2 &&
+              x.InstrumentNo != null && x.InstrumentNo != "")) &&
+            (x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId)) &&
+            !db.RoznamchaEntryProcessLogs.Any(settlement =>
+                settlement.RoznamchaEntryId == x.Id &&
+                (settlement.StatusId == settledStatusId || settlement.Action.StartsWith("Settled")) &&
+                !db.RoznamchaEntryProcessLogs.Any(reverse =>
+                    reverse.RoznamchaEntryId == x.Id &&
+                    (reverse.Action == "SettlementReversed" || reverse.Action == "Unsettled") &&
+                    reverse.ProcessedOnUtc > settlement.ProcessedOnUtc)));
 
+        if (isReceipt)
+        {
+            var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(
+                db, current.TenantId, ct);
+            if (billingCategoryId.HasValue)
+            {
+                eligibleQuery = BillingCategoryResolver.ExcludeBillingCategoryFilter(
+                    eligibleQuery, db, current.TenantId, billingCategoryId.Value);
+            }
+        }
+
+        var query = eligibleQuery;
         if (entryIds is { Count: > 0 })
             query = query.Where(x => entryIds.Contains(x.Id));
         else
             query = query.Where(x => x.TransDate >= dateFrom && x.TransDate <= dateTo);
 
         var entries = await query.OrderBy(x => x.TransDate).ThenBy(x => x.Id).ToListAsync(ct);
+
+        // Selecting one row of a legacy bill must still reconcile the complete
+        // bill batch (for example, expense + withholding-tax rows). Pull the
+        // other eligible rows that share its instrument, currency and statement
+        // account; the bank comparison below remains aggregate and account-safe.
+        if (entryIds is { Count: > 0 })
+        {
+            var selectedInstrumentNos = entries
+                .Where(x => !string.IsNullOrWhiteSpace(x.InstrumentNo))
+                .Select(x => x.InstrumentNo!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (selectedInstrumentNos.Count > 0)
+            {
+                var possibleCompanions = await eligibleQuery
+                    .Where(x => x.InstrumentNo != null && selectedInstrumentNos.Contains(x.InstrumentNo.Trim()))
+                    .OrderBy(x => x.TransDate)
+                    .ThenBy(x => x.Id)
+                    .ToListAsync(ct);
+                var selectedSeeds = entries.ToList();
+                var companions = possibleCompanions.Where(candidate => selectedSeeds.Any(seed =>
+                    string.Equals(seed.InstrumentNo?.Trim(), candidate.InstrumentNo?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                    new[] { seed.FromAccountId, seed.ToAccountId }
+                        .Where(id => id.HasValue && statementAccountIds.Contains(id.Value))
+                        .Select(id => id!.Value)
+                        .Intersect(new[] { candidate.FromAccountId, candidate.ToAccountId }
+                            .Where(id => id.HasValue && statementAccountIds.Contains(id.Value))
+                            .Select(id => id!.Value))
+                        .Any()));
+                entries = entries
+                    .Concat(companions)
+                    .GroupBy(x => x.Id)
+                    .Select(group => group.First())
+                    .OrderBy(x => x.TransDate)
+                    .ThenBy(x => x.Id)
+                    .ToList();
+            }
+        }
         if (entries.Count == 0)
         {
             return new RoznamchaBankSettlementResult
@@ -539,27 +421,35 @@ public sealed class RoznamchaService(
                 .Select(id => id!.Value)
                 .Distinct()
                 .ToList();
+            // Legacy receipt rows often post payer/category on ToAccount without a
+            // statement flag; reconciliation still keys off instrument + bank line.
+            if (accountIds.Count == 0 && isReceipt && !string.IsNullOrWhiteSpace(entry.InstrumentNo))
+                accountIds = statementAccountIds;
 
             BankStatement? bankMatch = null;
+            IReadOnlyList<RoznamchaEntry> rozBatch = new[] { entry };
             foreach (var accountId in accountIds)
             {
-                bankMatch = await FindBankStatementMatchAsync(entry, accountId, isReceipt, dateFrom, dateTo, ct);
+                var useReceiptCredit = UsesReceiptCredit(entry, accountId, isReceipt);
+                var candidateBatch = string.IsNullOrWhiteSpace(entry.InstrumentNo)
+                    ? new List<RoznamchaEntry> { entry }
+                    : entries
+                        .Where(x => !settledEntryIds.Contains(x.Id)
+                            && (x.FromAccountId == accountId || x.ToAccountId == accountId)
+                            && UsesReceiptCredit(x, accountId, isReceipt) == useReceiptCredit
+                            && string.Equals(x.InstrumentNo?.Trim(), entry.InstrumentNo.Trim(), StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+
+                bankMatch = await FindBankStatementMatchAsync(entry, candidateBatch, accountId, isReceipt, ct);
                 if (bankMatch != null)
+                {
+                    rozBatch = candidateBatch;
                     break;
+                }
             }
 
             if (bankMatch == null)
                 continue;
-
-            // Legacy SettledAccountEntryAsync: rows sharing InstrumentNo (e.g. bill + tax) settle together.
-            var rozBatch = new List<RoznamchaEntry> { entry };
-            if (!string.IsNullOrWhiteSpace(entry.InstrumentNo))
-            {
-                rozBatch = entries
-                    .Where(x => !settledEntryIds.Contains(x.Id)
-                        && string.Equals(x.InstrumentNo, entry.InstrumentNo, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-            }
 
             // The active legacy ShowPayment flow always moves a successfully bank-matched
             // payment to Settled (20). IsManual belongs to the bank statement audit flag;
@@ -567,9 +457,13 @@ public sealed class RoznamchaService(
             var nextStatusId = settledStatusId;
             var bankRef = bankMatch.ReferenceNumber ?? bankMatch.BankRef ?? bankMatch.TransactionReferenceNumber;
             bankMatch.IsSettled = true;
+            bankMatch.IsMatched = true;
             bankMatch.IsManual = entry.IsManual;
-            bankMatch.MatchedRoznamchaEntryId = entry.Id;
-            bankMatch.Remarks = entry.Ref;
+            bankMatch.MatchedRoznamchaEntryId ??= rozBatch[0].Id;
+            bankMatch.Remarks = Clean(string.Join(", ", new[] { bankMatch.Remarks }
+                .Concat(rozBatch.Select(x => x.Ref ?? $"Entry #{x.Id}"))
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Distinct(StringComparer.OrdinalIgnoreCase)), 2000);
             bankMatch.UpdatedByUserId = current.UserId;
             bankMatch.UpdatedOnUtc = DateTime.UtcNow;
 
@@ -577,6 +471,8 @@ public sealed class RoznamchaService(
             {
                 roz.BankLtRef = bankRef;
                 roz.IsSettled = true;
+                roz.IsApproved = true;
+                roz.IsLocked = true;
                 roz.EnterStatusId = nextStatusId;
                 roz.UpdatedByUserId = current.UserId;
                 roz.UpdatedOnUtc = DateTime.UtcNow;
@@ -627,10 +523,11 @@ public sealed class RoznamchaService(
         if (string.IsNullOrWhiteSpace(reason))
             throw new InvalidOperationException("A reversal reason is required.");
 
-        var approvedStatusId = await RoznamchaStatusCatalog.Query(db, "Payment")
+        var processName = roznamchaTypeId == 2 ? "Receipt" : "Payment";
+        var approvedStatusId = await RoznamchaStatusCatalog.Query(db, processName)
             .Where(x => x.Code == "APPROVED" || x.Code == "APPROVE")
             .Select(x => (int?)x.Id)
-            .FirstOrDefaultAsync(ct) ?? 18;
+            .FirstOrDefaultAsync(ct) ?? (roznamchaTypeId == 2 ? 18 : 18);
 
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var entries = await db.RoznamchaEntries
@@ -639,12 +536,13 @@ public sealed class RoznamchaService(
 
         if (entries.Count != ids.Count)
             throw new InvalidOperationException("One or more selected payments were not found.");
-        var notSettled = entries.FirstOrDefault(x => !x.IsSettled || string.IsNullOrWhiteSpace(x.BankLtRef));
-        if (notSettled != null)
-            throw new InvalidOperationException($"{notSettled.Ref ?? $"Entry #{notSettled.Id}"} is not bank-settled and cannot be reversed.");
 
         foreach (var entry in entries)
         {
+            if (!await HasActiveSettlementAsync(entry, ct))
+                throw new InvalidOperationException(
+                    $"{entry.Ref ?? $"Entry #{entry.Id}"} is not bank-settled and cannot be reversed.");
+
             var bankRows = await db.BankStatements
                 .Where(x => x.MatchedRoznamchaEntryId == entry.Id)
                 .ToListAsync(ct);
@@ -665,10 +563,16 @@ public sealed class RoznamchaService(
             foreach (var bankRow in bankRows)
             {
                 bankRow.IsSettled = false;
+                bankRow.IsMatched = false;
                 bankRow.IsManual = false;
                 bankRow.MatchedRoznamchaEntryId = null;
-                if (string.Equals(bankRow.Remarks?.Trim(), entry.Ref?.Trim(), StringComparison.OrdinalIgnoreCase))
+                var rozRef = entry.Ref?.Trim();
+                if (!string.IsNullOrWhiteSpace(rozRef)
+                    && string.Equals(bankRow.Remarks?.Trim(), rozRef, StringComparison.OrdinalIgnoreCase))
                     bankRow.Remarks = null;
+                if (!string.IsNullOrWhiteSpace(rozRef)
+                    && string.Equals(bankRow.AccountNumber?.Trim(), rozRef, StringComparison.OrdinalIgnoreCase))
+                    bankRow.AccountNumber = null;
                 bankRow.UpdatedByUserId = current.UserId;
                 bankRow.UpdatedOnUtc = DateTime.UtcNow;
             }
@@ -676,7 +580,7 @@ public sealed class RoznamchaService(
             entry.BankLtRef = null;
             entry.IsSettled = false;
             entry.IsApproved = true;
-            entry.IsLocked = true;
+            entry.IsLocked = false;
             entry.EnterStatusId = approvedStatusId;
             entry.UpdatedByUserId = current.UserId;
             entry.UpdatedOnUtc = DateTime.UtcNow;
@@ -709,6 +613,12 @@ public sealed class RoznamchaService(
         static bool IsApprovedStatus(RoznamchaEntry row, int? approvedId) =>
             row.IsApproved || (approvedId.HasValue && row.EnterStatusId == approvedId);
 
+        var isReceipt = roznamchaTypeId == 2;
+        int? billingCategoryId = null;
+        if (isReceipt)
+            billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(
+                db, current.TenantId, ct);
+
         if (entryIds is { Count: > 0 })
         {
             var selected = await db.RoznamchaEntries.AsNoTracking()
@@ -716,6 +626,20 @@ public sealed class RoznamchaService(
                 .ToListAsync(ct);
             if (selected.Count == 0)
                 return "Selected row(s) were not found for this payment/receipt type.";
+
+            if (billingCategoryId.HasValue)
+            {
+                var billingSelected = await BillingCategoryResolver.ApplyBillingCategoryFilter(
+                        db.RoznamchaEntries.AsNoTracking()
+                            .Where(x => entryIds.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == roznamchaTypeId),
+                        db,
+                        current.TenantId,
+                        billingCategoryId.Value)
+                    .Select(x => x.Id)
+                    .ToListAsync(ct);
+                if (billingSelected.Count > 0)
+                    return "Billing receipt(s) are bank-settled from Billing → Roz Excel (legacy). Use that screen; Accounts Receipt Settle does not apply to billing category.";
+            }
 
             var alreadyLinked = selected.Where(x => x.IsSettled || !string.IsNullOrWhiteSpace(x.BankLtRef)).ToList();
             if (alreadyLinked.Count == selected.Count)
@@ -727,7 +651,7 @@ public sealed class RoznamchaService(
             }
 
             var statementAccountIds = await db.AccountsChartAccounts.AsNoTracking()
-                .Where(x => x.IsStatement && x.BankAccountNumber != null && x.BankAccountNumber != "")
+                .Where(x => x.IsStatement)
                 .Select(x => x.Id)
                 .ToListAsync(ct);
             var nonBank = selected.Where(x =>
@@ -752,69 +676,140 @@ public sealed class RoznamchaService(
             if (inRange == 0)
                 return $"No payments/receipts fall in the date range {dateFrom:yyyy-MM-dd} to {dateTo:yyyy-MM-dd}. Widen the From/To dates and click the green Filter icon first.";
 
-            var approvedUnlinked = await db.RoznamchaEntries.AsNoTracking()
-                .CountAsync(x => !x.IsDeleted && x.RoznamchaTypeId == roznamchaTypeId
+            var approvedUnlinkedQuery = db.RoznamchaEntries.AsNoTracking()
+                .Where(x => !x.IsDeleted && x.RoznamchaTypeId == roznamchaTypeId
                     && x.TransDate >= dateFrom && x.TransDate <= dateTo
                     && (x.BankLtRef == null || x.BankLtRef == "")
                     && ((x.FromAccountId.HasValue && db.AccountsChartAccounts.Any(a =>
-                            a.Id == x.FromAccountId.Value && a.IsStatement && a.BankAccountNumber != null && a.BankAccountNumber != ""))
+                            a.Id == x.FromAccountId.Value && a.IsStatement))
                         || (x.ToAccountId.HasValue && db.AccountsChartAccounts.Any(a =>
-                            a.Id == x.ToAccountId.Value && a.IsStatement && a.BankAccountNumber != null && a.BankAccountNumber != "")))
-                    && (x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId)), ct);
+                            a.Id == x.ToAccountId.Value && a.IsStatement)))
+                    && (x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId)));
+            if (billingCategoryId.HasValue)
+            {
+                approvedUnlinkedQuery = BillingCategoryResolver.ExcludeBillingCategoryFilter(
+                    approvedUnlinkedQuery, db, current.TenantId, billingCategoryId.Value);
+            }
+
+            var approvedUnlinked = await approvedUnlinkedQuery.CountAsync(ct);
             if (approvedUnlinked == 0)
+            {
+                if (billingCategoryId.HasValue && isReceipt)
+                {
+                    var billingWaiting = await BillingCategoryResolver.ApplyBillingCategoryFilter(
+                            db.RoznamchaEntries.AsNoTracking()
+                                .Where(x => !x.IsDeleted && x.RoznamchaTypeId == roznamchaTypeId
+                                    && x.TransDate >= dateFrom && x.TransDate <= dateTo
+                                    && !x.IsSettled
+                                    && (x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId))),
+                            db,
+                            current.TenantId,
+                            billingCategoryId.Value)
+                        .CountAsync(ct);
+                    if (billingWaiting > 0)
+                        return "Approved billing receipts in this date range must be settled from Billing → Roz Excel, not Accounts Receipt Settle.";
+                }
+
                 return "No Approved, unlinked bank entries exist in the filtered date range. Cash/non-statement entries are not settled; other rows must first be Processed to Approved.";
+            }
         }
 
         return "No approved payments/receipts are waiting for bank settlement (already linked or not approved).";
     }
 
+    private static bool UsesReceiptCredit(RoznamchaEntry entry, int chartAccountId, bool isReceipt) =>
+        isReceipt && !(entry.FromAccountId == chartAccountId && entry.TransTypeId == 8);
+
     private async Task<BankStatement?> FindBankStatementMatchAsync(
         RoznamchaEntry entry,
+        IReadOnlyList<RoznamchaEntry> rozBatch,
         int chartAccountId,
         bool isReceipt,
-        DateOnly dateFrom,
-        DateOnly dateTo,
         CancellationToken ct)
     {
         // Receipt on the "from" bank account for an internal transfer is an outflow (bank debit), legacy ledger style.
-        var matchAsPaymentDebit = isReceipt
-            && entry.FromAccountId == chartAccountId
-            && entry.TransTypeId == 8;
-        var useReceiptCredit = isReceipt && !matchAsPaymentDebit;
+        var useReceiptCredit = UsesReceiptCredit(entry, chartAccountId, isReceipt);
 
         var baseQuery = db.BankStatements.Where(x =>
             x.ChartAccountId == chartAccountId && !x.IsSettled);
 
         if (!string.IsNullOrWhiteSpace(entry.InstrumentNo))
         {
+            var instrumentNo = entry.InstrumentNo.Trim();
             var byInstrument = await baseQuery
-                .Where(x => x.InstrumentNo == entry.InstrumentNo)
+                .Where(x => x.InstrumentNo != null && x.InstrumentNo.Trim() == instrumentNo)
+                .OrderBy(x => x.Id)
                 .ToListAsync(ct);
-            var match = PickAmountMatch(byInstrument, entry, useReceiptCredit);
+
+            // Instrument number is the primary reconciliation key in legacy
+            // Payment/Receipt Roznamcha. Amount is used only to disambiguate
+            // duplicate statement lines carrying the same instrument number.
+            var match = PickAmountMatch(byInstrument, rozBatch, useReceiptCredit);
             if (match != null)
                 return match;
 
-            if (byInstrument.Count > 0)
+            // Preserve the legacy instrument-primary behavior for a single row.
+            // A multi-row bill is stricter: its aggregate must equal one bank
+            // line, otherwise unrelated rows sharing a reused instrument could
+            // be incorrectly settled together.
+            if (byInstrument.Count > 0 && rozBatch.Count == 1)
                 return byInstrument[0];
+            if (byInstrument.Count > 0)
+                return null;
+
+            // Recovery for data settled by an older build: that build could
+            // link the statement to only the first bill row. If the already
+            // linked row plus the remaining approved rows now equals the one
+            // bank line, reuse that statement and settle only the companions.
+            // This is deliberately aggregate-exact; a settled bank row is
+            // never reopened merely because its instrument number matches.
+            var settledByInstrument = await db.BankStatements
+                .Where(x => x.ChartAccountId == chartAccountId
+                    && x.IsSettled
+                    && x.InstrumentNo != null
+                    && x.InstrumentNo.Trim() == instrumentNo)
+                .OrderBy(x => x.Id)
+                .ToListAsync(ct);
+            foreach (var settledBank in settledByInstrument)
+            {
+                var bankReference = settledBank.ReferenceNumber
+                    ?? settledBank.BankRef
+                    ?? settledBank.TransactionReferenceNumber;
+                var alreadyLinked = await db.RoznamchaEntries
+                    .Where(x => !x.IsDeleted
+                        && x.IsSettled
+                        && x.InstrumentNo != null
+                        && x.InstrumentNo.Trim() == instrumentNo
+                        && (x.FromAccountId == chartAccountId || x.ToAccountId == chartAccountId)
+                        && ((settledBank.MatchedRoznamchaEntryId.HasValue
+                                && x.Id == settledBank.MatchedRoznamchaEntryId.Value)
+                            || (bankReference != null && x.BankLtRef == bankReference)))
+                    .ToListAsync(ct);
+                var completeBatch = alreadyLinked
+                    .Concat(rozBatch)
+                    .GroupBy(x => x.Id)
+                    .Select(group => group.First())
+                    .ToList();
+                if (PickAmountMatch(new[] { settledBank }, completeBatch, useReceiptCredit) != null)
+                    return settledBank;
+            }
         }
 
+        // Without an instrument match, both amount and date must match. Accept
+        // either the bank posting date or value date because statement formats
+        // do not consistently populate the same date column.
+        var transactionDates = rozBatch.Select(x => x.TransDate).Distinct().ToList();
         var byTransDate = await baseQuery
-            .Where(x => x.PostingDate == entry.TransDate)
+            .Where(x => (x.PostingDate.HasValue && transactionDates.Contains(x.PostingDate.Value)) ||
+                        (x.ValueDate.HasValue && transactionDates.Contains(x.ValueDate.Value)))
+            .OrderBy(x => x.Id)
             .ToListAsync(ct);
-        var onDate = PickAmountMatch(byTransDate, entry, useReceiptCredit);
-        if (onDate != null)
-            return onDate;
-
-        // Legacy loads statement lines in the filter date range, then matches amount (not only exact TransDate).
-        var inRange = await baseQuery
-            .Where(x => x.PostingDate >= dateFrom && x.PostingDate <= dateTo)
-            .ToListAsync(ct);
-        return PickAmountMatch(inRange, entry, useReceiptCredit);
+        return PickAmountMatch(byTransDate, rozBatch, useReceiptCredit);
     }
 
     private static BankStatement? PickAmountMatch(
         IReadOnlyList<BankStatement> candidates,
-        RoznamchaEntry entry,
+        IReadOnlyList<RoznamchaEntry> rozBatch,
         bool isReceipt)
     {
         if (candidates.Count == 0)
@@ -823,8 +818,8 @@ public sealed class RoznamchaService(
         static bool AmountEq(decimal? a, decimal b) =>
             a.HasValue && Math.Abs(a.Value - b) < 0.01m;
 
-        var localAmount = Math.Abs(entry.Amount ?? 0m);
-        var usdAmount = Math.Abs(entry.UsdAmount ?? 0m);
+        var localAmount = Math.Abs(rozBatch.Sum(entry => entry.Amount ?? 0m));
+        var usdAmount = Math.Abs(rozBatch.Sum(entry => entry.UsdAmount ?? 0m));
 
         foreach (var row in candidates)
         {
@@ -851,7 +846,11 @@ public sealed class RoznamchaService(
     {
         var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Transaction was not found.");
-        var stored = await files.SaveAccountsFileAsync(current.TenantId, file, ct);
+        var stored = await files.SaveAccountsFileAsync(
+            current.TenantId,
+            file,
+            AccountsLegacyWwwrootFolder.Photos,
+            ct);
         var row = new AccountsEntryDocument
         {
             TenantId = current.TenantId,
@@ -991,11 +990,85 @@ public sealed class RoznamchaService(
             .ThenBy(x => x.Id)
             .ToListAsync(ct);
 
-        return rows.Select(x =>
+        // Excel migration added synthetic "Imported" rows; legacy audit logs (LegacyLogId) are the source of truth.
+        if (rows.Any(x => x.LegacyLogId.HasValue))
+        {
+            rows = rows
+                .Where(x => !x.Action.Equals("Imported", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        // Older new-software builds wrote StatusUpdated and Approved a few milliseconds apart
+        // for one approval click. Old LTAccount records one transition, so suppress only that
+        // known duplicate presentation pair without deleting audit data.
+        var displayRows = rows.Where((row, index) =>
+        {
+            if (!row.Action.Equals("StatusUpdated", StringComparison.OrdinalIgnoreCase)
+                || index + 1 >= rows.Count)
+                return true;
+            var next = rows[index + 1];
+            return !next.Action.Equals("Approved", StringComparison.OrdinalIgnoreCase)
+                || next.ProcessedOnUtc - row.ProcessedOnUtc > TimeSpan.FromSeconds(10)
+                || !string.Equals(next.ProcessedByUserId, row.ProcessedByUserId, StringComparison.OrdinalIgnoreCase);
+        }).ToList();
+
+        var actorIds = displayRows.Select(x => x.ProcessedByUserId)
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var actorLabels = actorIds.Count == 0
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : (await db.Users.AsNoTracking()
+                .Where(user => actorIds.Contains(user.Id))
+                .Select(user => new { user.Id, user.UserName, user.Email })
+                .ToListAsync(ct))
+                .ToDictionary(
+                    user => user.Id,
+                    user => user.UserName ?? user.Email ?? "Unknown user",
+                    StringComparer.OrdinalIgnoreCase);
+        if (actorIds.Count > 0)
+        {
+            var staffActors = await db.Persons.AsNoTracking()
+                .Where(person => actorIds.Contains(person.IdentityUserId))
+                .Select(person => new
+                {
+                    person.IdentityUserId,
+                    LoginId = person.Staff != null ? person.Staff.LoginId : person.LastLoginId
+                })
+                .ToListAsync(ct);
+            foreach (var actor in staffActors)
+                if (!string.IsNullOrWhiteSpace(actor.LoginId))
+                    actorLabels[actor.IdentityUserId] = actor.LoginId.Trim();
+        }
+
+        RoznamchaStatusCatalog.Lookup? StatusForAction(string action, int index)
+        {
+            var normalized = action.Trim().ToUpperInvariant();
+            if (normalized.StartsWith("STATUS:", StringComparison.Ordinal))
+                normalized = normalized["STATUS:".Length..].Trim();
+            else if (normalized == "STATUSUPDATED") return null;
+            else if (normalized is "CREATED" or "ENTERED") normalized = "ENTERED";
+            else if (normalized is "APPROVED" or "APPROVE") normalized = "APPROVED";
+            else if (normalized.StartsWith("SETTLED", StringComparison.Ordinal)) normalized = "SETTLED";
+            else if (normalized is "SETTLEMENTREVERSED" or "UNSETTLED") normalized = "APPROVED";
+
+            return statuses.FirstOrDefault(candidate =>
+                candidate.Code.Equals(normalized, StringComparison.OrdinalIgnoreCase)
+                || candidate.Name.Equals(normalized, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return displayRows.Select((x, index) =>
         {
             var status = x.StatusId.HasValue && statusById.TryGetValue(x.StatusId.Value, out var found)
                 ? found
-                : null;
+                : StatusForAction(x.Action, index);
+            var rawActor = x.ProcessedByUserId ?? x.LegacyUpdatedByUserId;
+            var actorLabel = !string.IsNullOrWhiteSpace(x.ProcessedByUserId)
+                && actorLabels.TryGetValue(x.ProcessedByUserId, out var resolvedActor)
+                    ? resolvedActor
+                    : rawActor;
+            if (Guid.TryParse(actorLabel, out _)) actorLabel = "Unknown user";
             return new RoznamchaProcessLogDto
             {
                 // Imported LTAccount logs retain their original visible Id. The canonical
@@ -1010,7 +1083,7 @@ public sealed class RoznamchaService(
                 StatusColorCode = status?.ColorCode,
                 StatusFontColor = status?.FontColor,
                 RemindDate = x.RemindDate,
-                UpdatedBy = x.ProcessedByUserId ?? x.LegacyUpdatedByUserId,
+                UpdatedBy = actorLabel,
                 ProcessedByUserId = x.ProcessedByUserId,
                 ProcessedOnUtc = x.ProcessedOnUtc
             };
@@ -1226,8 +1299,8 @@ public sealed class RoznamchaService(
             TenantId = row.TenantId,
             SNo = await db.RoznamchaEntries.CountAsync(ct) + 1,
             Ref = entryTypeId == 1
-                ? await references.ReceiptReferenceAsync(current.TenantId, ct)
-                : await references.PaymentReferenceAsync(current.TenantId, ct),
+                ? await references.AllocateReceiptReferenceAsync(current.TenantId, ct)
+                : await references.AllocatePaymentReferenceAsync(current.TenantId, ct),
             CreatedByUserId = current.UserId,
             CreatedOnUtc = DateTime.UtcNow
         };
@@ -1349,6 +1422,9 @@ public sealed class RoznamchaService(
         row.IsLedger = request.IsLedger;
         row.IsManual = request.IsManual;
         row.ProjectId = request.ProjectId;
+        row.ProductId = request.ProductId;
+        row.LotNumber = Clean(request.LotNumber, 50);
+        row.StockReceiptId = request.StockReceiptId;
     }
 
     private IQueryable<RoznamchaEntryDto> EntryQuery() =>
@@ -1381,6 +1457,8 @@ public sealed class RoznamchaService(
             TaxRate = entry.TaxRate,
             EntryStatusId = entry.EnterStatusId,
             ProjectId = entry.ProjectId,
+            LotNumber = entry.LotNumber,
+            StockReceiptId = entry.StockReceiptId,
             Amount = entry.Amount ?? 0,
             UsdAmount = entry.UsdAmount ?? 0,
             GrossAmount = (entry.Amount ?? 0) + (entry.UsdAmount ?? 0) + (entry.TaxAmt ?? 0),
@@ -1414,13 +1492,19 @@ public sealed class RoznamchaService(
             IsShownHidden = !entry.IsShow,
             IsDeleted = entry.IsDeleted,
             IsLocked = entry.IsLocked,
-            ProductId = db.SaleRoznamchaStockReceipts
-                .Where(purchase => purchase.RoznamchaEntryId == entry.Id)
-                .Select(purchase => (long?)purchase.ProductId)
-                .FirstOrDefault()
+            ProductId = entry.ProductId
+                ?? db.SaleRoznamchaStockReceipts
+                    .Where(purchase => purchase.RoznamchaEntryId == entry.Id)
+                    .Select(purchase => (long?)purchase.ProductId)
+                    .FirstOrDefault()
+                ?? db.SaleRoznamchaStockReceipts
+                    .Where(purchase => purchase.Id == entry.StockReceiptId)
+                    .Select(purchase => (long?)purchase.ProductId)
+                    .FirstOrDefault()
         };
 
-    private async Task AddProcessLogAsync(long id, string action, string? notes, CancellationToken ct)
+    private async Task AddProcessLogAsync(
+        long id, string action, string? notes, CancellationToken ct, int? statusId = null)
     {
         db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
         {
@@ -1428,6 +1512,7 @@ public sealed class RoznamchaService(
             RoznamchaEntryId = id,
             Action = action,
             Notes = Clean(notes, 2000),
+            StatusId = statusId,
             ProcessedByUserId = current.UserId
         });
         await db.SaveChangesAsync(ct);
@@ -1448,6 +1533,349 @@ public sealed class RoznamchaService(
         ContentType = row.ContentType, FileSizeBytes = row.FileSizeBytes, UploadedOnUtc = row.UploadedOnUtc,
         DocumentReference = row.DocumentReference, Remarks = row.Remarks
     };
+
+    private static bool IsEMarketingProjectName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+        var normalized = new string(name.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+        return normalized is "emarketing" or "lwonders" or "lalwonders";
+    }
+
+    private async Task<bool> IsEMarketingProjectAsync(int? projectId, CancellationToken ct)
+    {
+        if (!projectId.HasValue)
+            return false;
+        var name = await db.AccountsProjects.AsNoTracking()
+            .Where(x => x.Id == projectId.Value)
+            .Select(x => x.Name)
+            .FirstOrDefaultAsync(ct);
+        return IsEMarketingProjectName(name);
+    }
+
+    private async Task<bool> ShouldDeferInventoryPostingAsync(int entryTypeId, SaveRoznamchaEntryRequest request, CancellationToken ct) =>
+        entryTypeId == 1 && await IsEMarketingProjectAsync(request.ProjectId, ct);
+
+    private async Task ApplyEMarketingRozMetadataAsync(
+        int entryTypeId,
+        RoznamchaEntry row,
+        SaveRoznamchaEntryRequest request,
+        CancellationToken ct)
+    {
+        // Receipt Roznamcha is an independent accounting flow.  Inventory lots
+        // are linked only from Payment Roznamcha purchases.
+        if (entryTypeId != 1)
+        {
+            row.ProductId = null;
+            row.StockReceiptId = null;
+            row.LotNumber = null;
+            return;
+        }
+
+        if (!await IsEMarketingProjectAsync(request.ProjectId, ct))
+            return;
+
+        if (request.StockReceiptId is long stockId && stockId > 0)
+        {
+            var receipt = await db.SaleRoznamchaStockReceipts.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == stockId && x.TenantId == current.TenantId, ct)
+                ?? throw new InvalidOperationException("Selected inventory lot was not found.");
+            if (request.ProductId.HasValue && request.ProductId.Value != receipt.ProductId)
+                throw new InvalidOperationException("Selected lot does not belong to this product.");
+            row.StockReceiptId = receipt.Id;
+            row.ProductId = receipt.ProductId;
+            row.LotNumber = !string.IsNullOrWhiteSpace(receipt.LotNumber)
+                ? receipt.LotNumber
+                : receipt.Reference;
+            return;
+        }
+
+        row.StockReceiptId = null;
+        var proposed = Clean(request.LotNumber, 50);
+        if (!string.IsNullOrWhiteSpace(proposed) && await IsInventoryLotNumberTakenAsync(proposed, null, ct))
+            proposed = null;
+        // A new E-Marketing purchase does not know its platform/category/product
+        // until the inventory completion form.  Keep it blank here instead of
+        // persisting an account-derived placeholder; the inventory service writes
+        // the authoritative product-aware lot in the same stock-posting transaction.
+        row.LotNumber = proposed;
+        await ApplyInventoryPurchaseLinesAsync(row, request, ct);
+    }
+
+    private async Task ApplyInventoryPurchaseLinesAsync(
+        RoznamchaEntry row,
+        SaveRoznamchaEntryRequest request,
+        CancellationToken ct)
+    {
+        if (request.StockReceiptId is > 0)
+        {
+            row.InventoryPurchaseLinesJson = null;
+            return;
+        }
+
+        var requested = request.InventoryPurchaseLines?
+            .Where(line => line.ChartAccountId > 0)
+            .ToList();
+        if (requested == null || requested.Count == 0)
+        {
+            if (request.ToAccountId <= 0)
+            {
+                row.InventoryPurchaseLinesJson = null;
+                return;
+            }
+
+            requested =
+            [
+                new PaymentRozInventoryPurchaseLineRequest
+                {
+                    ChartAccountId = request.ToAccountId,
+                    Quantity = request.Quantity > 0 ? request.Quantity : 1,
+                },
+            ];
+        }
+
+        var ids = requested.Select(line => line.ChartAccountId).Distinct().ToArray();
+        var accounts = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(account => account.TenantId == current.TenantId && ids.Contains(account.Id))
+            .Select(account => new
+            {
+                account.Id,
+                account.AccountName,
+                account.AccountNumber,
+                account.AccountCode,
+            })
+            .ToDictionaryAsync(account => account.Id, ct);
+
+        var states = new List<PaymentRozInventoryPurchaseLineState>();
+        foreach (var line in requested)
+        {
+            if (!accounts.TryGetValue(line.ChartAccountId, out var account))
+                throw new InvalidOperationException($"Chart account {line.ChartAccountId} was not found.");
+            states.Add(new PaymentRozInventoryPurchaseLineState
+            {
+                ChartAccountId = line.ChartAccountId,
+                ProductName = account.AccountName,
+                ProductCode = account.AccountNumber ?? account.AccountCode,
+                Quantity = line.Quantity > 0 ? line.Quantity : 1,
+            });
+        }
+
+        row.InventoryPurchaseLinesJson = PaymentRozInventoryPurchaseLines.Serialize(states);
+    }
+
+    private async Task<bool> IsInventoryLotNumberTakenAsync(string lotNumber, long? ignoreEntryId, CancellationToken ct)
+    {
+        var onReceipt = await db.SaleRoznamchaStockReceipts.AsNoTracking()
+            .AnyAsync(x => x.TenantId == current.TenantId && x.LotNumber == lotNumber, ct);
+        if (onReceipt)
+            return true;
+        return await db.RoznamchaEntries.AsNoTracking()
+            .AnyAsync(x =>
+                x.TenantId == current.TenantId
+                && !x.IsDeleted
+                && x.LotNumber == lotNumber
+                && (!ignoreEntryId.HasValue || x.Id != ignoreEntryId.Value),
+                ct);
+    }
+
+    private static string SanitizeInventoryLotPrefix(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "LOT";
+        var cleaned = new string(raw.Trim().ToUpperInvariant()
+            .Select(ch => ch is '/' or '\\' or ' ' ? '-' : ch)
+            .Where(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_')
+            .ToArray())
+            .Trim('-');
+        while (cleaned.Contains("--", StringComparison.Ordinal))
+            cleaned = cleaned.Replace("--", "-", StringComparison.Ordinal);
+        if (cleaned.Length == 0)
+            return "LOT";
+        return cleaned.Length > 24 ? cleaned[..24] : cleaned;
+    }
+
+    private async Task<string> GenerateInventoryLotNumberAsync(int? toAccountId, long? productId, CancellationToken ct)
+    {
+        string prefix = "LOT";
+        if (toAccountId.GetValueOrDefault() > 0)
+        {
+            var accountId = toAccountId!.Value;
+            var account = await db.AccountsChartAccounts.AsNoTracking()
+                .Where(x => x.Id == accountId && x.TenantId == current.TenantId)
+                .Select(x => new { x.AccountCode, x.AccountNumber })
+                .FirstOrDefaultAsync(ct);
+            prefix = SanitizeInventoryLotPrefix(account?.AccountCode ?? account?.AccountNumber);
+        }
+        else if (productId.GetValueOrDefault() > 0)
+        {
+            var code = await db.SaleRoznamchaProducts.AsNoTracking()
+                .Where(x => x.Id == productId!.Value && x.TenantId == current.TenantId)
+                .Select(x => x.ProductCode)
+                .FirstOrDefaultAsync(ct);
+            prefix = SanitizeInventoryLotPrefix(code);
+        }
+
+        var today = BusinessClock.Today(BusinessClock.DefaultTimeZoneId);
+        var dateToken = today.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var lotPrefix = $"{prefix}-{dateToken}-";
+
+        var taken = await db.SaleRoznamchaStockReceipts.AsNoTracking()
+            .Where(x => x.TenantId == current.TenantId && x.LotNumber != null && x.LotNumber.StartsWith(lotPrefix))
+            .Select(x => x.LotNumber!)
+            .ToListAsync(ct);
+        var entryLots = await db.RoznamchaEntries.AsNoTracking()
+            .Where(x => x.TenantId == current.TenantId && !x.IsDeleted && x.LotNumber != null && x.LotNumber.StartsWith(lotPrefix))
+            .Select(x => x.LotNumber!)
+            .ToListAsync(ct);
+        var used = new HashSet<string>(taken.Concat(entryLots), StringComparer.OrdinalIgnoreCase);
+
+        for (var sequence = 1; sequence < 10_000; sequence++)
+        {
+            var candidate = $"{lotPrefix}{sequence:D4}";
+            if (!used.Contains(candidate))
+                return candidate;
+        }
+
+        throw new InvalidOperationException("Could not allocate a unique inventory lot number for today.");
+    }
+
+    private async Task EnrichEntryDtoAsync(RoznamchaEntryDto row, CancellationToken ct)
+    {
+        if (!await IsEMarketingProjectAsync(row.ProjectId, ct))
+            return;
+
+        if (row.EntryTypeId == 1)
+        {
+            if (row.StockReceiptId.HasValue)
+            {
+                row.RequiresInventoryCompletion = false;
+                return;
+            }
+
+            var qtyRow = await db.RoznamchaEntries.AsNoTracking()
+                .Where(entry => entry.Id == row.Id)
+                .Select(entry => new { entry.Qty, entry.ToAccountId })
+                .FirstOrDefaultAsync(ct);
+            var purchaseQty = qtyRow?.Qty ?? 0;
+            if (purchaseQty > 0 && qtyRow?.ToAccountId is > 0)
+            {
+                var assigned = await db.SaleRoznamchaInventoryPlatformBatches.AsNoTracking()
+                    .Where(batch => batch.TenantId == current.TenantId && batch.RoznamchaEntryId == row.Id)
+                    .SumAsync(batch => batch.TotalQuantity, ct);
+                row.RequiresInventoryCompletion = assigned < purchaseQty;
+                return;
+            }
+
+            var hasReceipt = await db.SaleRoznamchaStockReceipts.AsNoTracking()
+                .AnyAsync(x => x.RoznamchaEntryId == row.Id, ct);
+            row.RequiresInventoryCompletion = !hasReceipt;
+            return;
+        }
+
+    }
+
+    public async Task<IReadOnlyList<PaymentRozInventoryLotDto>> ListPaymentInventoryLotsAsync(
+        long? productId,
+        int? toAccountId,
+        int? fromAccountId,
+        bool availableOnly,
+        CancellationToken ct = default)
+    {
+        var query = db.SaleRoznamchaStockReceipts.AsNoTracking()
+            .Where(x => x.TenantId == current.TenantId);
+        if (availableOnly)
+            query = query.Where(x => x.RemainingQuantity > 0);
+        if (productId.GetValueOrDefault() > 0)
+            query = query.Where(x => x.ProductId == productId!.Value);
+        if (toAccountId.GetValueOrDefault() > 0)
+        {
+            var acctId = toAccountId!.Value;
+            query = query.Where(x =>
+                x.ToAccountId == acctId
+                || db.RoznamchaEntries.Any(e =>
+                    e.Id == x.RoznamchaEntryId
+                    && e.TenantId == x.TenantId
+                    && e.ToAccountId == acctId));
+        }
+        if (fromAccountId.GetValueOrDefault() > 0)
+        {
+            var acctId = fromAccountId!.Value;
+            query = query.Where(x =>
+                x.FromAccountId == acctId
+                || x.ToAccountId == acctId
+                || db.RoznamchaEntries.Any(e =>
+                    e.Id == x.RoznamchaEntryId
+                    && e.TenantId == x.TenantId
+                    && (e.FromAccountId == acctId || e.ToAccountId == acctId)));
+        }
+
+        return await query
+            .OrderByDescending(x => x.PurchasedDate)
+            .ThenByDescending(x => x.Id)
+            .Select(x => new PaymentRozInventoryLotDto
+            {
+                StockReceiptId = x.Id,
+                ProductId = x.ProductId,
+                LotNumber = x.LotNumber ?? x.Reference ?? $"LOT-{x.Id}",
+                ProductCode = x.Product.ProductCode ?? "",
+                ProductName = x.Product.Name,
+                PurchasedQuantity = x.PurchasedQuantity,
+                RemainingQuantity = x.RemainingQuantity,
+                TotalPurchaseCost = x.TotalPurchaseCost,
+                PurchasedDate = x.PurchasedDate,
+            })
+            .Take(500)
+            .ToListAsync(ct);
+    }
+
+    public async Task<string> PreviewNextInventoryLotNumberAsync(
+        long? productId,
+        int? toAccountId,
+        int? departmentAccountId,
+        DateOnly? purchasedDate,
+        CancellationToken ct = default)
+    {
+        var purchaseDate = purchasedDate ?? BusinessClock.Today(BusinessClock.DefaultTimeZoneId);
+
+        if (toAccountId.GetValueOrDefault() > 0)
+        {
+            return await saleRoznamchaInventory.PreviewLotNumberForChartAccountAsync(
+                toAccountId!.Value,
+                departmentAccountId,
+                purchaseDate,
+                ct);
+        }
+
+        if (productId.GetValueOrDefault() > 0)
+        {
+            var catalog = await (
+                from product in db.SaleRoznamchaProducts.AsNoTracking()
+                join category in db.SaleRoznamchaProductCategories.AsNoTracking()
+                    on product.ProductCategoryId equals category.Id
+                where product.TenantId == current.TenantId
+                      && product.Id == productId!.Value
+                      && !product.IsDeleted
+                      && product.IsActive
+                select new
+                {
+                    ProductId = product.Id,
+                    category.PlatformId,
+                    ProductCategoryId = category.Id,
+                })
+                .FirstOrDefaultAsync(ct);
+            if (catalog != null)
+            {
+                return await saleRoznamchaInventory.PreviewLotNumberAsync(
+                    catalog.ProductId,
+                    catalog.PlatformId,
+                    catalog.ProductCategoryId,
+                    purchaseDate,
+                    ct);
+            }
+        }
+
+        return await GenerateInventoryLotNumberAsync(toAccountId, productId, ct);
+    }
 
     private async Task ApplyInventoryPurchaseFromPaymentAsync(
         int entryTypeId,
@@ -1472,7 +1900,7 @@ public sealed class RoznamchaService(
         {
             await SpListQuery.ExecAsync<SaleRoznamchaCreatedId>(
                 db,
-                "EXEC dbo.usp_SaleRoznamcha_InventoryStockAdd @TenantId, @ProductId, @Reference, @Quantity, @UnitCost, @TotalPurchaseCost, @UsdAmount, @ExchangeRate, @CurrencyId, @FromAccountId, @ToAccountId, @PurchasedDate, @Description, @UserId, @RoznamchaEntryId",
+                "EXEC dbo.usp_SaleRoznamcha_InventoryStockAdd @TenantId, @ProductId, @Reference, @Quantity, @UnitCost, @TotalPurchaseCost, @UsdAmount, @ExchangeRate, @CurrencyId, @FromAccountId, @ToAccountId, @PurchasedDate, @Description, @UserId, @RoznamchaEntryId, @LotNumber",
                 ct,
                 SpListQuery.TenantId(current.TenantId),
                 SpListQuery.BigInt("@ProductId", request.ProductId.Value),
@@ -1488,7 +1916,8 @@ public sealed class RoznamchaService(
                 SpListQuery.Date("@PurchasedDate", request.TransactionDate),
                 SpListQuery.NVarChar("@Description", request.Description?.Trim()),
                 SpListQuery.NVarChar("@UserId", current.UserId),
-                SpListQuery.BigIntNullable("@RoznamchaEntryId", entry.Id));
+                SpListQuery.BigIntNullable("@RoznamchaEntryId", entry.Id),
+                SpListQuery.NVarChar("@LotNumber", entry.LotNumber));
             entry.IsLocked = true;
             await db.SaveChangesAsync(ct);
         }
@@ -1561,365 +1990,57 @@ public sealed class RoznamchaService(
         });
     }
 
-    private static AccountsChartAccount? ResolveAccount(
-        IReadOnlyCollection<AccountsChartAccount> accounts,
-        int? accountId,
-        string? name,
-        string? number)
-    {
-        if (accountId is > 0)
-        {
-            var byId = accounts.FirstOrDefault(account => account.Id == accountId.Value);
-            if (byId != null) return byId;
-        }
-
-        var values = new[] { name, number }
-            .Where(x => !string.IsNullOrWhiteSpace(x))
-            .Select(NormalizeMatchText)
-            .Where(x => x.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (values.Length == 0)
-        {
-            if (accountId is > 0)
-                throw new InvalidOperationException($"Account Id {accountId.Value} was not found or is inactive.");
-            return null;
-        }
-
-        var numberValue = NormalizeMatchText(number);
-        if (numberValue.Length > 0)
-        {
-            var numberMatches = accounts.Where(account => new[] { account.AccountNumber, account.AccountCode, account.BankAccountNumber }
-                .Where(x => !string.IsNullOrWhiteSpace(x))
-                .Select(NormalizeMatchText)
-                .Any(candidate => candidate.Equals(numberValue, StringComparison.OrdinalIgnoreCase))).ToList();
-            if (numberMatches.Count == 1) return numberMatches[0];
-            if (numberMatches.Count > 1)
-                throw new InvalidOperationException($"Account number '{number}' matched more than one chart account.");
-        }
-
-        var matches = accounts.Where(account =>
-        {
-            var candidates = new[] { account.AccountName, account.FullName, account.AccountNumber, account.AccountCode, account.BankAccountNumber }
-                .Where(x => !string.IsNullOrWhiteSpace(x))
-                .Select(NormalizeMatchText)
-                .ToArray();
-            return values.Any(value => candidates.Any(candidate =>
-                candidate.Equals(value, StringComparison.OrdinalIgnoreCase)));
-        }).ToList();
-        if (matches.Count == 1) return matches[0];
-        if (matches.Count > 1)
-        {
-            var banks = matches.Where(account => account.IsStatement).ToList();
-            if (banks.Count == 1) return banks[0];
-            throw new InvalidOperationException($"Account '{name ?? number}' matched more than one chart account. Use the account number.");
-        }
-
-        matches = accounts.Where(account => values.Any(value =>
-            {
-                var accountName = NormalizeMatchText(account.AccountName);
-                var fullName = NormalizeMatchText(account.FullName);
-                return value.EndsWith(accountName, StringComparison.OrdinalIgnoreCase) ||
-                       accountName.EndsWith(value, StringComparison.OrdinalIgnoreCase) ||
-                       (fullName.Length > 0 && (value.EndsWith(fullName, StringComparison.OrdinalIgnoreCase) ||
-                                                fullName.EndsWith(value, StringComparison.OrdinalIgnoreCase))) ||
-                       (!string.IsNullOrWhiteSpace(account.AccountNumber) &&
-                        value.StartsWith(NormalizeMatchText(account.AccountNumber), StringComparison.OrdinalIgnoreCase));
-            }))
-            .ToList();
-        if (matches.Count > 1)
-        {
-            var banks = matches.Where(account => account.IsStatement).ToList();
-            if (banks.Count == 1) return banks[0];
-            throw new InvalidOperationException($"Account '{name ?? number}' matched more than one chart account. Use the account number.");
-        }
-        if (matches.Count == 1) return matches[0];
-
-        matches = accounts.Where(account =>
-        {
-            var names = new[] { account.AccountName, account.FullName }
-                .Where(x => !string.IsNullOrWhiteSpace(x))
-                .Select(NormalizeMatchText)
-                .Where(x => x.Length >= 4)
-                .ToArray();
-            return values.Where(value => value.Length >= 4).Any(value => names.Any(accountName =>
-                accountName.Contains(value, StringComparison.OrdinalIgnoreCase) ||
-                value.Contains(accountName, StringComparison.OrdinalIgnoreCase)));
-        }).ToList();
-        if (matches.Count > 1)
-        {
-            var banks = matches.Where(account => account.IsStatement).ToList();
-            if (banks.Count == 1) return banks[0];
-            throw new InvalidOperationException($"Account '{name ?? number}' matched more than one chart account. Use the account number.");
-        }
-        if (matches.Count == 1) return matches[0];
-
-        if (accountId is > 0)
-        {
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(name)
-                ? $"Account Id {accountId.Value} was not found or is inactive."
-                : $"Account Id {accountId.Value} was not found. Bank/account name '{name}' was not matched in the chart of accounts.");
-        }
-        return null;
-    }
-
-    private static SaleRoznamchaProduct? ResolveProduct(
-        IReadOnlyCollection<SaleRoznamchaProduct> products,
-        long? productId,
-        string? productCode,
-        string? productName)
-    {
-        if (productId is > 0)
-            return products.FirstOrDefault(x => x.Id == productId.Value)
-                ?? throw new InvalidOperationException($"Product Id {productId.Value} was not found or is inactive.");
-
-        var code = NormalizeMatchText(productCode);
-        if (code.Length > 0)
-        {
-            var matches = products.Where(x => NormalizeMatchText(x.ProductCode)
-                .Equals(code, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (matches.Count == 1) return matches[0];
-            if (matches.Count > 1)
-                throw new InvalidOperationException($"Product code '{productCode}' matched more than one inventory product.");
-        }
-
-        var name = NormalizeMatchText(productName);
-        if (name.Length == 0) return null;
-        var nameMatches = products.Where(x => NormalizeMatchText(x.Name)
-            .Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (nameMatches.Count == 1) return nameMatches[0];
-        if (nameMatches.Count > 1)
-            throw new InvalidOperationException($"Product name '{productName}' matched more than one inventory product. Use Product Code.");
-        return null;
-    }
-
-    private static bool HasAnyExcelHeader(IReadOnlyDictionary<string, int> headers, params string[] aliases) =>
-        aliases.Any(alias => headers.ContainsKey(NormalizeExcelHeader(alias)));
-
-    private async Task<AccountsProject?> EnsureProjectAsync(
-        List<AccountsProject> projects,
-        int? projectId,
-        string? projectName,
-        CancellationToken ct)
-    {
-        var name = Clean(projectName, 160);
-        if (projectId is not > 0 && string.IsNullOrWhiteSpace(name))
-            return null;
-
-        if (projectId is > 0)
-        {
-            var byId = projects.FirstOrDefault(x => x.Id == projectId.Value);
-            if (byId != null)
-            {
-                if (!string.IsNullOrWhiteSpace(name) &&
-                    !string.Equals(byId.Name, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (db.Entry(byId).State == EntityState.Detached)
-                        db.AccountsProjects.Attach(byId);
-                    byId.Name = name;
-                    await db.SaveChangesAsync(ct);
-                }
-                return byId;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(name))
-        {
-            var byName = projects.FirstOrDefault(x =>
-                string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (byName != null)
-                return byName;
-        }
-
-        if (current.TenantId <= 0)
-            throw new InvalidOperationException("A tenant is required before Project / ProjectId can be imported.");
-
-        var created = new AccountsProject
-        {
-            TenantId = current.TenantId,
-            Name = string.IsNullOrWhiteSpace(name) ? $"Project {projectId}" : name,
-            IsActive = true
-        };
-
-        if (projectId is > 0)
-        {
-            var taken = await db.AccountsProjects.IgnoreQueryFilters()
-                .AnyAsync(x => x.Id == projectId.Value, ct);
-            if (taken)
-                throw new InvalidOperationException($"Project Id {projectId.Value} already exists.");
-
-            created.Id = projectId.Value;
-            await db.Database.ExecuteSqlRawAsync("SET IDENTITY_INSERT dbo.AccountsProjects ON", cancellationToken: ct);
-            try
-            {
-                db.AccountsProjects.Add(created);
-                await db.SaveChangesAsync(ct);
-            }
-            finally
-            {
-                await db.Database.ExecuteSqlRawAsync("SET IDENTITY_INSERT dbo.AccountsProjects OFF", cancellationToken: ct);
-            }
-        }
-        else
-        {
-            db.AccountsProjects.Add(created);
-            await db.SaveChangesAsync(ct);
-        }
-
-        projects.Add(created);
-        return created;
-    }
-
-    private static int? ReadInt(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        var text = ReadText(row, headers, aliases);
-        if (string.IsNullOrWhiteSpace(text)) return null;
-        if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
-            return value;
-        if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var decimalValue)
-            && decimalValue == decimal.Truncate(decimalValue)
-            && decimalValue > 0
-            && decimalValue <= int.MaxValue)
-            return (int)decimalValue;
-        return null;
-    }
-
-    private static long? ReadLong(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        var text = ReadText(row, headers, aliases);
-        if (string.IsNullOrWhiteSpace(text)) return null;
-        return long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
-    }
-
-    private static string FormatImportError(Exception ex)
-    {
-        var messages = new List<string>();
-        for (var current = ex; current != null; current = current.InnerException)
-        {
-            if (string.IsNullOrWhiteSpace(current.Message)) continue;
-            if (!messages.Contains(current.Message, StringComparer.OrdinalIgnoreCase))
-                messages.Add(current.Message);
-        }
-        return messages.Count == 0 ? "This row could not be imported." : string.Join(" ", messages);
-    }
-
-    private static T? ResolveLookup<T>(
-        IEnumerable<T> source,
-        string? value,
-        Func<T, string?> code,
-        Func<T, string?> name) where T : class
-    {
-        var normalized = NormalizeMatchText(value);
-        if (normalized.Length == 0) return null;
-        var matches = source.Where(x =>
-            NormalizeMatchText(code(x)).Equals(normalized, StringComparison.OrdinalIgnoreCase) ||
-            NormalizeMatchText(name(x)).Equals(normalized, StringComparison.OrdinalIgnoreCase)).ToList();
-        return matches.Count == 1 ? matches[0] : null;
-    }
-
-    private static string? ReadText(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        foreach (var alias in aliases)
-        {
-            if (!headers.TryGetValue(NormalizeExcelHeader(alias), out var ordinal)) continue;
-            var value = row[ordinal];
-            if (value == DBNull.Value) continue;
-            var text = Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim();
-            if (!string.IsNullOrWhiteSpace(text)) return text;
-        }
-        return null;
-    }
-
-    private static decimal ReadDecimal(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        foreach (var alias in aliases)
-        {
-            if (!headers.TryGetValue(NormalizeExcelHeader(alias), out var ordinal)) continue;
-            var value = row[ordinal];
-            if (value == DBNull.Value || value == null) continue;
-            if (value is decimal decimalValue) return decimalValue;
-            if (value is double doubleValue) return Convert.ToDecimal(doubleValue);
-            if (value is float floatValue) return Convert.ToDecimal(floatValue);
-            if (value is int intValue) return intValue;
-            if (value is long longValue) return longValue;
-            var text = Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim();
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            var negativeParentheses = text.StartsWith('(') && text.EndsWith(')');
-            text = text.Trim('(', ')').Replace(",", string.Empty).Replace("PKR", string.Empty, StringComparison.OrdinalIgnoreCase)
-                .Replace("USD", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
-            if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
-                return negativeParentheses ? -Math.Abs(parsed) : parsed;
-        }
-        return 0;
-    }
-
-    private static bool ReadBool(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        var value = ReadText(row, headers, aliases);
-        if (string.IsNullOrWhiteSpace(value)) return false;
-        return value.Equals("true", StringComparison.OrdinalIgnoreCase) || value.Equals("yes", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("y", StringComparison.OrdinalIgnoreCase) || value == "1";
-    }
-
-    private static DateOnly? ReadDate(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        var dateTime = ReadDateTime(row, headers, aliases);
-        return dateTime.HasValue ? DateOnly.FromDateTime(dateTime.Value) : null;
-    }
-
-    private static DateTime? ReadDateTime(DataRow row, IReadOnlyDictionary<string, int> headers, params string[] aliases)
-    {
-        foreach (var alias in aliases)
-        {
-            if (!headers.TryGetValue(NormalizeExcelHeader(alias), out var ordinal)) continue;
-            var value = row[ordinal];
-            if (value == DBNull.Value || value == null) continue;
-            if (value is DateTime dateTime) return dateTime;
-            if (value is double serial && serial > 0) return DateTime.FromOADate(serial);
-            var text = Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim();
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            var formats = new[]
-            {
-                "yyyy-MM-ddTHH:mm:ss.fffffff", "yyyy-MM-ddTHH:mm:ss", "yyyy-MM-dd",
-                "dd/MM/yyyy", "MM/dd/yyyy", "dd-MM-yyyy", "MM-dd-yyyy",
-                "dd MMM yyyy", "d MMM yyyy", "dd-MMM-yyyy", "d-MMM-yyyy", "dd MMM yyyy HH:mm:ss"
-            };
-            if (DateTime.TryParseExact(text, formats, CultureInfo.InvariantCulture,
-                    DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeLocal, out var exact)) return exact;
-            if (DateTime.TryParse(text, CultureInfo.GetCultureInfo("en-GB"), DateTimeStyles.AllowWhiteSpaces, out var british)) return british;
-            if (DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out var parsed)) return parsed;
-        }
-        return null;
-    }
-
-    private static readonly string[] LocalCurrencyAliases = ["PKR", "RS", "RUPEE", "RUPEES", "PRS"];
-
-    private static AccountsCurrency? FindConfiguredCurrency(IEnumerable<AccountsCurrency> currencies, params string[] aliases)
-    {
-        foreach (var alias in aliases)
-        {
-            var match = currencies.FirstOrDefault(x => EqualsLookup(x.Code, alias) || EqualsLookup(x.Name, alias));
-            if (match != null) return match;
-        }
-        return null;
-    }
-
-    private static bool IsLocalCurrencyAlias(string? value) =>
-        LocalCurrencyAliases.Any(alias => EqualsLookup(value, alias));
-
-    private static bool EqualsLookup(string? value, string expected) =>
-        NormalizeMatchText(value).Equals(NormalizeMatchText(expected), StringComparison.OrdinalIgnoreCase);
-
-    private static string NormalizeExcelHeader(string? value) =>
-        new((value ?? string.Empty).Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
-
-    private static string NormalizeMatchText(string? value) =>
-        string.Join(' ', (value ?? string.Empty).Trim().Split((char[]?)null,
-            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-
     private static void EnsureEntryType(int entryTypeId)
     {
         if (entryTypeId is not (1 or 2)) throw new InvalidOperationException("Entry type must be Payment (1) or Receipt (2).");
+    }
+
+    private static bool IsDescriptionOnlyInlineUpdate(UpdateRozGridInlineRequest request) =>
+        request.Description != null
+        && request.Remarks == null
+        && request.InstrumentNo == null
+        && request.BankLtRef == null
+        && !request.Adjustment.HasValue
+        && !request.Amount.HasValue
+        && !request.UsdAmount.HasValue
+        && !request.Qty.HasValue
+        && !request.Rate.HasValue
+        && request.LibRef == null
+        && !request.ProjectId.HasValue;
+
+    private static bool IsApprovedStatusCode(string? code) =>
+        code != null && (code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase) ||
+                         code.Equals("APPROVE", StringComparison.OrdinalIgnoreCase));
+
+    private async Task<bool> HasActiveSettlementAsync(RoznamchaEntry entry, CancellationToken ct)
+    {
+        if (entry.IsSettled || !string.IsNullOrWhiteSpace(entry.BankLtRef))
+            return true;
+
+        if (await db.BankStatements.AsNoTracking()
+                .AnyAsync(x => x.MatchedRoznamchaEntryId == entry.Id && x.IsSettled, ct))
+            return true;
+
+        var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, entry.RoznamchaTypeId, ct);
+        var settledStatusId = await RoznamchaStatusCatalog.Query(db, processName)
+            .Where(status => status.Code == "SETTLED" || status.Name == "Settled")
+            .Select(status => (int?)status.Id)
+            .FirstOrDefaultAsync(ct);
+
+        var latestSettlement = await db.RoznamchaEntryProcessLogs.AsNoTracking()
+            .Where(log => log.RoznamchaEntryId == entry.Id &&
+                ((settledStatusId.HasValue && log.StatusId == settledStatusId.Value) ||
+                 log.Action.StartsWith("Settled")))
+            .MaxAsync(log => (DateTime?)log.ProcessedOnUtc, ct);
+        if (!latestSettlement.HasValue)
+            return false;
+
+        var latestReversal = await db.RoznamchaEntryProcessLogs.AsNoTracking()
+            .Where(log => log.RoznamchaEntryId == entry.Id &&
+                (log.Action == "SettlementReversed" || log.Action == "Unsettled"))
+            .MaxAsync(log => (DateTime?)log.ProcessedOnUtc, ct);
+
+        return !latestReversal.HasValue || latestSettlement.Value >= latestReversal.Value;
     }
 
     public async Task UpdateRozGridInlineAsync(long id, UpdateRozGridInlineRequest request, CancellationToken ct = default)
@@ -1927,8 +2048,9 @@ public sealed class RoznamchaService(
         var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(
             x => x.Id == id && x.TenantId == current.TenantId && !x.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Transaction was not found.");
-        if (entry.IsSettled)
-            throw new InvalidOperationException("Settled transaction cannot be edited.");
+        var descriptionOnly = IsDescriptionOnlyInlineUpdate(request);
+        if (await HasActiveSettlementAsync(entry, ct) && !descriptionOnly)
+            throw new InvalidOperationException("Settled transaction is final and cannot be edited. Reverse its settlement through the authorized Unsettle workflow first.");
 
         var touched = false;
         if (request.Description != null)
@@ -2152,6 +2274,277 @@ public sealed class RoznamchaService(
         return trimmed.Contains('/', StringComparison.Ordinal) ||
                trimmed.Contains('\\', StringComparison.Ordinal) ||
                trimmed.Contains('.', StringComparison.Ordinal);
+    }
+
+    public async Task<PaymentRozInventoryCompletionDto> GetPaymentRozInventoryCompletionAsync(long paymentId, CancellationToken ct = default)
+    {
+        var payment = await db.RoznamchaEntries.AsNoTracking()
+            .Where(entry => entry.TenantId == current.TenantId && entry.Id == paymentId && !entry.IsDeleted)
+            .Select(entry => new
+            {
+                entry.Id,
+                entry.Ref,
+                entry.LotNumber,
+                entry.Amount,
+                entry.CurrencyId,
+                entry.FromAccountId,
+                entry.ToAccountId,
+                entry.TransDate,
+                entry.Descriptions,
+                entry.StockReceiptId,
+                entry.Qty,
+                entry.RoznamchaTypeId,
+                entry.ProjectId,
+            })
+            .SingleOrDefaultAsync(ct)
+            ?? throw new KeyNotFoundException("Payment was not found.");
+
+        await EnsurePaymentInventoryCompletionEligibleAsync(payment.RoznamchaTypeId, payment.ProjectId, payment.StockReceiptId, ct);
+
+        if (payment.ToAccountId is not > 0)
+            throw new InvalidOperationException("Payment product (To Account) is missing.");
+
+        var totalQty = payment.Qty ?? 0;
+        if (totalQty <= 0)
+            throw new InvalidOperationException("Payment quantity must be greater than zero before inventory assignment.");
+
+        var assignedQty = await db.SaleRoznamchaInventoryPlatformBatches.AsNoTracking()
+            .Where(batch => batch.TenantId == current.TenantId && batch.RoznamchaEntryId == payment.Id)
+            .SumAsync(batch => batch.TotalQuantity, ct);
+
+        var productAccount = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.TenantId == current.TenantId && row.Id == payment.ToAccountId.Value)
+            .Select(row => new { row.AccountName, row.AccountNumber, row.AccountCode, row.ParentId })
+            .SingleOrDefaultAsync(ct);
+
+        var posted = await BuildPostedPlatformBatchesAsync(payment.Id, ct);
+        var remaining = Math.Max(0, totalQty - assignedQty);
+
+        return new PaymentRozInventoryCompletionDto
+        {
+            PaymentId = payment.Id,
+            LotNumber = payment.LotNumber,
+            ReferenceNo = payment.Ref,
+            PaymentAmount = payment.Amount ?? 0,
+            CurrencyId = payment.CurrencyId,
+            FromAccountId = payment.FromAccountId,
+            ToAccountId = payment.ToAccountId,
+            DepartmentChartAccountId = productAccount?.ParentId,
+            ProductName = productAccount?.AccountName,
+            ProductCode = productAccount?.AccountNumber ?? productAccount?.AccountCode,
+            TotalQuantity = totalQty,
+            AssignedQuantity = assignedQty,
+            RemainingQuantity = remaining,
+            PurchasedDate = payment.TransDate,
+            Description = payment.Descriptions,
+            PostedBatches = posted,
+            IsComplete = remaining <= 0,
+        };
+    }
+
+    public async Task<PaymentRozInventoryCompletionDto> PostPaymentRozPlatformSplitsAsync(
+        long paymentId,
+        PostPaymentRozPlatformSplitsRequest request,
+        CancellationToken ct = default)
+    {
+        if (request.Splits == null || request.Splits.Count == 0)
+            throw new InvalidOperationException("Add at least one platform row with quantity.");
+
+        var payment = await db.RoznamchaEntries
+            .FirstOrDefaultAsync(entry => entry.TenantId == current.TenantId && entry.Id == paymentId && !entry.IsDeleted, ct)
+            ?? throw new KeyNotFoundException("Payment was not found.");
+
+        await EnsurePaymentInventoryCompletionEligibleAsync(
+            payment.RoznamchaTypeId,
+            payment.ProjectId,
+            payment.StockReceiptId,
+            ct);
+
+        if (payment.ToAccountId is not int chartAccountId)
+            throw new InvalidOperationException("Payment product (To Account) is missing.");
+
+        var totalQty = payment.Qty ?? 0;
+        if (totalQty <= 0)
+            throw new InvalidOperationException("Payment quantity must be greater than zero.");
+
+        var assignedBefore = await db.SaleRoznamchaInventoryPlatformBatches.AsNoTracking()
+            .Where(batch => batch.TenantId == current.TenantId && batch.RoznamchaEntryId == payment.Id)
+            .SumAsync(batch => batch.TotalQuantity, ct);
+
+        var splitQty = request.Splits.Sum(split => split.Quantity);
+        if (splitQty <= 0)
+            throw new InvalidOperationException("Platform quantities must be greater than zero.");
+        if (assignedBefore + splitQty > totalQty)
+            throw new InvalidOperationException($"Only {totalQty - assignedBefore:N4} units remain to assign to platforms.");
+
+        var lotNumber = payment.LotNumber
+            ?? throw new InvalidOperationException("Payment lot number is missing. Select product and save payment again.");
+
+        var paymentTotal = payment.Amount ?? 0;
+        var productLabel = await db.AccountsChartAccounts.AsNoTracking()
+            .Where(row => row.Id == chartAccountId)
+            .Select(row => row.AccountName)
+            .SingleOrDefaultAsync(ct) ?? "Product";
+
+        await ExecuteInTransactionAsync(async () =>
+        {
+            foreach (var split in request.Splits)
+            {
+                if (split.PlatformId <= 0 || split.ProductCategoryId <= 0 || split.Quantity <= 0)
+                    throw new InvalidOperationException("Each row needs company, platform, category, and quantity.");
+
+                await saleRoznamchaInventory.ValidatePlatformCategoryMappingAsync(
+                    split.PlatformId,
+                    split.ProductCategoryId,
+                    ct);
+
+                var platformName = await db.SaleRoznamchaPlatforms.AsNoTracking()
+                    .Where(row => row.TenantId == current.TenantId && row.Id == split.PlatformId)
+                    .Select(row => row.Name)
+                    .SingleOrDefaultAsync(ct)
+                    ?? throw new InvalidOperationException("Selected platform was not found.");
+
+                var lineCost = totalQty > 0
+                    ? decimal.Round(paymentTotal * (split.Quantity / totalQty), 2, MidpointRounding.AwayFromZero)
+                    : 0m;
+
+                var catalogProductId = split.ProductId > 0
+                    ? split.ProductId
+                    : await saleRoznamchaInventory.ResolveProductIdInCategoryAsync(
+                        chartAccountId,
+                        split.ProductCategoryId,
+                        split.PlatformId,
+                        ct);
+
+                if (split.ProductId > 0)
+                {
+                    await saleRoznamchaInventory.ValidatePlatformProductSelectionAsync(
+                        split.ProductId,
+                        split.PlatformId,
+                        split.ProductCategoryId,
+                        ct);
+                }
+
+                var catalogProductName = await db.SaleRoznamchaProducts.AsNoTracking()
+                    .Where(row => row.TenantId == current.TenantId && row.Id == catalogProductId)
+                    .Select(row => row.Name)
+                    .SingleOrDefaultAsync(ct) ?? productLabel;
+
+                var batchEntity = new SaleRoznamchaInventoryPlatformBatch
+                {
+                    TenantId = current.TenantId,
+                    RoznamchaEntryId = payment.Id,
+                    PlatformId = split.PlatformId,
+                    ProductCategoryId = split.ProductCategoryId,
+                    LotNumber = lotNumber,
+                    Reference = payment.Ref,
+                    ProductCount = 1,
+                    TotalQuantity = split.Quantity,
+                    TotalPurchaseCost = lineCost,
+                    CurrencyId = payment.CurrencyId ?? throw new InvalidOperationException("Payment currency is required."),
+                    FromAccountId = payment.FromAccountId ?? throw new InvalidOperationException("Payment from account is required."),
+                    PurchasedDate = payment.TransDate,
+                    Description = $"{catalogProductName} × {split.Quantity:N0} on {platformName}",
+                    CreatedByUserId = current.UserId,
+                    CreatedOnUtc = DateTime.UtcNow,
+                };
+                db.SaleRoznamchaInventoryPlatformBatches.Add(batchEntity);
+                await db.SaveChangesAsync(ct);
+
+                await saleRoznamchaInventory.AddStockAsync(catalogProductId, new AddSaleRoznamchaStockRequest
+                {
+                    PlatformId = split.PlatformId,
+                    ProductCategoryId = split.ProductCategoryId,
+                    Quantity = split.Quantity,
+                    TotalPurchaseCost = lineCost,
+                    CurrencyId = payment.CurrencyId,
+                    FromAccountId = payment.FromAccountId,
+                    ToAccountId = chartAccountId,
+                    PurchasedDate = payment.TransDate,
+                    Description = payment.Descriptions,
+                    Reference = payment.Ref,
+                    LotNumber = lotNumber,
+                    RoznamchaEntryId = payment.Id,
+                    PlatformBatchId = batchEntity.Id,
+                }, ct);
+            }
+
+            payment.UpdatedOnUtc = DateTime.UtcNow;
+            payment.UpdatedByUserId = current.UserId;
+            await db.SaveChangesAsync(ct);
+        }, ct);
+
+        return await GetPaymentRozInventoryCompletionAsync(paymentId, ct);
+    }
+
+    private async Task EnsurePaymentInventoryCompletionEligibleAsync(
+        int? roznamchaTypeId,
+        int? projectId,
+        long? stockReceiptId,
+        CancellationToken ct)
+    {
+        var typeCode = await db.AccountsRoznamchaTypes.AsNoTracking()
+            .Where(type => type.Id == roznamchaTypeId)
+            .Select(type => type.Code)
+            .SingleOrDefaultAsync(ct);
+        if (!string.Equals(typeCode, "PAYMENT", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Only Payment Roz entries support inventory completion.");
+        if (!await IsEMarketingProjectAsync(projectId, ct))
+            throw new InvalidOperationException("This payment is not an E-Marketing purchase.");
+        if (stockReceiptId.HasValue)
+            throw new InvalidOperationException("Installment payments against an existing lot do not use inventory completion.");
+    }
+
+    private async Task<int?> ResolveDepartmentChartAccountIdAsync(
+        int? paymentToAccountId,
+        IReadOnlyList<PaymentRozInventoryPurchaseLineState> lines,
+        CancellationToken ct)
+    {
+        var productAccountId = lines.FirstOrDefault()?.ChartAccountId ?? paymentToAccountId;
+        if (!productAccountId.HasValue) return null;
+
+        return await db.AccountsChartAccounts.AsNoTracking()
+            .Where(account => account.TenantId == current.TenantId && account.Id == productAccountId.Value)
+            .Select(account => account.ParentId)
+            .SingleOrDefaultAsync(ct);
+    }
+
+    private async Task<IReadOnlyList<PaymentRozInventoryPostedBatchDto>> BuildPostedPlatformBatchesAsync(
+        long paymentId,
+        CancellationToken ct)
+    {
+        var batches = await (
+            from batch in db.SaleRoznamchaInventoryPlatformBatches.AsNoTracking()
+            join platform in db.SaleRoznamchaPlatforms.AsNoTracking()
+                on new { batch.TenantId, PlatformId = batch.PlatformId } equals new { platform.TenantId, PlatformId = platform.Id }
+            where batch.TenantId == current.TenantId && batch.RoznamchaEntryId == paymentId
+            orderby batch.CreatedOnUtc
+            select new { batch, platform.Name }
+        ).ToListAsync(ct);
+
+        if (batches.Count == 0) return [];
+
+        var result = new List<PaymentRozInventoryPostedBatchDto>();
+        foreach (var row in batches)
+        {
+            var receiptIds = await db.SaleRoznamchaStockReceipts.AsNoTracking()
+                .Where(receipt => receipt.TenantId == current.TenantId && receipt.PlatformBatchId == row.batch.Id)
+                .OrderBy(receipt => receipt.Id)
+                .Select(receipt => receipt.Id)
+                .ToListAsync(ct);
+            result.Add(new PaymentRozInventoryPostedBatchDto
+            {
+                InventoryEntryId = -row.batch.Id,
+                PlatformId = row.batch.PlatformId,
+                PlatformName = row.Name,
+                ProductCount = row.batch.ProductCount,
+                TotalQuantity = row.batch.TotalQuantity,
+                TotalPurchaseCost = row.batch.TotalPurchaseCost,
+                StockReceiptIds = receiptIds,
+            });
+        }
+
+        return result;
     }
 
     private static string? Clean(string? value, int max) =>

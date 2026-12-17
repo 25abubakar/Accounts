@@ -120,6 +120,7 @@ public sealed class PayableReceivableService(
         if (amount <= 0)
             throw new InvalidOperationException("A positive amount is required before settlement.");
         var settledOn = request.PaidOn ?? DateOnly.FromDateTime(DateTime.UtcNow);
+        var remarksAtSettle = Clean(request.Remarks, 2000) ?? currentRow.Remarks;
         var libraryDocumentIds = request.LibraryDocumentIds?.Where(x => x > 0).Distinct().ToList() ?? [];
         if (libraryDocumentIds.Count == 0 && !string.IsNullOrWhiteSpace(currentRow.Attachment))
             libraryDocumentIds = await ResolveLibraryIdsFromAttachmentAsync(currentRow.Attachment, ct);
@@ -137,12 +138,12 @@ public sealed class PayableReceivableService(
                 TransactionTypeId = transactionTypeId,
                 TransactionModeId = request.TransactionModeId,
                 CurrencyId = currencyId,
-                Description = string.IsNullOrWhiteSpace(currentRow.Remarks)
+                Description = string.IsNullOrWhiteSpace(remarksAtSettle)
                     ? $"Recurring {kind}: {currentRow.ReferenceNo}"
-                    : currentRow.Remarks,
+                    : remarksAtSettle,
                 Amount = amount,
                 TransactionDate = settledOn,
-                Remarks = request.Remarks,
+                Remarks = remarksAtSettle,
                 IsFromLibrary = libraryDocumentIds.Count > 0,
                 LibraryDocumentIds = libraryDocumentIds,
                 // Legacy reminder settlement posts the voucher to Roznamcha. Bank
@@ -164,6 +165,7 @@ public sealed class PayableReceivableService(
             row.Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
             row.LastPaidDate = settledOn;
             row.PaidOn = settledOn;
+            row.Remarks = remarksAtSettle;
             // Attachments belong on the posted roznamcha voucher, not the reminder row.
             row.Attachment = null;
             row.UpdatedByUserId = current.UserId;
@@ -181,19 +183,24 @@ public sealed class PayableReceivableService(
             row.Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
             row.LastPaidDate = settledOn;
             row.PaidOn = settledOn;
+            row.Remarks = remarksAtSettle;
             row.Attachment = null;
             row.UpdatedByUserId = current.UserId;
             row.UpdatedOnUtc = DateTime.UtcNow;
         }
         await db.SaveChangesAsync(ct);
-        await transaction.CommitAsync(ct);
 
         string? generateNextWarning = null;
-        if (request.GenerateNext && currentRow.DueDate.HasValue && currentRow.FrequencyId.HasValue)
+        int? nextGeneratedCycleId = null;
+        var shouldGenerateNext = request.GenerateNext
+            || (kind is "payable" or "receivable" && await CanGenerateNextCycleAsync(currentRow, ct));
+        if (shouldGenerateNext && currentRow.DueDate.HasValue && currentRow.FrequencyId.HasValue)
         {
             try
             {
-                await GenerateNextInternalAsync(id, kind, ct);
+                // Snapshot before PaidOn was set; open-cycle queries exclude settled rows.
+                var next = await GenerateNextInternalAsync(currentRow, kind, ct, remarksAtSettle, settledOn);
+                nextGeneratedCycleId = next.Id;
             }
             catch (InvalidOperationException ex)
             {
@@ -201,30 +208,62 @@ public sealed class PayableReceivableService(
             }
         }
 
-        var settled = await GetAsync(id, kind, ct) ?? throw new InvalidOperationException("Settled recurring entry could not be reloaded.");
+        await transaction.CommitAsync(ct);
+
+        var settled = await GetByIdAsync(id, kind, ct)
+            ?? throw new InvalidOperationException("Settled recurring entry could not be reloaded.");
         settled.GenerateNextWarning = generateNextWarning;
+        settled.NextGeneratedCycleId = nextGeneratedCycleId;
         return settled;
         });
     }
 
-    public async Task<RecurringTransactionDto> GenerateNextAsync(int id, string kind, CancellationToken ct = default) =>
-        await GenerateNextInternalAsync(id, NormalizeKind(kind), ct);
-
-    private async Task<RecurringTransactionDto> GenerateNextInternalAsync(int id, string kind, CancellationToken ct)
+    public async Task<RecurringTransactionDto> GenerateNextAsync(int id, string kind, CancellationToken ct = default)
     {
-        var source = await GetAsync(id, kind, ct) ?? throw new KeyNotFoundException("Recurring entry was not found.");
+        kind = NormalizeKind(kind);
+        var source = await GetByIdAsync(id, kind, ct)
+            ?? throw new KeyNotFoundException("Recurring entry was not found.");
+        return await GenerateNextInternalAsync(source, kind, ct);
+    }
+
+    private Task<RecurringTransactionDto?> GetByIdAsync(int id, string kind, CancellationToken ct) =>
+        kind == "payable"
+            ? PayableQuery(includeOpenOnly: false).FirstOrDefaultAsync(x => x.Id == id, ct)
+            : ReceivableQuery(includeOpenOnly: false).FirstOrDefaultAsync(x => x.Id == id, ct);
+
+    private async Task<RecurringTransactionDto> GenerateNextInternalAsync(
+        RecurringTransactionDto source,
+        string kind,
+        CancellationToken ct,
+        string? remarksAtSettle = null,
+        DateOnly? lastPaidFromSettlement = null)
+    {
+        var id = source.Id;
         if (!source.DueDate.HasValue) throw new InvalidOperationException("Due date is required to generate the next entry.");
         var months = await ResolveFrequencyMonthsAsync(source, ct);
         var nextDue = source.DueDate.Value.AddMonths(months);
         var asBilled = await IsAsBilledInvoiceTypeAsync(source.InvoiceTypeId, ct);
         var nextAmount = asBilled ? 0m : source.Amount;
+        var remarksBasis = !string.IsNullOrWhiteSpace(remarksAtSettle) ? remarksAtSettle : source.Remarks;
+        var nextRemarks = RollPeriodText(remarksBasis, source.DueDate.Value, nextDue);
+
+        // A tenant can have several recurring bills with the same accounts and due
+        // date (for example Nayatel and Lal Tech internet bills).  Account/date alone
+        // does not identify a recurring series.  Include the rolled description so
+        // one bill cannot suppress the next cycle of another bill.
         var duplicateExists = kind == "payable"
             ? await db.ReminderPayables.AsNoTracking().AnyAsync(x =>
-                x.Id != id && x.DueDate == nextDue && x.FromAccountId == source.FromAccountId &&
-                x.ToAccountId == source.ToAccountId && (asBilled || x.Amount == nextAmount), ct)
+                x.TenantId == current.TenantId && x.Id != id && x.PaidOn == null &&
+                x.DueDate == nextDue &&
+                x.FromAccountId == source.FromAccountId && x.ToAccountId == source.ToAccountId &&
+                x.FrequencyTypeId == source.FrequencyId && x.Remarks == nextRemarks &&
+                (asBilled || x.Amount == nextAmount), ct)
             : await db.ReminderReceivables.AsNoTracking().AnyAsync(x =>
-                x.Id != id && x.DueDate == nextDue && x.FromAccountId == source.FromAccountId &&
-                x.ToAccountId == source.ToAccountId && (asBilled || x.Amount == nextAmount), ct);
+                x.TenantId == current.TenantId && x.Id != id && x.PaidOn == null &&
+                x.DueDate == nextDue &&
+                x.FromAccountId == source.FromAccountId && x.ToAccountId == source.ToAccountId &&
+                x.FrequencyTypeId == source.FrequencyId && x.Remarks == nextRemarks &&
+                (asBilled || x.Amount == nextAmount), ct);
         if (duplicateExists)
             throw new InvalidOperationException("The next recurring cycle already exists.");
 
@@ -246,13 +285,28 @@ public sealed class PayableReceivableService(
             Amount = nextAmount,
             CurrencyId = source.CurrencyId,
             StatusId = source.StatusId,
-            LastPaidDate = null,
+            LastPaidDate = lastPaidFromSettlement,
             PaidOn = null,
             Attachment = null,
-            Remarks = RollPeriodText(source.Remarks, source.DueDate.Value, nextDue),
+            Remarks = nextRemarks,
             IsNotRoznamcha = source.IsNotRoznamcha
         }, ct);
         return created;
+    }
+
+    private async Task<bool> CanGenerateNextCycleAsync(RecurringTransactionDto source, CancellationToken ct)
+    {
+        if (!source.FrequencyId.HasValue)
+            return false;
+        try
+        {
+            _ = await ResolveFrequencyMonthsAsync(source, ct);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     private async Task<int> ResolveFrequencyMonthsAsync(RecurringTransactionDto source, CancellationToken ct)
@@ -317,8 +371,24 @@ public sealed class PayableReceivableService(
             throw new InvalidOperationException("From and To accounts cannot be the same.");
     }
 
-    private IQueryable<RecurringTransactionDto> PayableQuery() =>
-        from row in db.ReminderPayables.AsNoTracking()
+    private IQueryable<RecurringTransactionDto> PayableQuery(bool includeOpenOnly = true)
+    {
+        var rows = db.ReminderPayables.AsNoTracking().AsQueryable();
+        if (includeOpenOnly)
+            rows = rows.Where(row => row.PaidOn == null && row.IsActive && !row.IsInactive);
+        return ProjectPayables(rows);
+    }
+
+    private IQueryable<RecurringTransactionDto> ReceivableQuery(bool includeOpenOnly = true)
+    {
+        var rows = db.ReminderReceivables.AsNoTracking().AsQueryable();
+        if (includeOpenOnly)
+            rows = rows.Where(row => row.PaidOn == null && row.IsActive && !row.IsInactive);
+        return ProjectReceivables(rows);
+    }
+
+    private IQueryable<RecurringTransactionDto> ProjectPayables(IQueryable<ReminderPayable> rows) =>
+        from row in rows
         join frequency in db.FrequencyTypes.AsNoTracking() on row.FrequencyTypeId equals frequency.Id into frequencies
         from frequency in frequencies.DefaultIfEmpty()
         select new RecurringTransactionDto
@@ -333,8 +403,8 @@ public sealed class PayableReceivableService(
             IsInactive = row.IsInactive || !row.IsActive, IsNotRoznamcha = row.IsNotRoznamcha
         };
 
-    private IQueryable<RecurringTransactionDto> ReceivableQuery() =>
-        from row in db.ReminderReceivables.AsNoTracking()
+    private IQueryable<RecurringTransactionDto> ProjectReceivables(IQueryable<ReminderReceivable> rows) =>
+        from row in rows
         join frequency in db.FrequencyTypes.AsNoTracking() on row.FrequencyTypeId equals frequency.Id into frequencies
         from frequency in frequencies.DefaultIfEmpty()
         select new RecurringTransactionDto

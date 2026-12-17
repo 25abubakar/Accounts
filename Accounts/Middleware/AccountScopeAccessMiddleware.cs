@@ -31,7 +31,13 @@ namespace Accounts.Middleware
                     }
                     if (!decision.IsAllowed)
                     {
-                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        var isTransient = string.Equals(
+                            decision.Code,
+                            AccountScopeAccessResult.ScopeCheckTimeoutCode,
+                            StringComparison.Ordinal);
+                        context.Response.StatusCode = isTransient
+                            ? StatusCodes.Status503ServiceUnavailable
+                            : StatusCodes.Status403Forbidden;
                         await context.Response.WriteAsJsonAsync(new
                         {
                             code = decision.Code,

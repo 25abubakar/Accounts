@@ -1,19 +1,35 @@
+using Accounts.Configuration;
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Models;
+using Accounts.Services.Emr;
 using Accounts.Services.Interfaces;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Accounts.Services.Services;
 
 public sealed class BillingPatientsService : IBillingPatientsService
 {
-    private readonly ApplicationDbContext _db;
+    private static readonly TimeZoneInfo PakistanTime =
+        TimeZoneInfo.FindSystemTimeZoneById("Asia/Karachi");
 
-    public BillingPatientsService(ApplicationDbContext db)
+    private readonly ApplicationDbContext _db;
+    private readonly EmrPatientSyncService _emrSync;
+    private readonly LtAccountsAppointmentReconcileService _legacyReconcile;
+    private readonly EmrIntegrationOptions _emrOptions;
+
+    public BillingPatientsService(
+        ApplicationDbContext db,
+        EmrPatientSyncService emrSync,
+        LtAccountsAppointmentReconcileService legacyReconcile,
+        IOptions<EmrIntegrationOptions> emrOptions)
     {
         _db = db;
+        _emrSync = emrSync;
+        _legacyReconcile = legacyReconcile;
+        _emrOptions = emrOptions.Value;
     }
 
     public async Task<IReadOnlyList<BillingPatientRowDto>> ListAppointmentsAsync(
@@ -187,19 +203,37 @@ public sealed class BillingPatientsService : IBillingPatientsService
         return count;
     }
 
-    public async Task<int> SyncEmrAsync(
+    public async Task<EmrSyncResultDto> SyncEmrAsync(
         int tenantId,
-        DateOnly date,
+        DateOnly? dateFrom,
+        DateOnly? dateTo,
         string? userId,
         CancellationToken ct = default)
     {
-        // EMR sync bridge: check existing appointments for the date
         var orgId = await ResolveOrganizationIdAsync(tenantId, ct);
-        var start = date.ToDateTime(TimeOnly.MinValue);
-        var end = start.AddDays(1);
-        var existingCount = await _db.BillingAppointments.CountAsync(
-            x => x.TenantId == tenantId && x.OrgId == orgId && x.DOS >= start && x.DOS < end, ct);
-        return existingCount;
+        var localToday = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, PakistanTime).Date;
+        var to = dateTo ?? DateOnly.FromDateTime(localToday);
+        var from = dateFrom ?? to.AddDays(-_emrOptions.DefaultLookbackDays);
+
+        var stats = await _emrSync.SyncDailyAppointmentsAsync(tenantId, orgId, from, to, userId, ct);
+
+        var (parityFrom, parityTo) = LtAccountsAppointmentReconcileService.FullParityRange(localToday, to);
+        var parity = await _legacyReconcile.ReconcileAsync(
+            tenantId, orgId, parityFrom, parityTo, userId, ct);
+
+        return new EmrSyncResultDto
+        {
+            EmrRows = stats.EmrRows,
+            Created = stats.Created,
+            Updated = stats.Updated,
+            LegacyBackfilled = parity.Backfilled,
+            ParityDeleted = parity.Deleted,
+            ParityBackfilled = parity.Backfilled,
+            AccountAppointmentCount = parity.AccountCount,
+            LegacyAppointmentCount = parity.LegacyCount,
+            DateFrom = from,
+            DateTo = to
+        };
     }
 
     public async Task<BillingPatientLookupsDto> GetPatientLookupsAsync(int tenantId, CancellationToken ct = default)

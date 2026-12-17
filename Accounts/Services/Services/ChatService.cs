@@ -813,13 +813,12 @@ public sealed class ChatService(
             db.ChatMessages.Add(message);
             await TrackMentionsAsync(conversationId, body, caller.PersonId, cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
-            var webRoot = env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot");
             var extension = Path.GetExtension(safeFileName);
             if (string.IsNullOrWhiteSpace(extension)) extension = ".dat";
-            var relativePath = $"uploads/chat/{caller.TenantId}/{conversationId}/{message.Id}{extension}";
-            var fullPath = Path.Combine(webRoot, "uploads", "chat", caller.TenantId.ToString(), conversationId.ToString());
-            Directory.CreateDirectory(fullPath);
-            var finalFilePath = Path.Combine(fullPath, $"{message.Id}{extension}");
+            var relativePath = ChatAttachmentStorage.BuildRelativePath(
+                caller.TenantId, conversationId, message.Id, extension);
+            var finalFilePath = ChatAttachmentStorage.GetAbsolutePathForWrite(env, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(finalFilePath)!);
             await File.WriteAllBytesAsync(finalFilePath, content, cancellationToken);
 
             db.ChatAttachments.Add(new ChatAttachment
@@ -1032,8 +1031,9 @@ public sealed class ChatService(
         if (isHidden)
             throw new ChatNotFoundException("The attachment is no longer available in your chat.");
 
-        var fullPath = ResolveAttachmentPath(attachment.FilePath);
-        if (!File.Exists(fullPath)) throw new ChatNotFoundException("The attachment file is missing from the server.");
+        if (!ChatAttachmentStorage.TryResolvePhysicalPath(env, attachment.FilePath, attachment.FileName, out var fullPath) ||
+            !File.Exists(fullPath))
+            throw new ChatNotFoundException("The attachment file is missing from the server.");
         var bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
 
         return new ChatAttachmentContentDto(attachment.FileName, attachment.ContentType, bytes);
@@ -1077,8 +1077,8 @@ public sealed class ChatService(
             throw new ChatValidationException($"This View Once media expired after {rules.ViewOnceUnopenedExpiryHours} hours without being opened.");
         }
 
-        var fullPath = ResolveAttachmentPath(attachment.FilePath);
-        if (!File.Exists(fullPath))
+        if (!ChatAttachmentStorage.TryResolvePhysicalPath(env, attachment.FilePath, attachment.FileName, out var fullPath) ||
+            !File.Exists(fullPath))
             throw new ChatNotFoundException("The View Once media file is missing from the server.");
         var bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
 
@@ -1580,30 +1580,12 @@ public sealed class ChatService(
         }).ToList();
     }
 
-    private string ResolveAttachmentPath(string relativePath)
-    {
-        var normalized = relativePath.Replace('\\', '/').TrimStart('/');
-        var webRoot = Path.GetFullPath(env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot"));
-        if (normalized.StartsWith("uploads/chat/", StringComparison.OrdinalIgnoreCase))
-        {
-            var current = Path.GetFullPath(Path.Combine(webRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
-            if (!current.StartsWith(webRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Invalid chat attachment path.");
-            return current;
-        }
-
-        var uploadDir = Path.Combine(env.ContentRootPath, "App_Data", "chat-uploads");
-        var fullPath = Path.Combine(uploadDir, normalized.Replace('/', Path.DirectorySeparatorChar));
-        if (File.Exists(fullPath)) return fullPath;
-        var legacyRoot = Path.Combine(webRoot, "chat-uploads");
-        return Path.Combine(legacyRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
-    }
-
     private void DeletePhysicalAttachment(string? relativePath)
     {
         if (string.IsNullOrWhiteSpace(relativePath)) return;
-        var fullPath = ResolveAttachmentPath(relativePath);
-        if (File.Exists(fullPath)) File.Delete(fullPath);
+        if (ChatAttachmentStorage.TryResolvePhysicalPath(env, relativePath, originalFileName: null, out var fullPath) &&
+            File.Exists(fullPath))
+            File.Delete(fullPath);
     }
 
     private async Task DeleteAttachmentFileIfUnreferencedAsync(

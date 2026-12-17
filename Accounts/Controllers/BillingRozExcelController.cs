@@ -96,9 +96,26 @@ public sealed class BillingRozExcelController : ControllerBase
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
             return Forbid();
 
-        var intIds = request.Ids.Select(x => (int)x).ToList();
-        var count = await _rozExcel.SettleStagedIntoRoznamchaAsync(_tenant.RequiredTenantId, intIds, UserId(), ct);
-        return Ok(new { success = true, count, message = $"{count} staged row(s) settled into live Roznamcha successfully." });
+        if (!request.DateFrom.HasValue || !request.DateTo.HasValue)
+            return BadRequest(new { message = "From date and To date are required." });
+        if (request.DateTo.Value < request.DateFrom.Value)
+            return BadRequest(new { message = "To date cannot be earlier than From date." });
+
+        var result = await _rozExcel.SettleReceiptRozWithBankAsync(
+            _tenant.RequiredTenantId,
+            request.DateFrom.Value,
+            request.DateTo.Value,
+            UserId(),
+            entryIds: null,
+            ct);
+        return Ok(new
+        {
+            success = true,
+            eligibleCount = result.EligibleCount,
+            matchedCount = result.MatchedCount,
+            unmatchedCount = result.UnmatchedCount,
+            message = result.Summary
+        });
     }
 
     [HttpDelete("staged/{id:int}")]

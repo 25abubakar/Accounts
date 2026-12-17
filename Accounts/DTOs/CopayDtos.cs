@@ -145,6 +145,18 @@ public sealed class UploadImsSheetDto
     public int? YearId { get; set; }
 }
 
+public sealed class CreateImsReceiptDto
+{
+    public decimal Amount { get; set; }
+    public string? PatientDescription { get; set; }
+    public string? InstrumentNo { get; set; }
+    public string? Remarks { get; set; }
+    public DateOnly TransDate { get; set; }
+    public int ToAccountId { get; set; }
+    public int? StatusId { get; set; }
+    public IFormFile? Attachment { get; set; }
+}
+
 public sealed class UploadMerchantPayoutDto
 {
     public required IFormFile File { get; set; }
@@ -186,6 +198,10 @@ public sealed class CopayImportResultDto
     public int DuplicateRows { get; set; }
     public int InvalidRows { get; set; }
     public int AutoSettledRows { get; set; }
+    /// <summary>When all sheet rows were duplicates, count of matching batch rows already in Copay for the sheet date span.</summary>
+    public int ExistingRowsInRange { get; set; }
+    public DateOnly? SheetDateFrom { get; set; }
+    public DateOnly? SheetDateTo { get; set; }
     public List<string> Errors { get; set; } = [];
 }
 
@@ -215,7 +231,15 @@ public sealed class LookupItemDto
 public sealed class CopayLookupsDto
 {
     public List<LookupItemDto> Accounts { get; set; } = [];
+    public List<LookupItemDto> CopayAccounts { get; set; } = [];
     public List<LookupItemDto> Statuses { get; set; } = [];
     public List<LookupItemDto> TransactionModes { get; set; } = [];
     public List<int> AvailableYears { get; set; } = [];
+    public int CopayCategoryId { get; set; }
+    public string CopayCategoryName { get; set; } = "Copay";
+    public int HoldingAccountId { get; set; }
+    public string HoldingAccountName { get; set; } = string.Empty;
+    public int CurrencyId { get; set; }
+    public string CurrencyCode { get; set; } = "USD";
+    public int DefaultStatusId { get; set; }
 }

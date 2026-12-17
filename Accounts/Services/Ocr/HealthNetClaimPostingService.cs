@@ -13,7 +13,9 @@ public sealed class HealthNetClaimPostingService
     private readonly ApplicationDbContext _db;
     private readonly ILogger<HealthNetClaimPostingService> _logger;
 
-    public HealthNetClaimPostingService(ApplicationDbContext db, ILogger<HealthNetClaimPostingService> logger)
+    public HealthNetClaimPostingService(
+        ApplicationDbContext db,
+        ILogger<HealthNetClaimPostingService> logger)
     {
         _db = db;
         _logger = logger;
@@ -34,14 +36,11 @@ public sealed class HealthNetClaimPostingService
 
         if (parsed.Patients.Count == 0)
         {
-            result.Status = "Successful";
+            result.Status = "NeedsReview";
+            result.Warnings.Add("The PDF was saved, but no patient rows were extracted for billing posting.");
             return result;
         }
-        var tenantId = orgId;
-        var organizationId = await _db.Tenants.AsNoTracking().Where(x => x.Id == tenantId)
-            .Select(x => x.OrganizationTreeId).SingleAsync(ct);
-
-        int totalAttempted = 0;
+        var (tenantId, organizationId) = await OcrBillingScope.ResolveAsync(_db, orgId, ct);
 
         foreach (var p in parsed.Patients)
         {
@@ -56,13 +55,15 @@ public sealed class HealthNetClaimPostingService
                     continue;
                 }
 
+                var consumedApptCodeIds = new HashSet<int>();
                 foreach (var proc in p.Procedures)
                 {
-                    totalAttempted++;
-                    var matched = await PostLineAsync(parsed, p, proc, patient, tenantId, organizationId, userId, result, ct);
-                    if (matched)
+                    var matched = await PostLineAsync(parsed, p, proc, patient, tenantId, organizationId,
+                        userId, result, consumedApptCodeIds, ct);
+                    if (matched.HasValue)
                     {
                         result.PostedClaimCount++;
+                        consumedApptCodeIds.Add(matched.Value);
                     }
                     else
                     {
@@ -73,8 +74,8 @@ public sealed class HealthNetClaimPostingService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error posting a Health Net claim for tenant {OrgId}", orgId);
-                result.Warnings.Add($"Error on patient {p.PatientName}: {ex.Message}");
-                result.SkippedClaimCount++;
+                result.Warnings.Add($"Error on patient {p.PatientName}: {OcrPostingUserMessages.ForPatientPostFailure(ex)}");
+                result.SkippedClaimCount += Math.Max(1, p.Procedures.Count);
             }
         }
 
@@ -91,7 +92,7 @@ public sealed class HealthNetClaimPostingService
         }
         else
         {
-            result.Status = result.PostedClaimCount == 0 && totalAttempted > 0 ? "Failed" : "Successful";
+            result.Status = "NeedsReview";
         }
 
         return result;
@@ -106,15 +107,7 @@ public sealed class HealthNetClaimPostingService
         var tenantMatches = await _db.BillingPatients
             .Where(x => x.TenantId == tenantId && x.OrgId == orgId && x.PatientNo == p.PatientNo)
             .ToListAsync(ct);
-        var tenantMatch = await ResolveUniqueByServiceDateAsync(tenantMatches, p, tenantId, orgId, ct);
-        if (tenantMatch != null || tenantMatches.Count > 0) return tenantMatch;
-
-        // Legacy unassigned patients are considered only when the active tenant
-        // has no match. Patients belonging to another tenant are never considered.
-        var unassignedMatches = await _db.BillingPatients
-            .Where(x => x.TenantId == null && x.OrgId == null && x.PatientNo == p.PatientNo)
-            .ToListAsync(ct);
-        return await ResolveUniqueByServiceDateAsync(unassignedMatches, p, null, null, ct);
+        return await ResolveUniqueByServiceDateAsync(tenantMatches, p, tenantId, orgId, ct);
     }
 
     private async Task<BillingPatient?> ResolveUniqueByServiceDateAsync(
@@ -149,7 +142,7 @@ public sealed class HealthNetClaimPostingService
             : null;
     }
 
-    private async Task<bool> PostLineAsync(
+    private async Task<int?> PostLineAsync(
         ParsedEobHeader header,
         ParsedPatient p,
         ParsedProcedure proc,
@@ -158,81 +151,78 @@ public sealed class HealthNetClaimPostingService
         int orgId,
         string? userId,
         HealthNetFileResult fileResult,
+        IReadOnlySet<int> consumedApptCodeIds,
         CancellationToken ct)
     {
-        var dos = proc.DateOfService ?? header.StatementDate;
+        var dosStr = OcrEobPostingRules.FormatDosForMatch(
+            proc.DateOfService, header.StatementDate, header.StatementDateParsed);
+        var bestMatch = await OcrLegacyApptMatcher.FindAppointmentCodeAsync(
+            _db, tenantId, orgId, patient.PatientNo, proc.ProcedureCode, dosStr, p.MID, ct,
+            proc.Modifiers, consumedApptCodeIds);
 
-        // Line matching scoring: base 50 + 30 policy + 15 modifier
-        var candidateCodes = await _db.BillingApptCodes
-            .Where(x => x.TenantId == tenantId && x.PatientId == patient.PatientId &&
-                        x.OrgId == orgId &&
-                        x.ProcedureCode == proc.ProcedureCode)
-            .ToListAsync(ct);
-
-        if (candidateCodes.Count == 0)
+        if (bestMatch == null)
         {
-            fileResult.Warnings.Add($"No appointment code found for patient {patient.PatientName}, DOS {dos}, code {proc.ProcedureCode}.");
-            return false;
+            fileResult.Warnings.Add(
+                $"No appointment code found for patient {patient.PatientName}, DOS {dosStr}, code {proc.ProcedureCode} (policy {p.MID ?? "n/a"}).");
+            return null;
         }
 
-        BillingApptCode? bestMatch = null;
-        int highestScore = -1;
-        bool isAmbiguous = false;
-
-        foreach (var c in candidateCodes)
-        {
-            int score = 50; // base code match
-            if (dos != null && c.DateOfService == dos) score += 30;
-            if (proc.Modifiers != null && c.Modifiers == proc.Modifiers) score += 15;
-
-            if (score > highestScore)
-            {
-                highestScore = score;
-                bestMatch = c;
-                isAmbiguous = false;
-            }
-            else if (score == highestScore)
-            {
-                isAmbiguous = true;
-            }
-        }
-
-        if (isAmbiguous || bestMatch == null)
-        {
-            fileResult.Warnings.Add($"Ambiguous match for procedure {proc.ProcedureCode} on patient {patient.PatientName}. Skipped.");
-            return false;
-        }
+        var linePr = proc.GrpRows.LastOrDefault(g =>
+            g.GRPCode != null && g.GRPCode.Contains("PR", StringComparison.OrdinalIgnoreCase))?.RcAmt
+            ?? proc.PatientResponsibility;
 
         // Claim update
         var claim = await _db.BillingClaims
             .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.ClaimId == bestMatch.ClaimId && x.OrgId == orgId, ct);
-        var paid = proc.ProviderPaid ?? 0;
-        var claimStatusId = paid > 0 ? 1059 : 1050;
+        var headerPaid = p.ProviderPaid ?? proc.ProviderPaid;
+        var lineEobStatus = OcrEobPostingRules.ResolveHealthNetLineEobStatus(proc.ProviderPaid);
+        var loadDate = OcrEobPostingRules.NormalizeLoadDate(header.StatementDate, header.StatementDateParsed);
 
         if (claim != null)
         {
-            claim.TotalPaid = p.ProviderPaid ?? paid;
+            claim.TotalPaid = headerPaid;
             claim.TotalBilled = p.Billed ?? proc.Billed;
             claim.TotalAllowed = p.Allowed ?? proc.Allowed;
             claim.PatientResponsibility = p.PatientResponsibility;
             claim.EobCheckNo = header.CheckEFT;
-            claim.StatusId = claimStatusId;
-            claim.EobStatusId = claimStatusId;
+            OcrEobPostingRules.ApplyLegacyClaimHeaderStatuses(claim, headerPaid);
         }
-
-        // Line EOB Status
-        var lineEobStatus = paid > 0 ? 1059 : 1050;
 
         bestMatch.Paid = proc.ProviderPaid;
         bestMatch.CoInsurance = proc.CoInsurance;
         bestMatch.Deductible = proc.Deductible;
+        bestMatch.InsuranceAmount = proc.Allowed;
+        bestMatch.InsuranceRate = proc.Allowed;
+        bestMatch.EobAllowed = proc.Allowed;
+        bestMatch.PatientResponsibility = linePr;
+        bestMatch.FillSource = header.Source ?? "HEALTH NET Docs";
         bestMatch.LineEobStatusId = lineEobStatus;
+        bestMatch.IsUpload = true;
+        OcrEobPostingRules.ApplyBalanceAmount(bestMatch);
 
-        // Dedup payment rows by ApptCodeId + CheckNo
-        var existingPayment = await _db.BillingPaymentRows.FirstOrDefaultAsync(x =>
-            x.TenantId == tenantId && x.ApptCodeId == bestMatch.ApptCodeId &&
-            x.EobCheckNo == header.CheckEFT &&
-            x.OrgId == orgId, ct);
+        // Dedup payment rows by ApptCodeId + CheckNo (legacy SelectCanonicalPayment when duplicates exist).
+        var paid = proc.ProviderPaid;
+        var paymentCandidates = await _db.BillingPaymentRows
+            .Where(x => x.TenantId == tenantId
+                && x.ApptCodeId == bestMatch.ApptCodeId
+                && x.OrgId == orgId
+                && x.EobCheckNo == header.CheckEFT
+                && (header.CheckEFT != null || x.PaidAmount == paid))
+            .OrderBy(x => x.Id)
+            .ToListAsync(ct);
+
+        var existingPayment = OcrEobPostingRules.SelectCanonicalPayment(
+            paymentCandidates, paid, linePr);
+
+        if (existingPayment != null && paymentCandidates.Count > 1)
+        {
+            foreach (var duplicate in paymentCandidates.Where(x => x.Id != existingPayment.Id))
+            {
+                duplicate.IsClosed = true;
+                duplicate.Remark =
+                    $"Superseded by Health Net re-upload; canonical payment Id={existingPayment.Id}.";
+            }
+        }
 
         if (existingPayment == null)
         {
@@ -244,11 +234,11 @@ public sealed class HealthNetClaimPostingService
                 OrgId = orgId,
                 EobCheckNo = header.CheckEFT,
                 PaidAmount = proc.ProviderPaid,
-                PatientResponsibility = proc.PatientResponsibility,
+                PatientResponsibility = linePr,
                 Coinsurance = proc.CoInsurance,
                 Deductible = proc.Deductible,
                 AllowedAmount = proc.Allowed,
-                LoadDate = header.StatementDate,
+                LoadDate = loadDate,
                 EobStatusId = lineEobStatus,
                 CreatedDate = DateTime.UtcNow
             };
@@ -257,18 +247,20 @@ public sealed class HealthNetClaimPostingService
         else
         {
             existingPayment.PaidAmount = proc.ProviderPaid;
-            existingPayment.PatientResponsibility = proc.PatientResponsibility;
+            existingPayment.PatientResponsibility = linePr;
             existingPayment.Coinsurance = proc.CoInsurance;
             existingPayment.Deductible = proc.Deductible;
             existingPayment.AllowedAmount = proc.Allowed;
-            existingPayment.LoadDate = header.StatementDate;
+            existingPayment.LoadDate = loadDate;
             existingPayment.EobStatusId = lineEobStatus;
         }
+
+        OcrEobPostingRules.ReviveHealthNetCanonicalPayment(existingPayment);
 
         await _db.SaveChangesAsync(ct);
         await SyncGroupCodesAsync(proc.GrpRows, bestMatch.ClaimId!.Value, bestMatch.ApptCodeId,
             existingPayment.Id, tenantId, orgId, ct);
-        return true;
+        return bestMatch.ApptCodeId;
     }
 
     private async Task SyncGroupCodesAsync(IEnumerable<ParsedGrp> source, int claimId, int codeId,

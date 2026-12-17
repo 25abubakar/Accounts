@@ -38,6 +38,12 @@ public interface IBillingClaimsService
 
     Task<BillingBatchActionResultDto> SettledClaimsPaymentAsync(int tenantId, DateOnly? dateFrom, DateOnly? dateTo, CancellationToken ct = default);
 
+    Task<IReadOnlyList<BillingDuplicateClaimRowDto>> ListDuplicateClaimsAsync(
+        int tenantId,
+        DateOnly? dateFrom,
+        DateOnly? dateTo,
+        CancellationToken ct = default);
+
     Task<BillingBatchActionResultDto> BatchUpdateStatusAsync(int tenantId, IReadOnlyList<int> claimIds, int statusId, string? remarks, string? userId, DateTime? paymentDate = null, CancellationToken ct = default);
 
     Task<BillingBatchActionResultDto> BatchReprocessClaimsAsync(int tenantId, IReadOnlyList<int> claimIds, bool isReProcess, string? userId, CancellationToken ct = default);

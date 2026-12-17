@@ -12,6 +12,7 @@ public sealed class BillingServicesWorkflowService : IBillingServicesWorkflowSer
     private const int BillingProcessId = 20;
     private const int VerifyCloseStatusId = 1085;
     private const int ReProcessStatusId = 1050;
+    private const int ReProcessCompletedStatusId = 1095;
 
     private readonly ApplicationDbContext _db;
 
@@ -24,15 +25,55 @@ public sealed class BillingServicesWorkflowService : IBillingServicesWorkflowSer
         int tenantId,
         int apptCodeId,
         int? paymentId,
+        int? claimId,
         CancellationToken ct = default)
     {
-        return await SpListQuery.ExecAsync<BillingCodeStatusLogRowDto>(
+        var storedProcedureRows = await SpListQuery.ExecAsync<BillingCodeStatusLogSpRow>(
             _db,
             "EXEC dbo.usp_Billing_CodeStatusLog_List @TenantId, @ApptCodeId, @PaymentId",
             ct,
             SpListQuery.TenantId(tenantId),
             SpListQuery.Int("@ApptCodeId", apptCodeId),
             SpListQuery.IntNullable("@PaymentId", paymentId));
+        var rows = storedProcedureRows.Select(x => new BillingCodeStatusLogRowDto
+        {
+            Id = x.Id,
+            ApptCodeId = x.ApptCodeId,
+            PaymentId = x.PaymentId,
+            StatusId = x.StatusId,
+            StatusName = x.StatusName,
+            Remarks = x.Remarks,
+            RemindDate = x.RemindDate,
+            CreatedBy = x.CreatedBy,
+            CreatedDate = x.CreatedDate,
+            StatusColorCode = x.StatusColorCode,
+            StatusFontColor = x.StatusFontColor
+        }).ToList();
+
+        if (claimId is > 0)
+        {
+            var documentRows = await _db.BillingClaimEobDocs.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.ClaimId == claimId && x.Attachment != null)
+                .OrderByDescending(x => x.CreatedDate)
+                .ThenByDescending(x => x.Id)
+                .ToListAsync(ct);
+            var documents = documentRows.Select(x => new BillingCodeStatusLogRowDto
+                {
+                    Id = -x.Id,
+                    ApptCodeId = apptCodeId,
+                    PaymentId = paymentId ?? 0,
+                    StatusName = "Attachment",
+                    Remarks = x.EobCheckNo,
+                    CreatedDate = x.CreatedDate ?? ParseLoadDate(x.UploadDate),
+                    IsDocument = true,
+                    Attachment = x.Attachment
+                })
+                .ToList();
+            rows.AddRange(documents);
+            rows = rows.OrderByDescending(x => x.CreatedDate).ThenByDescending(x => x.Id).ToList();
+        }
+
+        return rows;
     }
 
     public async Task<BillingServiceActionResultDto> AddReProcessCodeLogAsync(
@@ -41,49 +82,87 @@ public sealed class BillingServicesWorkflowService : IBillingServicesWorkflowSer
         string? userName,
         CancellationToken ct = default)
     {
-        if (request.ApptCodeId <= 0 || request.PaymentId <= 0)
-            return Fail("Invalid code or payment row.");
+        if (request.ApptCodeId <= 0 || request.PaymentId <= 0 || !request.StatusId.HasValue)
+            return Fail("Code, payment row, and status are required.");
 
-        var anchor = await LoadPaymentAsync(tenantId, request.ApptCodeId, request.PaymentId, ct);
-        if (anchor == null)
-            return Fail("Payment row not found.");
-
-        var peerRows = await _db.BillingPaymentRows
-            .Where(x => x.TenantId == tenantId
-                        && x.ApptCodeId == anchor.ApptCodeId
-                        && x.EobStatusId == ReProcessStatusId)
-            .ToListAsync(ct);
-
-        var loadCutoff = ParseLoadDate(anchor.LoadDate);
-        if (loadCutoff.HasValue)
-            peerRows = peerRows.Where(x =>
-            {
-                var ld = ParseLoadDate(x.LoadDate);
-                return ld == null || ld <= loadCutoff.Value;
-            }).ToList();
-
-        if (peerRows.Count == 0)
-            peerRows = [anchor];
-
-        var now = DateTime.UtcNow;
-        await using var tx = await _db.Database.BeginTransactionAsync(ct);
-        foreach (var item in peerRows)
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            await EnsurePriorLogAsync(tenantId, item, userName, now, ct);
+            var anchor = await LoadPaymentAsync(tenantId, request.ApptCodeId, request.PaymentId, ct);
+            if (anchor == null)
+                return Fail("Payment row not found.");
 
-            if (request.StatusId.HasValue)
+            var peerRows = await _db.BillingPaymentRows
+                .Where(x => x.TenantId == tenantId
+                            && x.ApptCodeId == anchor.ApptCodeId
+                            && x.EobStatusId == ReProcessStatusId)
+                .ToListAsync(ct);
+
+            var loadCutoff = ParseLoadDate(anchor.LoadDate);
+            if (loadCutoff.HasValue)
+                peerRows = peerRows.Where(x =>
+                {
+                    var ld = ParseLoadDate(x.LoadDate);
+                    return ld == null || ld <= loadCutoff.Value;
+                }).ToList();
+
+            if (peerRows.Count == 0)
+                return Fail("No eligible re-process payment rows were found.");
+
+            var now = DateTime.UtcNow;
+            await using var tx = await _db.Database.BeginTransactionAsync(ct);
+            foreach (var item in peerRows)
+            {
+                await EnsurePriorLogAsync(tenantId, item, userName, now, ct);
+
                 item.EobStatusId = request.StatusId;
-            if (request.Remarks != null)
-                item.Remark = request.Remarks;
+                if (request.Remarks != null)
+                    item.Remark = request.Remarks;
 
-            item.IsReProcess = true;
-            AddLog(tenantId, item, request.StatusId ?? item.EobStatusId, request.Remarks, request.RemindDate, userName, now);
-        }
+                item.IsReProcess = true;
+                AddLog(tenantId, item, request.StatusId, request.Remarks, request.RemindDate, userName, now);
+            }
 
-        anchor.IsReProcess = true;
-        await _db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        return Ok("Re-process log saved.", anchor.Id);
+            anchor.IsReProcess = true;
+            await _db.SaveChangesAsync(ct);
+
+            var claimId = anchor.ClaimId;
+            if (!claimId.HasValue)
+            {
+                claimId = await _db.BillingApptCodes.AsNoTracking()
+                    .Where(x => x.TenantId == tenantId && x.ApptCodeId == anchor.ApptCodeId)
+                    .Select(x => x.ClaimId)
+                    .FirstOrDefaultAsync(ct);
+            }
+
+            if (claimId is > 0)
+            {
+                var updatedIds = peerRows.Select(x => x.Id).ToArray();
+                var claim = await _db.BillingClaims
+                    .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.ClaimId == claimId, ct);
+                var claimApptCodeIds = await _db.BillingApptCodes.AsNoTracking()
+                    .Where(x => x.TenantId == tenantId
+                                && (x.ClaimId == claimId
+                                    || (claim != null && claim.AppointmentId.HasValue
+                                        && x.AppointmentId == claim.AppointmentId)))
+                    .Select(x => x.ApptCodeId)
+                    .ToListAsync(ct);
+                var hasRemainingReProcess = await _db.BillingPaymentRows.AsNoTracking()
+                    .AnyAsync(x => x.TenantId == tenantId
+                                   && x.ApptCodeId.HasValue
+                                   && claimApptCodeIds.Contains(x.ApptCodeId.Value)
+                                   && x.EobStatusId == ReProcessStatusId
+                                   && !updatedIds.Contains(x.Id), ct);
+                if (!hasRemainingReProcess && claim != null)
+                {
+                    claim.EobStatusId = ReProcessCompletedStatusId;
+                    await _db.SaveChangesAsync(ct);
+                }
+            }
+
+            await tx.CommitAsync(ct);
+            return Ok("Re-process log saved.", anchor.Id);
+        });
     }
 
     public async Task<BillingServiceActionResultDto> AddCallProcessCodeLogAsync(

@@ -230,7 +230,11 @@ public sealed class AnnualReportsController : ControllerBase
             return BadRequest(new { message = "A valid file is required." });
         try
         {
-            var stored = await _files.SaveAccountsFileAsync(_tenant.RequiredTenantId, request.File, ct);
+            var stored = await _files.SaveAccountsFileAsync(
+                _tenant.RequiredTenantId,
+                request.File,
+                AccountsLegacyWwwrootFolder.Photos,
+                ct);
             var row = new AccountsEntryDocument
             {
                 TenantId = _tenant.RequiredTenantId,

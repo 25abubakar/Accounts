@@ -481,6 +481,105 @@ public sealed class AccountsRoznamchaController : ControllerBase
         return payload;
     }
 
+    [HttpGet("payment-roz/inventory-lots")]
+    public async Task<IActionResult> ListPaymentRozInventoryLots(
+        [FromQuery] long? productId,
+        [FromQuery] int? toAccountId,
+        [FromQuery] int? fromAccountId,
+        [FromQuery] bool availableOnly = false,
+        CancellationToken ct = default)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "VIEW", ct))
+            return Forbid();
+        var rows = await _transactions.ListPaymentInventoryLotsAsync(productId, toAccountId, fromAccountId, availableOnly, ct);
+        return Ok(ApiResponse<IReadOnlyList<PaymentRozInventoryLotDto>>.Ok(rows));
+    }
+
+    [HttpGet("payment-roz/workflow-permissions")]
+    public async Task<IActionResult> GetPaymentRozWorkflowPermissions(CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue ||
+            !await HasActionAsync(PaymentRozRoute, "VIEW", ct))
+            return Forbid();
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            canProcess = await HasPaymentRozWorkflowActionAsync("PROCESS", ct),
+            canSettle = await HasPaymentRozWorkflowActionAsync("SETTLE", ct)
+        }));
+    }
+
+    [HttpGet("receipt-roz/inventory-lots")]
+    public async Task<IActionResult> ListReceiptRozInventoryLots(
+        [FromQuery] long? productId,
+        [FromQuery] int? fromAccountId,
+        [FromQuery] bool availableOnly = true,
+        CancellationToken ct = default)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "VIEW", ct))
+            return Forbid();
+        var rows = await _transactions.ListPaymentInventoryLotsAsync(productId, null, fromAccountId, availableOnly, ct);
+        return Ok(ApiResponse<IReadOnlyList<PaymentRozInventoryLotDto>>.Ok(rows));
+    }
+
+    [HttpGet("payment-roz/{id:long}/inventory-completion")]
+    public async Task<IActionResult> GetPaymentRozInventoryCompletion(long id, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "VIEW", ct))
+            return Forbid();
+        try
+        {
+            var row = await _transactions.GetPaymentRozInventoryCompletionAsync(id, ct);
+            return Ok(ApiResponse<PaymentRozInventoryCompletionDto>.Ok(row));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object?>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
+    }
+
+    [HttpPost("payment-roz/{id:long}/inventory-platform-splits")]
+    [Idempotent]
+    public async Task<IActionResult> PostPaymentRozPlatformSplits(
+        long id,
+        [FromBody] PostPaymentRozPlatformSplitsRequest request,
+        CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
+            return Forbid();
+        try
+        {
+            var row = await _transactions.PostPaymentRozPlatformSplitsAsync(id, request, ct);
+            return Ok(ApiResponse<PaymentRozInventoryCompletionDto>.Ok(row, "Inventory posted for selected platforms."));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object?>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
+    }
+
+    [HttpGet("payment-roz/next-lot-number")]
+    public async Task<IActionResult> PreviewPaymentRozLotNumber(
+        [FromQuery] long? productId,
+        [FromQuery] int? toAccountId,
+        [FromQuery] int? departmentAccountId,
+        [FromQuery] DateOnly? purchasedDate,
+        CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "VIEW", ct))
+            return Forbid();
+        try
+        {
+            var lotNumber = await _transactions.PreviewNextInventoryLotNumberAsync(
+                productId,
+                toAccountId,
+                departmentAccountId,
+                purchasedDate,
+                ct);
+            return Ok(ApiResponse<string>.Ok(lotNumber));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(ApiResponse<object?>.Fail(ex.Message));
+        }
+    }
+
     [HttpPost("payment-roz")]
     [Idempotent]
     public async Task<IActionResult> CreatePaymentRoz([FromBody] CreateRoznamchaPaymentRequest request, CancellationToken ct)
@@ -503,37 +602,6 @@ public sealed class AccountsRoznamchaController : ControllerBase
         catch (InvalidOperationException ex)
         {
             return BadRequest(ApiResponse<object?>.Fail(ex.Message));
-        }
-    }
-
-    [HttpPost("payment-roz/import-excel")]
-    [Consumes("multipart/form-data")]
-    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue)]
-    [DisableRequestSizeLimit]
-    public async Task<IActionResult> ImportPaymentRozExcel(IFormFile? excelFile, CancellationToken ct)
-    {
-        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "ADD", ct))
-            return Forbid();
-        if (excelFile == null || excelFile.Length == 0)
-            return BadRequest(ApiResponse<object?>.Fail("Excel payment file is required. Upload an .xlsx, .xls, or .csv file."));
-        try
-        {
-            var result = await _transactions.ImportPaymentsAsync(excelFile, ct);
-            var message = result.Errors.Count == 0
-                ? result.ImportedRows == 0
-                    ? $"{result.SkippedRows} row(s) were skipped and no new payments were imported."
-                    : $"{result.ImportedRows} payment row(s) imported successfully."
-                : $"{result.ImportedRows} row(s) imported; {result.Errors.Count} row(s) need correction.";
-            return Ok(ApiResponse<PaymentRozExcelImportResult>.Ok(result, message));
-        }
-        catch (InvalidOperationException ex)
-        {
-            return BadRequest(ApiResponse<object?>.Fail(ex.Message));
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            return BadRequest(ApiResponse<object?>.Fail(
-                "Payment Excel could not be imported. " + (ex.InnerException?.Message ?? ex.Message)));
         }
     }
 
@@ -575,7 +643,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public async Task<IActionResult> ProcessSelectedPayments([FromBody] ProcessReceiptRozRequest request, CancellationToken ct)
     {
-        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue ||
+            !await HasPaymentRozWorkflowActionAsync("PROCESS", ct))
             return Forbid();
 
         var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
@@ -590,7 +659,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public async Task<IActionResult> SettlePayments([FromBody] SettleReceiptRozRequest request, CancellationToken ct)
     {
-        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue ||
+            !await HasPaymentRozWorkflowActionAsync("SETTLE", ct))
             return Forbid();
 
         var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
@@ -849,8 +919,28 @@ public sealed class AccountsRoznamchaController : ControllerBase
         if (status is null) return BadRequest(ApiResponse<object?>.Fail("Selected status was not found."));
         var entries = await _db.RoznamchaEntries.Where(x => ids.Contains(x.Id) && !x.IsDeleted).ToListAsync(ct);
         if (entries.Count != ids.Length) return BadRequest(ApiResponse<object?>.Fail("One or more entries were not found."));
+        var settledStatusIds = await RoznamchaStatusCatalog.Query(_db)
+            .Where(status => status.Code == "SETTLED" || status.Name == "Settled")
+            .Select(status => status.Id)
+            .ToListAsync(ct);
+        var terminalEntryId = await _db.RoznamchaEntryProcessLogs.AsNoTracking()
+            .Where(log => log.RoznamchaEntryId.HasValue && ids.Contains(log.RoznamchaEntryId.Value) &&
+                ((log.StatusId.HasValue && settledStatusIds.Contains(log.StatusId.Value)) || log.Action.StartsWith("Settled")) &&
+                !_db.RoznamchaEntryProcessLogs.Any(reverse =>
+                    reverse.RoznamchaEntryId == log.RoznamchaEntryId &&
+                    (reverse.Action == "SettlementReversed" || reverse.Action == "Unsettled") &&
+                    reverse.ProcessedOnUtc > log.ProcessedOnUtc))
+            .Select(log => (long?)log.RoznamchaEntryId)
+            .FirstOrDefaultAsync(ct);
+        var terminalEntry = entries.FirstOrDefault(entry =>
+            entry.IsSettled || !string.IsNullOrWhiteSpace(entry.BankLtRef) || entry.Id == terminalEntryId);
+        if (terminalEntry != null)
+            return BadRequest(ApiResponse<object?>.Fail(
+                $"{terminalEntry.Ref ?? terminalEntry.Id.ToString()} is settled and final. " +
+                "Use the authorized Unsettle workflow before any status change."));
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-        var approved = status.Code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase);
+        var approved = status.Code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase) ||
+                       status.Code.Equals("APPROVE", StringComparison.OrdinalIgnoreCase);
         foreach (var entry in entries)
         {
             var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(_db, entry.RoznamchaTypeId, ct);
@@ -859,14 +949,19 @@ public sealed class AccountsRoznamchaController : ControllerBase
             if (entry.IsLocked && entry.EnterStatusId != request.EntryStatusId)
                 return BadRequest(ApiResponse<object?>.Fail($"Locked entry {entry.Ref ?? entry.Id.ToString()} cannot be changed."));
             entry.EnterStatusId = request.EntryStatusId;
-            entry.IsApproved = approved || entry.IsApproved;
-            entry.IsLocked = (approved && request.LockWhenApproved) || entry.IsLocked;
+            if (approved)
+            {
+                entry.IsApproved = true;
+                if (!entry.IsSettled)
+                    entry.IsLocked = false;
+            }
             entry.UpdatedByUserId = userId;
             entry.UpdatedOnUtc = DateTime.UtcNow;
             _db.RoznamchaEntryProcessLogs.Add(new Accounts.Models.RoznamchaEntryProcessLog
             {
                 TenantId = _tenant.RequiredTenantId, RoznamchaEntryId = entry.Id,
                 Action = $"Status:{status.Code}", Notes = request.Comments,
+                StatusId = request.EntryStatusId,
                 ProcessedByUserId = userId
             });
         }
@@ -1041,7 +1136,12 @@ public sealed class AccountsRoznamchaController : ControllerBase
 
         var statusMeta = await RoznamchaStatusCatalog.Query(_db, processName)
             .FirstOrDefaultAsync(x => x.Id == statusId.Value, ct);
-        var marksApproved = statusMeta?.Code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase) == true;
+        var marksApproved = statusMeta?.Code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase) == true
+            || statusMeta?.Code.Equals("APPROVE", StringComparison.OrdinalIgnoreCase) == true;
+        var approvedStatusId = await RoznamchaStatusCatalog.Query(_db, processName)
+            .Where(x => x.Code == "APPROVED" || x.Code == "APPROVE")
+            .Select(x => (int?)x.Id)
+            .FirstOrDefaultAsync(ct);
 
         var entries = await _db.RoznamchaEntries
             .Where(x => ids.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == rozTypeId)
@@ -1049,28 +1149,39 @@ public sealed class AccountsRoznamchaController : ControllerBase
         if (entries.Count == 0)
             return BadRequest(ApiResponse<object?>.Fail($"None of the selected {entryLabel}s could be processed (deleted or wrong type)."));
 
-        var settled = entries.FirstOrDefault(x => x.IsSettled || !string.IsNullOrWhiteSpace(x.BankLtRef));
-        if (settled != null)
+        foreach (var entry in entries)
+        {
+            if (await _transactions.HasActiveSettlementAsync(entry.Id, ct))
+                return BadRequest(ApiResponse<object?>.Fail(
+                    $"{entry.Ref ?? entry.Id.ToString()} is still settled with a bank statement. " +
+                    "Use Unsettle to reverse the bank match first, then Process again if the row should be Approved."));
+        }
+
+        var alreadyApproved = entries.FirstOrDefault(x =>
+            x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId.Value));
+        if (alreadyApproved != null)
             return BadRequest(ApiResponse<object?>.Fail(
-                $"{settled.Ref ?? settled.Id.ToString()} is already settled and cannot be processed again."));
+                $"{alreadyApproved.Ref ?? alreadyApproved.Id.ToString()} is already Approved. " +
+                "Use Settle to match it with a bank statement."));
 
         var locked = entries.FirstOrDefault(x => x.IsLocked);
         if (locked != null)
             return BadRequest(ApiResponse<object?>.Fail(
-                $"{locked.Ref ?? locked.Id.ToString()} is locked and cannot be processed again. " +
-                "Approved entries stay locked and may proceed to bank settlement."));
+                $"{locked.Ref ?? locked.Id.ToString()} is settled/locked and cannot be processed again."));
 
         var missing = ids.Except(entries.Select(x => x.Id)).Count();
+        var useApproveWorkflow = marksApproved || (approvedStatusId.HasValue && statusId == approvedStatusId.Value);
         foreach (var entry in entries)
         {
-            await _transactions.UpdateStatusAsync(entry.Id, new UpdateRoznamchaStatusRequest
+            if (useApproveWorkflow)
+                await _transactions.ApproveAsync(entry.Id, ct, request.Comments);
+            else
             {
-                EntryStatusId = statusId,
-                Remarks = request.Comments
-            }, ct);
-            if (marksApproved)
-            {
-                await _transactions.ApproveAsync(entry.Id, ct);
+                await _transactions.UpdateStatusAsync(entry.Id, new UpdateRoznamchaStatusRequest
+                {
+                    EntryStatusId = statusId,
+                    Remarks = request.Comments
+                }, ct);
             }
         }
 
@@ -1148,6 +1259,59 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 return true;
         }
         return false;
+    }
+
+    private async Task<bool> HasPaymentRozWorkflowActionAsync(string action, CancellationToken ct)
+    {
+        var normalizedAction = action.Trim().ToUpperInvariant();
+        var menuId = await _db.Menus.AsNoTracking()
+            .Where(x => x.IsActive && x.Route == PaymentRozRoute)
+            .Select(x => (int?)x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (!menuId.HasValue)
+            return await HasLegacyPaymentRozWorkflowAccessAsync(ct);
+
+        var dedicatedKey = $"MENU_{menuId.Value}_{normalizedAction}";
+        var hasDedicatedFeature = await _db.Features.AsNoTracking().AnyAsync(x => x.FeatureKey == dedicatedKey, ct);
+        if (!hasDedicatedFeature)
+            return await HasLegacyPaymentRozWorkflowAccessAsync(ct);
+
+        // PROCESS/SETTLE feature keys are global, but grants are per-tenant. Lal Technologies
+        // and other legacy tenants: anyone with Payment (ROZ) menu access may process, approve, settle.
+        if (!await TenantUsesDedicatedPaymentRozWorkflowAsync(menuId.Value, ct))
+            return await HasLegacyPaymentRozWorkflowAccessAsync(ct);
+
+        // Dedicated workflow permissions are staff-level authorities. Do not let
+        // the tenant-admin EDIT ceiling bypass a named PROCESS/SETTLE grant.
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userId)) return false;
+        var staffId = await _db.Persons.AsNoTracking()
+            .Where(person => person.IdentityUserId == userId && person.Staff != null)
+            .Select(person => (Guid?)person.Staff!.StaffId)
+            .FirstOrDefaultAsync(CancellationToken.None);
+        return staffId.HasValue && await _rbac.HasAccessAsync(staffId.Value, dedicatedKey);
+    }
+
+    private Task<bool> HasLegacyPaymentRozWorkflowAccessAsync(CancellationToken ct) =>
+        HasActionAsync(PaymentRozRoute, "VIEW", ct);
+
+    private async Task<bool> TenantUsesDedicatedPaymentRozWorkflowAsync(int menuId, CancellationToken ct)
+    {
+        if (!_tenant.TenantId.HasValue)
+            return false;
+
+        var tenantId = _tenant.TenantId.Value;
+        return await (
+            from access in _db.AccessFeatures.AsNoTracking()
+            join menuAccess in _db.StaffMenuAccesses.AsNoTracking() on access.StaffMenuAccessId equals menuAccess.Id
+            join staff in _db.StaffVacancies.AsNoTracking() on menuAccess.StaffId equals staff.StaffId
+            join feature in _db.Features.AsNoTracking() on access.PermissionId equals feature.PermissionId
+            where staff.TenantId == tenantId
+                  && menuAccess.MenuId == menuId
+                  && menuAccess.IsAllow
+                  && (feature.FeatureKey.EndsWith("_PROCESS") || feature.FeatureKey.EndsWith("_SETTLE"))
+            select access.Id
+        ).AnyAsync(ct);
     }
 
     private async Task<IActionResult?> GuardPaymentReverseAuthorityAsync(string? pinCode, CancellationToken ct)

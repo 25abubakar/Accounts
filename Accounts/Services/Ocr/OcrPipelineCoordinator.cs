@@ -57,19 +57,11 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "Availity");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var existing = await _store.FindExistingCheckAsync(checkNo, "AVAILITY Docs", orgId, ct);
-
-            int uploadId;
-            bool isAlreadyExist = false;
-
-            if (existing != null && existing.Value.Exists)
+            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+                pdfBytes, fileName, parsed, checkNo, "AVAILITY Docs", orgId, userId, ct);
+            if (duplicateBlocked)
             {
-                isAlreadyExist = true;
-                uploadId = await _store.UpsertDocumentAsync(pdfBytes, fileName, parsed, existing.Value.HeaderId, existing.Value.UploadId, orgId, userId, ct);
-            }
-            else
-            {
-                uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
+                return DuplicateUploadResult(fileName, checkNo);
             }
 
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
@@ -87,10 +79,12 @@ public sealed class OcrPipelineCoordinator
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "AVAILITY", orgId, userId, ct);
+            AppendNoPostWarning(postResult);
 
             return new OcrUploadResult
             {
                 Success = true,
+                Status = ResolvePostingStatus(postResult),
                 IsAlreadyExist = isAlreadyExist,
                 SavedDocumentId = uploadId,
                 CheckEFT = checkNo,
@@ -125,22 +119,12 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "CCA");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var existing = await _store.FindExistingCheckAsync(checkNo, "CCA Docs", orgId, ct);
-
-            // Rule: CCA refuses duplicate check
-            if (existing != null && existing.Value.Exists)
+            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+                pdfBytes, fileName, parsed, checkNo, "CCA Docs", orgId, userId, ct);
+            if (duplicateBlocked)
             {
-                return new OcrUploadResult
-                {
-                    Success = false,
-                    IsAlreadyExist = true,
-                    FileName = fileName,
-                    CheckEFT = checkNo,
-                    Error = $"Check {checkNo} already exists in CCA records. Duplicate not allowed."
-                };
+                return DuplicateUploadResult(fileName, checkNo);
             }
-
-            var uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
             if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
             {
@@ -156,11 +140,13 @@ public sealed class OcrPipelineCoordinator
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "CCA", orgId, userId, ct);
+            AppendNoPostWarning(postResult);
 
             return new OcrUploadResult
             {
                 Success = true,
-                IsAlreadyExist = false,
+                Status = ResolvePostingStatus(postResult),
+                IsAlreadyExist = isAlreadyExist,
                 SavedDocumentId = uploadId,
                 CheckEFT = checkNo,
                 FileName = fileName,
@@ -194,19 +180,11 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "LaSalle");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var existing = await _store.FindExistingCheckAsync(checkNo, "Lassale Docs", orgId, ct);
-
-            int uploadId;
-            bool isAlreadyExist = false;
-
-            if (existing != null && existing.Value.Exists)
+            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+                pdfBytes, fileName, parsed, checkNo, "Lassale Docs", orgId, userId, ct);
+            if (duplicateBlocked)
             {
-                isAlreadyExist = true;
-                uploadId = await _store.UpsertDocumentAsync(pdfBytes, fileName, parsed, existing.Value.HeaderId, existing.Value.UploadId, orgId, userId, ct);
-            }
-            else
-            {
-                uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
+                return DuplicateUploadResult(fileName, checkNo);
             }
 
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
@@ -224,10 +202,12 @@ public sealed class OcrPipelineCoordinator
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "LASALLE", orgId, userId, ct);
+            AppendNoPostWarning(postResult);
 
             return new OcrUploadResult
             {
                 Success = true,
+                Status = ResolvePostingStatus(postResult),
                 IsAlreadyExist = isAlreadyExist,
                 SavedDocumentId = uploadId,
                 CheckEFT = checkNo,
@@ -291,19 +271,11 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "Zelis");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var existing = await _store.FindExistingCheckAsync(checkNo, "Zelis Docs", orgId, ct);
-
-            int uploadId;
-            bool isAlreadyExist = false;
-
-            if (existing != null && existing.Value.Exists)
+            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+                pdfBytes, fileName, parsed, checkNo, "Zelis Docs", orgId, userId, ct);
+            if (duplicateBlocked)
             {
-                isAlreadyExist = true;
-                uploadId = await _store.UpsertDocumentAsync(pdfBytes, fileName, parsed, existing.Value.HeaderId, existing.Value.UploadId, orgId, userId, ct);
-            }
-            else
-            {
-                uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
+                return DuplicateUploadResult(fileName, checkNo);
             }
 
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
@@ -321,10 +293,12 @@ public sealed class OcrPipelineCoordinator
             }
 
             var postResult = await _posting.PostAsync(parsed, uploadId, "ZELIS", orgId, userId, ct);
+            AppendNoPostWarning(postResult);
 
             return new OcrUploadResult
             {
                 Success = true,
+                Status = ResolvePostingStatus(postResult),
                 IsAlreadyExist = isAlreadyExist,
                 SavedDocumentId = uploadId,
                 CheckEFT = checkNo,
@@ -360,20 +334,17 @@ public sealed class OcrPipelineCoordinator
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
 
-            // Health Net re-uploads reuse the tenant/source/check record rather than
-            // duplicating the OCR header and financial posting identity.
-            var existing = await _store.FindExistingCheckAsync(checkNo, "HEALTH NET Docs", orgId, ct);
-            var uploadId = existing.HasValue && existing.Value.Exists
-                ? await _store.UpsertDocumentAsync(
-                    pdfBytes,
-                    fileName,
-                    parsed,
-                    existing.Value.HeaderId,
-                    existing.Value.UploadId,
-                    orgId,
-                    userId,
-                    ct)
-                : await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
+            var (uploadId, _, duplicateBlocked) = await ResolveOcrUploadAsync(
+                pdfBytes, fileName, parsed, checkNo, "HEALTH NET Docs", orgId, userId, ct);
+            if (duplicateBlocked)
+            {
+                return new HealthNetFileResult
+                {
+                    FileName = fileName,
+                    Status = "Failed",
+                    Error = OcrEobDuplicatePolicy.DuplicateUploadMessage
+                };
+            }
 
             // Receipt
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
@@ -423,6 +394,67 @@ public sealed class OcrPipelineCoordinator
             };
         }
     }
+
+    private async Task<(int UploadId, bool IsCorrection, bool DuplicateBlocked)> ResolveOcrUploadAsync(
+        byte[] pdfBytes,
+        string fileName,
+        ParsedEobHeader parsed,
+        string checkNo,
+        string source,
+        int orgId,
+        string? userId,
+        CancellationToken ct)
+    {
+        var existing = await _store.FindExistingCheckAsync(checkNo, source, orgId, ct);
+        if (existing == null)
+        {
+            var uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
+            return (uploadId, false, false);
+        }
+
+        var incomingAmount = OcrEobDuplicatePolicy.GetDocumentAmount(parsed);
+        if (OcrEobDuplicatePolicy.IsExactDuplicate(
+                existing.EobDate, existing.TotPaidAmt, parsed.StatementDate, incomingAmount))
+        {
+            return (0, true, true);
+        }
+
+        if (existing.UploadId <= 0)
+        {
+            var uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
+            return (uploadId, false, false);
+        }
+
+        var updatedId = await _store.UpsertDocumentAsync(
+            pdfBytes, fileName, parsed, existing.HeaderId, existing.UploadId, orgId, userId, ct);
+        return (updatedId, true, false);
+    }
+
+    private static void AppendNoPostWarning(PostingResult postResult)
+    {
+        if (postResult.PostedCount == 0 && postResult.SkippedCount > 0 &&
+            !postResult.Warnings.Any(w => w.Contains("No billed line match", StringComparison.OrdinalIgnoreCase)))
+        {
+            postResult.Warnings.Insert(0,
+                "The PDF was saved but no lines were posted to billing. Confirm account number, DOS, CPT, and policy match existing claims.");
+        }
+    }
+
+    private static string ResolvePostingStatus(PostingResult postResult)
+    {
+        if (postResult.PostedCount == 0)
+            return "NeedsReview";
+        return postResult.SkippedCount > 0 ? "Partial" : "Successful";
+    }
+
+    private static OcrUploadResult DuplicateUploadResult(string fileName, string checkNo) => new()
+    {
+        Success = false,
+        IsAlreadyExist = true,
+        FileName = fileName,
+        CheckEFT = checkNo,
+        Error = OcrEobDuplicatePolicy.DuplicateUploadMessage
+    };
 
     private static void EnsureCheckIdentity(ParsedEobHeader parsed, string fileName)
     {

@@ -28,6 +28,108 @@ public sealed class BillingServicesService : IBillingServicesService
             SpListQuery.DateNullable("@DateTo", dateTo));
     }
 
+    public async Task<IReadOnlyList<BillingReProcessApptAmountApiRow>> ListReProcessApptAmountDetailsAsync(
+        int tenantId,
+        int apptId,
+        CancellationToken ct = default)
+    {
+        if (apptId <= 0)
+            return Array.Empty<BillingReProcessApptAmountApiRow>();
+
+        var rows = await SpListQuery.ExecAsync<BillingReProcessApptAmountDetailDto>(
+            _db,
+            "EXEC dbo.usp_Billing_ReProcess_ApptAmountDetails_List @TenantId, @ApptId",
+            ct,
+            SpListQuery.TenantId(tenantId),
+            SpListQuery.Int("@ApptId", apptId));
+
+        var filtered = await ApplyReProcessApptAmountFiltersAsync(tenantId, rows, ct);
+        return filtered.Select(MapReProcessApptAmountApiRow).ToList();
+    }
+
+    private static BillingReProcessApptAmountApiRow MapReProcessApptAmountApiRow(BillingReProcessApptAmountDetailDto r) =>
+        new()
+        {
+            detailId = r.DetailId,
+            id = r.Id,
+            apptId = r.ApptId,
+            codes = r.Codes ?? "",
+            modifiers = r.Modifiers ?? "",
+            insType = r.InsType ?? "",
+            carrierName = r.CarrierName ?? "",
+            insName = r.InsName ?? "",
+            policyNumber = r.PolicyNumber ?? "",
+            unit = r.Unit is > 0 ? r.Unit : 1,
+            t_ClaimAmount = r.T_ClaimAmount,
+            tIn_Rate = r.TIn_Rate,
+            tIns_Amount = r.TIns_Amount,
+            claimPaid_Amt = r.ClaimPaid_Amt,
+            claimPt_R = r.ClaimPt_R,
+            coins = r.Coins,
+            deduction = r.Deduction,
+            totBalance_amt = r.TotBalance_amt,
+            totGrpAmt = r.TotGrpAmt,
+            calcCodeBalance = r.CalcCodeBalance,
+            grp_Codes = r.Grp_Codes ?? "",
+            eob_Status = r.Eob_Status ?? "",
+            eob_StatusColorCode = r.Eob_StatusColorCode,
+            eob_StatusFontColor = r.Eob_StatusFontColor,
+            fillSource = r.FillSource ?? "",
+            remarks = r.Remarks ?? "",
+            load_Date = r.Load_Date,
+            attachment = r.Attachment ?? "",
+        };
+
+    private async Task<IReadOnlyList<BillingReProcessApptAmountDetailDto>> ApplyReProcessApptAmountFiltersAsync(
+        int tenantId,
+        IReadOnlyList<BillingReProcessApptAmountDetailDto> rows,
+        CancellationToken ct)
+    {
+        if (rows.Count == 0)
+            return rows;
+
+        var detailIds = rows
+            .Where(x => x.DetailId.HasValue)
+            .Select(x => x.DetailId!.Value)
+            .Distinct()
+            .ToList();
+
+        if (detailIds.Count > 0)
+        {
+            var closedIds = await _db.BillingPaymentRows.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && detailIds.Contains(x.Id) && x.IsClosed == true)
+                .Select(x => x.Id)
+                .ToListAsync(ct);
+
+            if (closedIds.Count > 0)
+            {
+                rows = rows
+                    .Where(x => !x.DetailId.HasValue || !closedIds.Contains(x.DetailId.Value))
+                    .ToList();
+            }
+        }
+
+        var canonicalHealthNet = rows
+            .Where(x => x.DetailId.HasValue
+                        && !string.IsNullOrWhiteSpace(x.ECheckNo)
+                        && string.Equals(x.FillSource, "HEALTH NET Docs", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(x => (x.Id, ECheckNo: x.ECheckNo!.Trim()))
+            .ToDictionary(g => g.Key, g => g.Min(r => r.DetailId!.Value));
+
+        return rows.Where(x =>
+        {
+            if (!x.DetailId.HasValue
+                || string.IsNullOrWhiteSpace(x.ECheckNo)
+                || !string.Equals(x.FillSource ?? "", "HEALTH NET Docs", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var key = (x.Id, x.ECheckNo!.Trim());
+            return !canonicalHealthNet.TryGetValue(key, out var keepId) || x.DetailId.Value == keepId;
+        }).ToList();
+    }
+
     public async Task<IReadOnlyList<BillingCptsProcessedRowDto>> ListCptsProcessedAsync(
         int tenantId,
         DateOnly? dateTo,
@@ -62,12 +164,14 @@ public sealed class BillingServicesService : IBillingServicesService
                 r.Id,
                 r.RuleGroup AS RuleKey,
                 r.StatusId,
-                COALESCE(st.Name, '') AS StatusName,
+                COALESCE(st.StatusName, '') AS StatusName,
                 r.MixedDefaultStatusId,
+                COALESCE(md.StatusName, '') AS MixedDefaultStatusName,
                 r.SortOrder,
                 r.IsActive
             FROM dbo.tblEobStatusNeglectRule r WITH (NOLOCK)
-            LEFT JOIN PlatformSettings.Statuses st WITH (NOLOCK) ON r.StatusId = st.Id
+            LEFT JOIN dbo.tblStatus st WITH (NOLOCK) ON st.Id = r.StatusId
+            LEFT JOIN dbo.tblStatus md WITH (NOLOCK) ON md.Id = r.MixedDefaultStatusId
             ORDER BY r.RuleGroup, r.SortOrder, r.StatusId;";
 
         return await _db.Database.SqlQueryRaw<BillingStatusRuleDto>(sql).ToListAsync(ct);
@@ -82,12 +186,14 @@ public sealed class BillingServicesService : IBillingServicesService
                 r.Id,
                 r.RuleGroup AS RuleKey,
                 r.StatusId,
-                COALESCE(st.Name, '') AS StatusName,
+                COALESCE(st.StatusName, '') AS StatusName,
                 r.MixedDefaultStatusId,
+                COALESCE(md.StatusName, '') AS MixedDefaultStatusName,
                 r.SortOrder,
                 r.IsActive
             FROM dbo.tblEobStatusNeglectRule r WITH (NOLOCK)
-            LEFT JOIN PlatformSettings.Statuses st WITH (NOLOCK) ON r.StatusId = st.Id
+            LEFT JOIN dbo.tblStatus st WITH (NOLOCK) ON st.Id = r.StatusId
+            LEFT JOIN dbo.tblStatus md WITH (NOLOCK) ON md.Id = r.MixedDefaultStatusId
             WHERE r.Id = {0};";
 
         return await _db.Database.SqlQueryRaw<BillingStatusRuleDto>(sql, id).FirstOrDefaultAsync(ct);
@@ -127,6 +233,11 @@ public sealed class BillingServicesService : IBillingServicesService
 
         if (request.Id > 0)
         {
+            if (string.IsNullOrWhiteSpace(request.RuleKey))
+            {
+                return new BillingServiceActionResultDto { Success = false, Message = "Rule key is required." };
+            }
+
             var entity = await _db.BillingEobStatusRules
                 .FirstOrDefaultAsync(x => x.Id == request.Id, ct);
 
@@ -205,20 +316,46 @@ public sealed class BillingServicesService : IBillingServicesService
     public async Task<IReadOnlyList<BillingStatusOptionDto>> ListStatusOptionsAsync(
         CancellationToken ct = default)
     {
-        // Use PlatformSettings (canonical) — includes ColorCode/FontColor for badge rendering.
+        // Legacy EobStatusNeglectRule dropdown: vgetProcessStatus ProcessId = 20.
         const string sql = @"
             SELECT
-                ps.StatusId AS Id,
-                COALESCE(st.Name, '') AS Text,
-                c.ColorCode,
-                c.FontColor
-            FROM PlatformSettings.ProcessStatuses ps
-            INNER JOIN PlatformSettings.Statuses st ON st.Id = ps.StatusId
-            LEFT JOIN PlatformSettings.Colors c ON c.Id = ps.ColorId
-            WHERE ps.ProcessId = 20
-            ORDER BY st.Name ASC;";
+                v.StatusId AS Id,
+                MAX(COALESCE(v.StatusName, N'')) AS Text,
+                MAX(v.ColorCode) AS ColorCode,
+                MAX(v.FontColor) AS FontColor
+            FROM dbo.vgetProcessStatus v WITH (NOLOCK)
+            WHERE v.ProcessId = 20 AND v.StatusId IS NOT NULL
+            GROUP BY v.StatusId
+            ORDER BY MAX(v.StatusName) ASC;";
 
         return await _db.Database.SqlQueryRaw<BillingStatusOptionDto>(sql).ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<BillingStatusOptionDto>> ListWorkflowStatusOptionsAsync(
+        string workflowKey,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(workflowKey))
+            return Array.Empty<BillingStatusOptionDto>();
+
+        const string sql = @"
+            SELECT
+                optionRow.StatusId AS Id,
+                MAX(COALESCE(statusRow.StatusName, N'')) AS Text,
+                MAX(statusRow.ColorCode) AS ColorCode,
+                MAX(statusRow.FontColor) AS FontColor
+            FROM dbo.tblBillingWorkflowStatusOption optionRow WITH (NOLOCK)
+            INNER JOIN dbo.vgetProcessStatus statusRow WITH (NOLOCK)
+                ON statusRow.ProcessId = 20
+               AND statusRow.StatusId = optionRow.StatusId
+            WHERE optionRow.WorkflowKey = {0}
+              AND optionRow.IsActive = 1
+            GROUP BY optionRow.StatusId, optionRow.DisplayOrder
+            ORDER BY optionRow.DisplayOrder, optionRow.StatusId;";
+
+        return await _db.Database
+            .SqlQueryRaw<BillingStatusOptionDto>(sql, workflowKey.Trim().ToUpperInvariant())
+            .ToListAsync(ct);
     }
 
     // ── Child 4: Call List ──────────────────────────────────────────────────────
@@ -272,14 +409,16 @@ public sealed class BillingServicesService : IBillingServicesService
     // ── Child 8: Mics Report ────────────────────────────────────────────────────
     public async Task<IReadOnlyList<BillingMicsReportRowDto>> ListMicsReportAsync(
         int tenantId,
+        DateOnly? dateFrom,
         DateOnly? dateTo,
         CancellationToken ct = default)
     {
         return await SpListQuery.ExecAsync<BillingMicsReportRowDto>(
             _db,
-            "EXEC dbo.usp_Billing_MicsReport_List @TenantId = @TenantId, @DateTo = @DateTo",
+            "EXEC dbo.usp_Billing_MicsReport_List @TenantId = @TenantId, @DateFrom = @DateFrom, @DateTo = @DateTo",
             ct,
             SpListQuery.TenantId(tenantId),
+            SpListQuery.DateNullable("@DateFrom", dateFrom),
             SpListQuery.DateNullable("@DateTo", dateTo));
     }
 
@@ -290,6 +429,7 @@ public sealed class BillingServicesService : IBillingServicesService
         DateOnly? dateTo,
         CancellationToken ct = default)
     {
+        _db.Database.SetCommandTimeout(300);
         return await SpListQuery.ExecAsync<BillingClaimMasterListRowDto>(
             _db,
             "EXEC dbo.usp_Billing_ClaimMasterList_List @TenantId = @TenantId, @DateFrom = @DateFrom, @DateTo = @DateTo",

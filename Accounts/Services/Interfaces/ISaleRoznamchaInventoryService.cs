@@ -15,7 +15,13 @@ public interface ISaleRoznamchaInventoryService
         CancellationToken ct = default);
 
     Task<IReadOnlyList<SaleRoznamchaInventoryPurchaseRow>> ListPurchasesAsync(
-        int? companyId, int? platformId, int? productCategoryId,
+        int? companyId,
+        int? platformId,
+        int? productCategoryId,
+        bool eMarketingOnly = true,
+        CancellationToken ct = default);
+
+    Task<IReadOnlyList<SaleRoznamchaDailySaleLotRow>> ListAvailableLotsForDailySaleAsync(
         CancellationToken ct = default);
 
     Task<SaleRoznamchaInventoryRow> SaveProductAsync(
@@ -26,6 +32,42 @@ public interface ISaleRoznamchaInventoryService
     Task<SaleRoznamchaInventoryRow> AddStockAsync(
         long id,
         AddSaleRoznamchaStockRequest request,
+        CancellationToken ct = default);
+
+    Task<string> PreviewLotNumberAsync(
+        long productId,
+        int platformId,
+        int productCategoryId,
+        DateOnly purchasedDate,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Product-aware lot prefix (platform / category / product / year) from Payment (ROZ) chart
+    /// accounts: department parent + product child under Amazon (H).
+    /// </summary>
+    Task<string> PreviewLotNumberForChartAccountAsync(
+        int productChartAccountId,
+        int? departmentChartAccountId,
+        DateOnly purchasedDate,
+        CancellationToken ct = default);
+
+    Task<(long ProductId, int PlatformId, int ProductCategoryId)> ResolveCatalogFromChartAccountAsync(
+        int productChartAccountId,
+        int? departmentChartAccountId,
+        CancellationToken ct = default);
+
+    Task<long> ResolveProductIdInCategoryAsync(
+        int productChartAccountId,
+        int productCategoryId,
+        int platformId,
+        CancellationToken ct = default);
+
+    Task ValidatePlatformCategoryMappingAsync(int platformId, int productCategoryId, CancellationToken ct = default);
+
+    Task ValidatePlatformProductSelectionAsync(
+        long productId,
+        int platformId,
+        int productCategoryId,
         CancellationToken ct = default);
 
     Task<SaleRoznamchaPurchaseImportResult> ImportPurchasesAsync(

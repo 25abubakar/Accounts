@@ -89,13 +89,36 @@ public sealed class SaleRoznamchaPurchaseImport : ITenantEntity
     public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
 }
 
-[Table("PaymentRoznamcha")]
+[Table("SaleRoznamchaInventoryPlatformBatches")]
+public sealed class SaleRoznamchaInventoryPlatformBatch : ITenantEntity
+{
+    [Key] public long Id { get; set; }
+    public int TenantId { get; set; }
+    public long RoznamchaEntryId { get; set; }
+    public int PlatformId { get; set; }
+    public int ProductCategoryId { get; set; }
+    [MaxLength(50)] public string? LotNumber { get; set; }
+    [MaxLength(100)] public string? Reference { get; set; }
+    public int ProductCount { get; set; }
+    [Column(TypeName = "decimal(18,4)")] public decimal TotalQuantity { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal TotalPurchaseCost { get; set; }
+    public int CurrencyId { get; set; }
+    public int FromAccountId { get; set; }
+    public DateOnly PurchasedDate { get; set; }
+    [MaxLength(1000)] public string? Description { get; set; }
+    [MaxLength(450)] public string? CreatedByUserId { get; set; }
+    public DateTime CreatedOnUtc { get; set; } = DateTime.UtcNow;
+    public ICollection<SaleRoznamchaStockReceipt> StockReceipts { get; set; } = [];
+}
+
+[Table("SaleRoznamchaStockReceipts")]
 public sealed class SaleRoznamchaStockReceipt : ITenantEntity
 {
     [Key] public long Id { get; set; }
     public int TenantId { get; set; }
     public long ProductId { get; set; }
     [MaxLength(100)] public string? Reference { get; set; }
+    [MaxLength(50)] public string? LotNumber { get; set; }
     [Column(TypeName = "decimal(18,4)")] public decimal PurchasedQuantity { get; set; }
     [Column(TypeName = "decimal(18,4)")] public decimal RemainingQuantity { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal UnitCost { get; set; }
@@ -106,6 +129,7 @@ public sealed class SaleRoznamchaStockReceipt : ITenantEntity
     public int FromAccountId { get; set; }
     public int? ToAccountId { get; set; }
     public long? RoznamchaEntryId { get; set; }
+    public long? PlatformBatchId { get; set; }
     [MaxLength(1000)] public string? Description { get; set; }
     [MaxLength(260)] public string? AttachmentOriginalName { get; set; }
     [MaxLength(260)] public string? AttachmentStoredName { get; set; }
@@ -159,6 +183,7 @@ public sealed class SaleRoznamchaDailySale : ITenantEntity
     [Key] public long Id { get; set; }
     public int TenantId { get; set; }
     public long? InvoiceId { get; set; }
+    public long? RoznamchaEntryId { get; set; }
     public long ProductId { get; set; }
     public int SaleStatusId { get; set; }
     [MaxLength(100)] public string? MarketplaceCompanyId { get; set; }
@@ -219,6 +244,11 @@ public sealed class SaleRoznamchaInvoice : ITenantEntity
     [Column(TypeName = "decimal(18,2)")] public decimal OtherAmount { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal PromotionAmount { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal RtoChargeAmount { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal TaxAmount { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal FeeAmount { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal DiscountAmount { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal ShippingAmount { get; set; }
+    [Column(TypeName = "decimal(18,2)")] public decimal ChargesAmount { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal ItemsSubtotal { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal TotalAdditions { get; set; }
     [Column(TypeName = "decimal(18,2)")] public decimal TotalDeductions { get; set; }
@@ -226,6 +256,17 @@ public sealed class SaleRoznamchaInvoice : ITenantEntity
     public int? TransactionTypeId { get; set; }
     public int? PaidStatusId { get; set; }
     public int? ToAccountId { get; set; }
+    [MaxLength(200)] public string? Location { get; set; }
+    [MaxLength(200)] public string? LocationFrom { get; set; }
+    [MaxLength(100)] public string? PaymentId { get; set; }
+    [MaxLength(200)] public string? BuyerName { get; set; }
+    [MaxLength(50)] public string? BuyerTelephone { get; set; }
+    [MaxLength(254)] public string? BuyerEmail { get; set; }
+    [MaxLength(500)] public string? BuyerAddress { get; set; }
+    [MaxLength(100)] public string? BuyerCity { get; set; }
+    [MaxLength(100)] public string? BuyerState { get; set; }
+    [MaxLength(30)] public string? BuyerZip { get; set; }
+    [MaxLength(100)] public string? BuyerCountry { get; set; }
     [MaxLength(100)] public string? InterProReference { get; set; }
     [MaxLength(100)] public string? OrderReference { get; set; }
     public DateOnly? SaleDate { get; set; }
@@ -289,6 +330,17 @@ public sealed class SaleRoznamchaChargeLabel : ITenantEntity
     public int SortOrder { get; set; }
     public bool IsActive { get; set; } = true;
     public ICollection<SaleRoznamchaDailySaleCharge> Charges { get; set; } = [];
+}
+
+[Table("SaleRoznamchaLocations")]
+public sealed class SaleRoznamchaLocation : ITenantEntity
+{
+    [Key] public int Id { get; set; }
+    public int TenantId { get; set; }
+    [Required, MaxLength(30)] public string Code { get; set; } = string.Empty;
+    [Required, MaxLength(100)] public string Name { get; set; } = string.Empty;
+    public int SortOrder { get; set; }
+    public bool IsActive { get; set; } = true;
 }
 
 [Table("SaleRoznamchaTransactionDateLabels")]

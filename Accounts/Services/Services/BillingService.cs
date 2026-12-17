@@ -9,10 +9,14 @@ namespace Accounts.Services.Services;
 public sealed class BillingService : IBillingService
 {
     private readonly ApplicationDbContext _db;
+    private readonly IBillingRozExcelService _rozExcel;
+    private readonly IRoznamchaService _roznamcha;
 
-    public BillingService(ApplicationDbContext db)
+    public BillingService(ApplicationDbContext db, IBillingRozExcelService rozExcel, IRoznamchaService roznamcha)
     {
         _db = db;
+        _rozExcel = rozExcel;
+        _roznamcha = roznamcha;
     }
 
     public async Task<IReadOnlyList<BillingReceiptRozListRow>> ListBillingReceiptRozAsync(
@@ -39,45 +43,39 @@ public sealed class BillingService : IBillingService
         string? userId,
         CancellationToken ct = default)
     {
-        var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
-        if (!billingCategoryId.HasValue)
+        if (!await BillingCategoryResolver.IsBillingRozEnabledAsync(_db, tenantId, ct))
             return 0;
 
-        IQueryable<RoznamchaEntry> query = BillingCategoryResolver.ApplyBillingCategoryFilter(
-            _db.RoznamchaEntries.Where(x => x.TenantId == tenantId && !x.IsDeleted && !x.IsSettled),
-            _db,
+        if (!request.DateFrom.HasValue || !request.DateTo.HasValue)
+        {
+            if (request.Ids.Count == 0)
+                return 0;
+            var dates = await BillingCategoryResolver.ApplyBillingCategoryFilter(
+                    _db.RoznamchaEntries.AsNoTracking()
+                        .Where(x => x.TenantId == tenantId && request.Ids.Contains(x.Id)),
+                    _db,
+                    tenantId,
+                    (await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct))!.Value)
+                .Select(x => x.TransDate)
+                .ToListAsync(ct);
+            if (dates.Count == 0)
+                return 0;
+            request.DateFrom = dates.Min();
+            request.DateTo = dates.Max();
+        }
+
+        if (request.DateTo!.Value < request.DateFrom!.Value)
+            return 0;
+
+        // Legacy billing settlement runs through Roz Excel bank match (billing receipts only).
+        var result = await _rozExcel.SettleReceiptRozWithBankAsync(
             tenantId,
-            billingCategoryId.Value);
-
-        if (request.Ids.Count > 0)
-        {
-            query = query.Where(x => request.Ids.Contains(x.Id));
-        }
-        else if (request.DateFrom.HasValue && request.DateTo.HasValue)
-        {
-            query = query.Where(x => x.TransDate >= request.DateFrom.Value && x.TransDate <= request.DateTo.Value);
-        }
-        else
-        {
-            return 0;
-        }
-
-        var entries = await query.ToListAsync(ct);
-        if (entries.Count == 0) return 0;
-
-        foreach (var entry in entries)
-        {
-            entry.IsSettled = true;
-            if (!string.IsNullOrWhiteSpace(request.Remarks))
-            {
-                entry.Remarks = string.IsNullOrWhiteSpace(entry.Remarks)
-                    ? request.Remarks
-                    : $"{entry.Remarks} | {request.Remarks}";
-            }
-        }
-
-        await _db.SaveChangesAsync(ct);
-        return entries.Count;
+            request.DateFrom.Value,
+            request.DateTo.Value,
+            userId,
+            request.Ids.Count > 0 ? request.Ids : null,
+            ct);
+        return result.MatchedCount;
     }
 
     public async Task<int> UnsettleReceiptRozAsync(
@@ -91,20 +89,49 @@ public sealed class BillingService : IBillingService
         if (!billingCategoryId.HasValue)
             return 0;
 
-        var entries = await BillingCategoryResolver.ApplyBillingCategoryFilter(
-                _db.RoznamchaEntries.Where(x => x.TenantId == tenantId && ids.Contains(x.Id)),
+        var scopedIds = await BillingCategoryResolver.ApplyBillingCategoryFilter(
+                _db.RoznamchaEntries.AsNoTracking()
+                    .Where(x => x.TenantId == tenantId && ids.Contains(x.Id)),
                 _db,
                 tenantId,
                 billingCategoryId.Value)
+            .Select(x => x.Id)
             .ToListAsync(ct);
+        if (scopedIds.Count == 0)
+            return 0;
 
-        foreach (var entry in entries)
+        var count = await _roznamcha.ReversePaymentSettlementAsync(
+            2,
+            scopedIds,
+            "Billing receipt unsettle.",
+            ct);
+
+        var refs = await _db.RoznamchaEntries.AsNoTracking()
+            .Where(x => scopedIds.Contains(x.Id) && x.Ref != null && x.Ref != "")
+            .Select(x => x.Ref!)
+            .Distinct()
+            .ToListAsync(ct);
+        if (refs.Count > 0)
         {
-            entry.IsSettled = false;
+            var now = DateTime.UtcNow;
+            var stagedRows = await _db.BillingRoznamchas
+                .Where(x => (x.TenantId == tenantId || x.OrganizationId == tenantId)
+                    && x.isSettled == true
+                    && x.Ref != null
+                    && refs.Contains(x.Ref))
+                .ToListAsync(ct);
+            foreach (var stagedRow in stagedRows)
+            {
+                stagedRow.isSettled = false;
+                stagedRow.StatusId = null;
+                stagedRow.UpdatedBy = userId;
+                stagedRow.UpdatedDate = now;
+            }
+
+            await _db.SaveChangesAsync(ct);
         }
 
-        await _db.SaveChangesAsync(ct);
-        return entries.Count;
+        return count;
     }
 
     public async Task<bool> UpdateStatusAsync(

@@ -58,7 +58,7 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
     private static string GetFillSource(string? source) => source switch
     {
         "AVAILITY Docs" => "AVAILITY Docs",
-        "CCA Docs" => "CCADocs",
+        "CCA Docs" => "CCA Docs",
         "Lassale Docs" => "Lassale Docs",
         "Zelis Docs" => "Zelis Docs",
         "HEALTH NET Docs" => "HEALTH NET Docs",
@@ -739,9 +739,8 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
 
     public async Task<List<EobGroupCodeRuleDto>> ListGroupCodeRulesAsync(int orgId, CancellationToken ct = default) =>
         await _db.EobGrpCodeRules.AsNoTracking()
-            .Where(x => x.OrgId == orgId || x.OrgId == null)
-            .OrderBy(x => x.GroupCode ?? x.ExplanationCodeKey)
-            .ThenBy(x => x.Code)
+            .Where(x => x.OrgId == orgId)
+            .OrderBy(x => x.Id)
             .Select(x => new EobGroupCodeRuleDto
             {
                 Id = x.Id,
@@ -906,7 +905,7 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
         await tx.CommitAsync(ct);
     }
 
-    public async Task<(bool Exists, int HeaderId, int UploadId)?> FindExistingCheckAsync(
+    public async Task<OcrExistingEob?> FindExistingCheckAsync(
         string checkEFT,
         string source,
         int orgId,
@@ -926,7 +925,13 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
                 .OrderByDescending(x => x.Id)
                 .FirstOrDefaultAsync(ct);
             if (headerByUpload != null)
-                return (true, headerByUpload.Id, upload.Id);
+            {
+                return new OcrExistingEob(
+                    headerByUpload.Id,
+                    upload.Id,
+                    upload.Eob_Date ?? headerByUpload.StatementDate,
+                    upload.Tot_PaidAmt);
+            }
         }
 
         var header = await _db.OcrDocHeaders
@@ -934,10 +939,20 @@ public sealed class OcrDocumentStore : IOcrDocumentStore
             .OrderByDescending(x => x.Id)
             .FirstOrDefaultAsync(ct);
 
-        if (header != null)
-            return (true, header.Id, header.EobAttId ?? 0);
+        if (header == null) return null;
 
-        return null;
+        OcrUploadedRecord? linkedUpload = null;
+        if (header.EobAttId is > 0)
+        {
+            linkedUpload = await _db.OcrUploadedRecords.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == header.EobAttId && x.OrgId == orgId, ct);
+        }
+
+        return new OcrExistingEob(
+            header.Id,
+            linkedUpload?.Id ?? header.EobAttId ?? 0,
+            linkedUpload?.Eob_Date ?? header.StatementDate,
+            linkedUpload?.Tot_PaidAmt);
     }
 
     public async Task SetStatusAsync(int uploadId, int statusId, int orgId, CancellationToken ct = default)

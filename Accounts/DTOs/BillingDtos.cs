@@ -275,6 +275,7 @@ public sealed class BillingPatientRowDto
     public string? LastName { get; set; }
     public string? FullName { get; set; }
     public string? PatientType { get; set; }
+    public int? PatientTypeId { get; set; }
     public string? Office { get; set; }
     public string? PatientNumber { get; set; }
     public string? Phone { get; set; }
@@ -299,6 +300,21 @@ public sealed class CreatePatientAppointmentRequest
     public int? PtTypeId { get; set; }
     public string? ProviderName { get; set; }
     public string? InsuranceName { get; set; }
+}
+
+public sealed class EmrSyncResultDto
+{
+    public int EmrRows { get; set; }
+    public int Created { get; set; }
+    public int Updated { get; set; }
+    public int LegacyBackfilled { get; set; }
+    public int ParityDeleted { get; set; }
+    public int ParityBackfilled { get; set; }
+    public int AccountAppointmentCount { get; set; }
+    public int LegacyAppointmentCount { get; set; }
+    public int SyncedCount => Created + Updated;
+    public DateOnly DateFrom { get; set; }
+    public DateOnly DateTo { get; set; }
 }
 
 // ── Child 4: Billing Roz Excel DTOs ────────────────────────────────────────────
@@ -329,7 +345,7 @@ public sealed class BillingRozExcelSummaryDto
 
 public sealed class BillingClaimLogRowDto
 {
-    public long Id { get; set; }
+    public int Id { get; set; }
     public int ClaimId { get; set; }
     public int? StatusId { get; set; }
     public string? StatusName { get; set; }
@@ -355,6 +371,29 @@ public sealed class BillingBatchActionResultDto
     public bool Success { get; set; } = true;
     public int AffectedCount { get; set; }
     public string Message { get; set; } = string.Empty;
+}
+
+/// <summary>Legacy Patients/Create Payment → Duplicate Claims modal row.</summary>
+public sealed class BillingDuplicateClaimRowDto
+{
+    public int Id { get; set; }
+    public string? PatientNumber { get; set; }
+    public string? PatientName { get; set; }
+    public string? PatientType { get; set; }
+    public string? DateOfService { get; set; }
+    public string? Office { get; set; }
+    public string? PolicyNumber { get; set; }
+    public string? CptIcd { get; set; }
+    public string? GroupCodes { get; set; }
+    public decimal? ClaimAmount { get; set; }
+    public decimal? InsuranceAmount { get; set; }
+    public decimal? PaidAmount { get; set; }
+    public string? Status { get; set; }
+    public string? EobStatus { get; set; }
+    public string? EobCheckNumber { get; set; }
+    public int DuplicateGroupNo { get; set; }
+    public int DuplicateCount { get; set; }
+    public string? DuplicateRowType { get; set; }
 }
 
 public sealed class BillingBatchStatusRequest
@@ -384,6 +423,7 @@ public sealed class BillingReProcessRowDto
     public int Id { get; set; }
     public int PaymentId { get; set; }
     public int AppointmentId { get; set; }
+    public int ClaimId { get; set; }
     public bool IsClaimed { get; set; }
     public string PatientName { get; set; } = string.Empty;
     public string PatientNumber { get; set; } = string.Empty;
@@ -406,12 +446,94 @@ public sealed class BillingReProcessRowDto
     public string Attachment { get; set; } = string.Empty;
 }
 
+/// <summary>Raw SP row — column names must match SQL (no JsonPropertyName).</summary>
+public sealed class BillingReProcessApptAmountDetailDto
+{
+    public int? DetailId { get; set; }
+    public int Id { get; set; }
+    public int? ApptId { get; set; }
+    public string? PolicyNumber { get; set; }
+    public int? Unit { get; set; }
+    public decimal? CalcCodeBalance { get; set; }
+    public string? Codes { get; set; }
+    public decimal? Ins_Rate { get; set; }
+    public int? PatientId { get; set; }
+    public int? ClaimId { get; set; }
+    public int? InsCompId { get; set; }
+    public decimal? Claim_Amt { get; set; }
+    public decimal? Tot_ClaimAmt { get; set; }
+    public int? CarrierId { get; set; }
+    public string? InsType { get; set; }
+    public string? CarrierName { get; set; }
+    public string? InsName { get; set; }
+    public decimal? Ins_Amt { get; set; }
+    public string? Modifiers { get; set; }
+    public decimal? EobAllowedAmt { get; set; }
+    public DateTime? DOS { get; set; }
+    public string? PatientNo { get; set; }
+    public int? CodesId { get; set; }
+    public decimal? ClaimPaid_Amt { get; set; }
+    public decimal? ClaimPt_R { get; set; }
+    public decimal? Coins { get; set; }
+    public decimal? Deduction { get; set; }
+    public DateTime? Load_Date { get; set; }
+    public string? ECheckNo { get; set; }
+    public string? Eob_StatusColorCode { get; set; }
+    public string? Eob_StatusFontColor { get; set; }
+    public decimal? TIns_Amount { get; set; }
+    public decimal? T_ClaimAmount { get; set; }
+    public decimal? TIn_Rate { get; set; }
+    public string? Grp_Codes { get; set; }
+    public decimal? TotGrpAmt { get; set; }
+    public decimal? TotBalance_amt { get; set; }
+    public string? Eob_Status { get; set; }
+    public string? FillSource { get; set; }
+    public string? Remarks { get; set; }
+    public int? DocId { get; set; }
+    public string? DocUploadDate { get; set; }
+    public string? Attachment { get; set; }
+}
+
+/// <summary>API/grid row — property names match frontend DevExtreme dataField keys.</summary>
+public sealed class BillingReProcessApptAmountApiRow
+{
+    public int? detailId { get; set; }
+    public int id { get; set; }
+    public int? apptId { get; set; }
+    public string? codes { get; set; }
+    public string? modifiers { get; set; }
+    public string? insType { get; set; }
+    public string? carrierName { get; set; }
+    public string? insName { get; set; }
+    public string? policyNumber { get; set; }
+    public int? unit { get; set; }
+    public decimal? t_ClaimAmount { get; set; }
+    public decimal? tIn_Rate { get; set; }
+    public decimal? tIns_Amount { get; set; }
+    public decimal? claimPaid_Amt { get; set; }
+    public decimal? claimPt_R { get; set; }
+    public decimal? coins { get; set; }
+    public decimal? deduction { get; set; }
+    public decimal? totBalance_amt { get; set; }
+    public decimal? totGrpAmt { get; set; }
+    public decimal? calcCodeBalance { get; set; }
+    public string? grp_Codes { get; set; }
+    public string? eob_Status { get; set; }
+    public string? eob_StatusColorCode { get; set; }
+    public string? eob_StatusFontColor { get; set; }
+    public string? fillSource { get; set; }
+    public string? remarks { get; set; }
+    public DateTime? load_Date { get; set; }
+    public string? attachment { get; set; }
+}
+
 // ── Billing Services: Child 2 - CPT's Processed DTO ─────────────────────────
 public sealed class BillingCptsProcessedRowDto
 {
     public int Id { get; set; }
     public int PaymentId { get; set; }
     public int AppointmentId { get; set; }
+    public int ClaimId { get; set; }
     public bool IsClaimed { get; set; }
     public string PatientName { get; set; } = string.Empty;
     public string PatientNumber { get; set; } = string.Empty;
@@ -428,6 +550,8 @@ public sealed class BillingCptsProcessedRowDto
     public decimal PaidAmount { get; set; }
     public decimal PatientAmount { get; set; }
     public string SubmissionStatus { get; set; } = string.Empty;
+    public string StatusColorCode { get; set; } = string.Empty;
+    public string StatusFontColor { get; set; } = string.Empty;
     public string GroupCodes { get; set; } = string.Empty;
     public string Remarks { get; set; } = string.Empty;
     public DateTime? ProcessDate { get; set; }
@@ -477,6 +601,7 @@ public sealed class BillingStatusRuleDto
     public int StatusId { get; set; }
     public string StatusName { get; set; } = string.Empty;
     public int? MixedDefaultStatusId { get; set; }
+    public string MixedDefaultStatusName { get; set; } = string.Empty;
     public int? SortOrder { get; set; }
     public bool IsActive { get; set; }
 }
@@ -762,6 +887,26 @@ public sealed class BillingManualPaymentRequest
     public DateTime? PaymentDate { get; set; }
 }
 
+/// <summary>
+/// Exact result contract returned by dbo.usp_Billing_CodeStatusLog_List.
+/// Keep UI-only fields out of this type because SqlQueryRaw requires every
+/// mapped property to be present in the stored-procedure result set.
+/// </summary>
+public sealed class BillingCodeStatusLogSpRow
+{
+    public int Id { get; set; }
+    public int ApptCodeId { get; set; }
+    public int PaymentId { get; set; }
+    public int? StatusId { get; set; }
+    public string StatusName { get; set; } = string.Empty;
+    public string? Remarks { get; set; }
+    public DateTime? RemindDate { get; set; }
+    public string? CreatedBy { get; set; }
+    public DateTime? CreatedDate { get; set; }
+    public string? StatusColorCode { get; set; }
+    public string? StatusFontColor { get; set; }
+}
+
 public sealed class BillingCodeStatusLogRowDto
 {
     public int Id { get; set; }
@@ -775,6 +920,8 @@ public sealed class BillingCodeStatusLogRowDto
     public DateTime? CreatedDate { get; set; }
     public string? StatusColorCode { get; set; }
     public string? StatusFontColor { get; set; }
+    public bool IsDocument { get; set; }
+    public string? Attachment { get; set; }
 }
 
 public sealed class BillingMarkArRequest

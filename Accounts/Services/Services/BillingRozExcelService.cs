@@ -4,6 +4,7 @@ using Accounts.Models;
 using Accounts.Services.Interfaces;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using System.Data;
 
 namespace Accounts.Services.Services;
 
@@ -44,7 +45,7 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
             DateTime.TryParse(parts.Length > 4 ? parts[4].Trim() : "", out var transDate);
             if (transDate == default) transDate = DateTime.UtcNow;
 
-            var refNo = await _references.ReceiptReferenceAsync(tenantId, ct);
+            var refNo = await _references.AllocateReceiptReferenceAsync(tenantId, ct);
 
             var row = new BillingRoznamchaStaging
             {
@@ -84,62 +85,218 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
             SpListQuery.BitNullable("@IsSettled", isSettled));
     }
 
-    public async Task<int> SettleStagedIntoRoznamchaAsync(
+    public async Task<RoznamchaBankSettlementResult> SettleReceiptRozWithBankAsync(
         int tenantId,
-        List<int> ids,
+        DateOnly dateFrom,
+        DateOnly dateTo,
         string? userId,
+        IReadOnlyList<long>? entryIds = null,
         CancellationToken ct = default)
     {
-        IQueryable<BillingRoznamchaStaging> query = _db.BillingRoznamchas
-            .Where(x => (x.TenantId == tenantId || x.OrganizationId == tenantId) && (x.isSettled != true));
+        if (dateTo < dateFrom)
+            throw new ArgumentException("To date cannot be earlier than From date.");
 
-        if (ids.Count > 0)
+        // A serializable transaction prevents two concurrent requests from consuming
+        // the same bank row. The retry strategy is required by SQL Server resiliency.
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            query = query.Where(x => ids.Contains(x.Id));
-        }
+            await using var transaction = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
 
-        var stagedRows = await query.ToListAsync(ct);
-        if (stagedRows.Count == 0) return 0;
-
-        // Resolve Billing Category
-        var billingCategory = await _db.AccountsCategories.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId && (x.Name.ToLower() == "billing" || x.Code.ToLower() == "billing"), ct);
-
-        var receiptType = await _db.AccountsRoznamchaTypes.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.Code == "RECEIPT", ct);
-
-        // Fallback default bank or cash account
-        var defaultAccount = await _db.AccountsChartAccounts.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IsActive, ct);
-
-        int settledCount = 0;
-        foreach (var staged in stagedRows)
-        {
-            var rozEntry = new RoznamchaEntry
+            var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
+            if (!billingCategoryId.HasValue)
             {
-                TenantId = tenantId,
-                RoznamchaTypeId = receiptType?.Id ?? 2,
-                CategoryId = billingCategory?.Id,
-                FromAccountId = defaultAccount?.Id,
-                Ref = staged.Ref ?? await _references.ReceiptReferenceAsync(tenantId, ct),
-                Amount = staged.Amount,
-                TransDate = DateOnly.FromDateTime(staged.Trans_Date ?? DateTime.UtcNow),
-                EobCheckNo = staged.ChequeNo,
-                Descriptions = $"Imported from Billing Roz Excel - {staged.Ins_Name}",
-                IsSettled = true,
-                IsShow = true,
-                CreatedOnUtc = DateTime.UtcNow
+                return new RoznamchaBankSettlementResult
+                {
+                    Summary = "Billing category is not configured for this company."
+                };
+            }
+
+            var receiptTypeId = await _db.AccountsRoznamchaTypes.AsNoTracking()
+                .Where(x => x.Code == "RECEIPT")
+                .Select(x => (int?)x.Id)
+                .FirstOrDefaultAsync(ct) ?? 2;
+
+            var approvedStatusId = await RoznamchaStatusCatalog.Query(_db, "Receipt")
+                .Where(x => x.Code == "APPROVED" || x.Code == "APPROVE")
+                .Select(x => (int?)x.Id)
+                .FirstOrDefaultAsync(ct);
+            const int settledStatusId = 20;
+
+            IQueryable<RoznamchaEntry> entryQuery = BillingCategoryResolver.ApplyBillingCategoryFilter(
+                _db.RoznamchaEntries.Where(x =>
+                    x.TenantId == tenantId
+                    && x.RoznamchaTypeId == receiptTypeId
+                    && x.IsShow
+                    && !x.IsDeleted
+                    && !x.IsSettled
+                    && x.TransDate >= dateFrom
+                    && x.TransDate <= dateTo
+                    && ((x.UsdAmount ?? 0m) > 0m || (x.Amount ?? 0m) > 0m)
+                    && (x.IsApproved
+                        || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId))),
+                _db,
+                tenantId,
+                billingCategoryId.Value);
+
+            if (entryIds is { Count: > 0 })
+                entryQuery = entryQuery.Where(x => entryIds.Contains(x.Id));
+
+            var entries = await entryQuery
+                .OrderBy(x => x.TransDate)
+                .ThenBy(x => x.Id)
+                .ToListAsync(ct);
+
+            var pendingStaging = await _db.BillingRoznamchas
+                .Where(x => (x.TenantId == tenantId || x.OrganizationId == tenantId)
+                    && x.isSettled != true
+                    && x.Trans_Date >= dateFrom.ToDateTime(TimeOnly.MinValue)
+                    && x.Trans_Date <= dateTo.ToDateTime(TimeOnly.MaxValue))
+                .ToListAsync(ct);
+
+            // When Roz Excel has pending rows, only settle billing receipts tied to that batch.
+            if (pendingStaging.Count > 0)
+            {
+                entries = entries
+                    .Where(entry => pendingStaging.Any(staging => MatchesStagingRow(entry, staging)))
+                    .ToList();
+            }
+
+            var bankRows = await _db.BankStatements
+                .Where(x => x.TenantId == tenantId && !x.IsSettled)
+                .OrderBy(x => x.Id)
+                .ToListAsync(ct);
+
+            var now = DateTime.UtcNow;
+            var matched = 0;
+            var matchedEntries = new List<RoznamchaEntry>();
+
+            foreach (var entry in entries)
+            {
+                var amount = entry.UsdAmount.GetValueOrDefault() > 0m
+                    ? entry.UsdAmount!.Value
+                    : entry.Amount.GetValueOrDefault();
+                BankStatement? bank = null;
+                // Billing receipts historically keep the cheque/EFT number in either
+                // InstrumentNo or EobCheckNo, depending on how the row was created.
+                var instrument = (entry.InstrumentNo ?? entry.EobCheckNo)?.Trim();
+
+                if (!string.IsNullOrWhiteSpace(instrument))
+                {
+                    bank = bankRows.FirstOrDefault(x =>
+                        !x.IsSettled
+                        && !string.IsNullOrWhiteSpace(x.InstrumentNo)
+                        && string.Equals(x.InstrumentNo.Trim(), instrument, StringComparison.OrdinalIgnoreCase));
+                }
+
+                bank ??= bankRows.FirstOrDefault(x =>
+                    !x.IsSettled
+                    && x.Credit == amount
+                    && x.PostingDate == entry.TransDate);
+
+                if (bank == null)
+                {
+                    for (var day = 1; day <= 29 && bank == null; day++)
+                    {
+                        var matchDate = entry.TransDate.AddDays(day);
+                        bank = bankRows.FirstOrDefault(x =>
+                            !x.IsSettled
+                            && x.Credit == amount
+                            && x.PostingDate == matchDate);
+                    }
+                }
+
+                if (bank == null) continue;
+
+                var statementRef = bank.ReferenceNumber
+                    ?? bank.BankRef
+                    ?? bank.TransactionReferenceNumber
+                    ?? $"LT-ST-{bank.Id}";
+
+                BankStatementRozSettlement.ApplySettledReceiptLink(
+                    bank, entry, userId, now, settledStatusId);
+
+                entry.BankLtRef = statementRef;
+                entry.EnterStatusId = settledStatusId;
+                entry.IsSettled = true;
+                entry.IsApproved = true;
+                entry.IsLocked = true;
+                entry.IsClosed = false;
+                if (bank.ChartAccountId.HasValue)
+                    entry.ToAccountId = bank.ChartAccountId.Value;
+                entry.UpdatedByUserId = userId;
+                entry.UpdatedOnUtc = now;
+                _db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+                {
+                    TenantId = tenantId,
+                    RoznamchaEntryId = entry.Id,
+                    Action = "SettledBank",
+                    Notes = $"Settled with bank statement reference {statementRef}",
+                    StatusId = settledStatusId,
+                    ProcessedByUserId = userId,
+                    ProcessedOnUtc = now
+                });
+                matchedEntries.Add(entry);
+                matched++;
+            }
+
+            // The screen is backed by tblBillingRoznamcha, while reconciliation is
+            // performed against RoznamchaEntries. Reflect only confirmed matches in
+            // staging so the grid shows the real bank-settlement outcome after refresh.
+            if (matchedEntries.Count > 0)
+            {
+                var pendingStaged = await _db.BillingRoznamchas
+                    .Where(x => (x.TenantId == tenantId || x.OrganizationId == tenantId)
+                        && x.isSettled != true)
+                    .ToListAsync(ct);
+
+                foreach (var entry in matchedEntries)
+                {
+                    foreach (var stagedRow in pendingStaged.Where(s => s.isSettled != true && MatchesStagingRow(entry, s)))
+                    {
+                        stagedRow.isSettled = true;
+                        stagedRow.StatusId = 20;
+                        stagedRow.UpdatedBy = userId;
+                        stagedRow.UpdatedDate = now;
+                    }
+                }
+            }
+
+            await _db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+
+            var unmatched = entries.Count - matched;
+            return new RoznamchaBankSettlementResult
+            {
+                EligibleCount = entries.Count,
+                MatchedCount = matched,
+                UnmatchedCount = unmatched,
+                Summary = $"{matched} receipt(s) settled with bank; {unmatched} receipt(s) remain unmatched."
             };
-            _db.RoznamchaEntries.Add(rozEntry);
+        });
+    }
 
-            staged.isSettled = true;
-            staged.UpdatedBy = userId;
-            staged.UpdatedDate = DateTime.UtcNow;
-            settledCount++;
-        }
+    private static bool MatchesStagingRow(RoznamchaEntry entry, BillingRoznamchaStaging staging)
+    {
+        var entryAmount = entry.UsdAmount.GetValueOrDefault() > 0m
+            ? entry.UsdAmount!.Value
+            : entry.Amount.GetValueOrDefault();
+        if (!string.IsNullOrWhiteSpace(staging.Ref)
+            && string.Equals(entry.Ref?.Trim(), staging.Ref.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
 
-        await _db.SaveChangesAsync(ct);
-        return settledCount;
+        var instrument = (entry.InstrumentNo ?? entry.EobCheckNo)?.Trim();
+        var cheque = staging.ChequeNo?.Trim();
+        if (string.IsNullOrWhiteSpace(instrument) || string.IsNullOrWhiteSpace(cheque))
+            return false;
+        if (!string.Equals(instrument, cheque, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (staging.Amount.HasValue && Math.Abs(entryAmount - staging.Amount.Value) >= 0.01m)
+            return false;
+        if (staging.Trans_Date.HasValue
+            && entry.TransDate != DateOnly.FromDateTime(staging.Trans_Date.Value.Date))
+            return false;
+        return true;
     }
 
     public async Task<bool> DeleteStagedAsync(int tenantId, int id, CancellationToken ct = default)

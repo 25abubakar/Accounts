@@ -222,8 +222,8 @@ public sealed class OcrController : ControllerBase
     [HttpGet("group-code-rules")]
     public async Task<ActionResult<List<EobGroupCodeRuleDto>>> ListGroupCodeRules(CancellationToken ct)
     {
-        if (!HasTenant || !await HasActionAsync("VIEW", ct, GroupCodesMenuRoute)) return Forbid();
-        return Ok(await _store.ListGroupCodeRulesAsync(await ResolveOrganizationIdAsync(ct), ct));
+        if (!HasTenant || !await CanViewGroupCodeRulesAsync(ct)) return Forbid();
+        return Ok(await _store.ListGroupCodeRulesAsync(CurrentOrgId, ct));
     }
 
     [HttpPost("group-code-rules")]
@@ -231,7 +231,7 @@ public sealed class OcrController : ControllerBase
         [FromBody] SaveEobGroupCodeRuleRequest request, CancellationToken ct)
     {
         if (!HasTenant || !await HasActionAsync("ADD", ct, GroupCodesMenuRoute)) return Forbid();
-        try { return Ok(await _store.SaveGroupCodeRuleAsync(null, request, await ResolveOrganizationIdAsync(ct), ct)); }
+        try { return Ok(await _store.SaveGroupCodeRuleAsync(null, request, CurrentOrgId, ct)); }
         catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
@@ -240,7 +240,7 @@ public sealed class OcrController : ControllerBase
         int id, [FromBody] SaveEobGroupCodeRuleRequest request, CancellationToken ct)
     {
         if (!HasTenant || !await HasActionAsync("EDIT", ct, GroupCodesMenuRoute)) return Forbid();
-        try { return Ok(await _store.SaveGroupCodeRuleAsync(id, request, await ResolveOrganizationIdAsync(ct), ct)); }
+        try { return Ok(await _store.SaveGroupCodeRuleAsync(id, request, CurrentOrgId, ct)); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
     }
@@ -249,17 +249,11 @@ public sealed class OcrController : ControllerBase
     public async Task<IActionResult> DeleteGroupCodeRule(int id, CancellationToken ct)
     {
         if (!HasTenant || !await HasActionAsync("DELETE", ct, GroupCodesMenuRoute)) return Forbid();
-        try { await _store.DeleteGroupCodeRuleAsync(id, await ResolveOrganizationIdAsync(ct), ct); return NoContent(); }
+        try { await _store.DeleteGroupCodeRuleAsync(id, CurrentOrgId, ct); return NoContent(); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
     }
 
     private bool HasTenant => _tenantService.TenantId.HasValue;
-
-    private async Task<int> ResolveOrganizationIdAsync(CancellationToken ct) =>
-        await _db.Tenants.AsNoTracking()
-            .Where(x => x.Id == _tenantService.RequiredTenantId)
-            .Select(x => x.OrganizationTreeId)
-            .SingleAsync(ct);
 
     private async Task<ActionResult?> ValidateUploadAsync(
         IFormFileCollection? files,
@@ -281,6 +275,10 @@ public sealed class OcrController : ControllerBase
 
         return null;
     }
+
+    private async Task<bool> CanViewGroupCodeRulesAsync(CancellationToken ct) =>
+        await HasActionAsync("VIEW", ct, GroupCodesMenuRoute) ||
+        await HasActionAsync("VIEW", ct, "/billing/claims");
 
     private async Task<bool> HasActionAsync(string action, CancellationToken ct, string route = MenuRoute)
     {

@@ -119,14 +119,44 @@ public sealed class BillingPatientsController : ControllerBase
 
     [HttpPost("sync-emr")]
     [Idempotent]
-    public async Task<IActionResult> SyncEmr([FromQuery] DateOnly? date, CancellationToken ct)
+    public async Task<IActionResult> SyncEmr(
+        [FromQuery] DateOnly? dateFrom,
+        [FromQuery] DateOnly? dateTo,
+        CancellationToken ct)
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("ADD", ct))
             return Forbid();
 
-        var targetDate = date ?? DateOnly.FromDateTime(DateTime.UtcNow);
-        var count = await _patients.SyncEmrAsync(_tenant.RequiredTenantId, targetDate, UserId(), ct);
-        return Ok(new { success = true, syncedCount = count, message = $"EMR sync completed for {targetDate:yyyy-MM-dd}." });
+        try
+        {
+            var result = await _patients.SyncEmrAsync(
+                _tenant.RequiredTenantId, dateFrom, dateTo, UserId(), ct);
+            return Ok(new
+            {
+                success = true,
+                result.EmrRows,
+                result.Created,
+                result.Updated,
+                result.LegacyBackfilled,
+                result.ParityDeleted,
+                result.ParityBackfilled,
+                accountAppointmentCount = result.AccountAppointmentCount,
+                legacyAppointmentCount = result.LegacyAppointmentCount,
+                syncedCount = result.SyncedCount,
+                dateFrom = result.DateFrom,
+                dateTo = result.DateTo,
+                message =
+                    $"Sync complete. EMR window {result.DateFrom:yyyy-MM-dd}–{result.DateTo:yyyy-MM-dd}: {result.SyncedCount} saved ({result.Created} new, {result.Updated} updated). LTAccounts parity 2000-01-01–{result.DateTo:yyyy-MM-dd}: {result.AccountAppointmentCount} rows (target {result.LegacyAppointmentCount}); removed {result.ParityDeleted} extra, backfilled {result.ParityBackfilled}."
+            });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex)
+        {
+            return BadRequest(new { message = $"Database error during sync: {ex.Message}" });
+        }
     }
 
     [HttpGet("lookups")]

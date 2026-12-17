@@ -115,17 +115,18 @@ namespace Accounts.Services.Services
             }
             catch (OperationCanceledException)
             {
-                var denied = AccountScopeAccessResult.Denied(
-                    "Account access could not be verified in time.");
-                Remember(userId, cacheKey, denied);
-                return denied;
+                _logger.LogWarning(
+                    "Account scope validation timed out for user {UserId} after {BudgetMs}ms",
+                    userId,
+                    (int)ValidationBudget.TotalMilliseconds);
+                return AccountScopeAccessResult.TransientDenied(
+                    "Account access could not be verified in time. Please try again.");
             }
             catch (Exception exception) when (exception is SqlException or TimeoutException)
             {
-                var denied = AccountScopeAccessResult.Denied(
+                _logger.LogWarning(exception, "Account scope validation failed for user {UserId}", userId);
+                return AccountScopeAccessResult.TransientDenied(
                     "Account access could not be verified. Try again.");
-                Remember(userId, cacheKey, denied);
-                return denied;
             }
             finally
             {
@@ -157,6 +158,9 @@ namespace Accounts.Services.Services
 
         private void Remember(string userId, string cacheKey, AccountScopeAccessResult result)
         {
+            if (!result.IsAllowed && result.Code == AccountScopeAccessResult.ScopeCheckTimeoutCode)
+                return;
+
             _cache.Set(cacheKey, result, new MemoryCacheEntryOptions
             {
                 AbsoluteExpirationRelativeToNow = result.IsAllowed

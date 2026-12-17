@@ -1,7 +1,9 @@
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Models;
+using Accounts.Models.SpListRows;
 using Accounts.Services.Interfaces;
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 
 namespace Accounts.Services.Services;
@@ -158,6 +160,8 @@ public sealed class AccountService(
     IReferenceGeneratorService references,
     IFileStorageService files) : IAccountService
 {
+    /// <summary>Legacy LT: transferring To an account in category 14 hides it from the customer ledger.</summary>
+    private const int LegacyTransferToHideCategoryId = 14;
     public Task<IReadOnlyList<AccountDto>> ListAsync(int? categoryId, int? parentId, bool activeOnly, CancellationToken ct = default) =>
         ExecChartListAsync(categoryId, parentId, activeOnly, mainOnly: false, ct);
 
@@ -293,13 +297,23 @@ public sealed class AccountService(
                 var extension = Path.GetExtension(photo.FileName);
                 if (!new[] { ".png", ".jpg", ".jpeg", ".webp" }.Contains(extension, StringComparer.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Photo must be an image file.");
-                newPhoto = (await files.SaveAccountsFileAsync(current.TenantId, photo, ct)).StoredPath;
+                newPhoto = (await files.SaveAccountsFileAsync(
+                    current.TenantId,
+                    photo,
+                    AccountsLegacyWwwrootFolder.Photos,
+                    ct)).StoredPath;
                 row.Photo = newPhoto;
             }
 
             if (attachment != null)
             {
-                newAttachment = (await files.SaveAccountsFileAsync(current.TenantId, attachment, ct)).StoredPath;
+                newAttachment = (await files.SaveAccountsFileAsync(
+                    current.TenantId,
+                    attachment,
+                    IsSpreadsheetAttachment(attachment)
+                        ? AccountsLegacyWwwrootFolder.ExcelFiles
+                        : AccountsLegacyWwwrootFolder.Photos,
+                    ct)).StoredPath;
                 row.Attachment = newAttachment;
             }
 
@@ -320,6 +334,13 @@ public sealed class AccountService(
             await files.DeleteAccountsFileAsync(oldAttachment, CancellationToken.None);
 
         return await GetAsync(id, ct) ?? throw new InvalidOperationException("Updated account could not be reloaded.");
+    }
+
+    private static bool IsSpreadsheetAttachment(IFormFile file)
+    {
+        var extension = Path.GetExtension(file.FileName);
+        return extension.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<(Stream Stream, string ContentType, string FileName)?> OpenFileAsync(
@@ -371,30 +392,27 @@ public sealed class AccountService(
         var account = await db.AccountsChartAccounts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw new KeyNotFoundException("Account was not found.");
         var isHiddenAccount = account.StatusId == 11 || !account.IsActive;
+        var hiddenLedgerOnly = hidden && !isHiddenAccount;
 
-        // Legacy Sp_VgetCustomerLedger: vgetRoznamcha where isSHow IS NULL (grid isSHow = 1 excluded).
-        // isLedger rows remain in the result; running balance skips deleted + isLedger.
-        // Running balance is computed over full history, then @DateFrom/@DateTo filter is applied.
-        var query = db.RoznamchaEntries.AsNoTracking()
-            .Where(x => x.FromAccountId == id || x.ToAccountId == id);
-        if (hidden)
-        {
-            if (!isHiddenAccount)
-                query = query.Where(x => !x.IsShow);
-        }
-        else
-        {
-            // Legacy ledger: isSHow IS NULL. Copay/other use IsShow=0; Payment & Receipt list rows use IsShow=1 (same legacy NULL).
-            query = query.Where(x =>
-                x.RoznamchaTypeId == 1 || x.RoznamchaTypeId == 2
-                    ? x.IsShow
-                    : !x.IsShow);
-        }
+        var copayCategoryId = await db.AccountsModuleSettings.AsNoTracking()
+            .Where(s => s.TenantId == account.TenantId)
+            .Select(s => s.CopayCategoryId)
+            .FirstOrDefaultAsync(ct);
 
-        var typeCodeMap = await db.AccountsRoznamchaTypes.AsNoTracking()
-            .ToDictionaryAsync(x => x.Id, x => x.Code, ct);
-        var typeNameMap = await db.AccountsRoznamchaTypes.AsNoTracking()
-            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        var spRows = await SpListQuery.ExecAsync<CustomerLedgerSpListRow>(
+            db,
+            "EXEC dbo.usp_Accounts_CustomerLedger_List @TenantId, @AcctId, @DateFrom, @DateTo, @Hidden, @CopayCategoryId",
+            ct,
+            SpListQuery.TenantId(account.TenantId),
+            SpListQuery.Int("@AcctId", id),
+            SpListQuery.DateNullable("@DateFrom", from),
+            SpListQuery.DateNullable("@DateTo", to),
+            SpListQuery.Bit("@Hidden", hiddenLedgerOnly),
+            SpListQuery.IntNullable("@CopayCategoryId", copayCategoryId));
+
+        var roznamchaTypeCatalog = await db.AccountsRoznamchaTypes.AsNoTracking().ToListAsync(ct);
+        var typeCodeMap = roznamchaTypeCatalog.ToDictionary(x => x.Id, x => x.Code);
+        var typeNameMap = roznamchaTypeCatalog.ToDictionary(x => x.Id, x => x.Name);
         var statusStyles = (await db.PlatformSettingProcessStatuses.AsNoTracking()
             .Select(x => new
             {
@@ -406,150 +424,65 @@ public sealed class AccountService(
             .ToListAsync(ct))
             .ToDictionary(x => (x.ProcessName.ToUpperInvariant(), x.StatusId));
 
-        // Resolve the complete ledger row in one SQL query. Besides removing the
-        // previous DbContext concurrency failure, this avoids seven lookup
-        // round-trips every time an account name is clicked from Payment (ROZ).
-        var rows = await (
-            from e in query
-            join fromAccountRow in db.AccountsChartAccounts.AsNoTracking()
-                on e.FromAccountId equals (int?)fromAccountRow.Id into fromAccounts
-            from fromAccount in fromAccounts.DefaultIfEmpty()
-            join toAccountRow in db.AccountsChartAccounts.AsNoTracking()
-                on e.ToAccountId equals (int?)toAccountRow.Id into toAccounts
-            from toAccount in toAccounts.DefaultIfEmpty()
-            join categoryRow in db.AccountsCategories.AsNoTracking()
-                on e.CategoryId equals (int?)categoryRow.Id into categories
-            from category in categories.DefaultIfEmpty()
-            join roznamchaTypeRow in db.AccountsRoznamchaTypes.AsNoTracking()
-                on e.RoznamchaTypeId equals (int?)roznamchaTypeRow.Id into roznamchaTypes
-            from roznamchaType in roznamchaTypes.DefaultIfEmpty()
-            join transTypeRow in db.AccountsTransTypes.AsNoTracking()
-                on e.TransTypeId equals (int?)transTypeRow.Id into transTypes
-            from transType in transTypes.DefaultIfEmpty()
-            join transModeRow in db.AccountsTransModes.AsNoTracking()
-                on e.TransModeId equals (int?)transModeRow.Id into transModes
-            from transMode in transModes.DefaultIfEmpty()
-            join taxTypeRow in db.AccountsTaxTypes.AsNoTracking()
-                on e.TaxTypeId equals (int?)taxTypeRow.Id into taxTypes
-            from taxType in taxTypes.DefaultIfEmpty()
-            join statusRow in db.PlatformSettingStatuses.AsNoTracking()
-                on e.EnterStatusId equals (int?)statusRow.Id into statuses
-            from status in statuses.DefaultIfEmpty()
-            orderby e.TransDate, e.Id
-            select new
+        return spRows
+            .Where(x => !x.IsLedger)
+            .Select(row =>
             {
-                e.Id,
-                e.SNo,
-                e.Ref,
-                e.OldRef,
-                e.TransDate,
-                e.FromAccountId,
-                e.ToAccountId,
-                e.InstrumentDate,
-                e.InstrumentNo,
-                e.Descriptions,
-                e.Amount,
-                e.UsdAmount,
-                e.Adjustment,
-                e.IsShow,
-                e.IsLedger,
-                e.Attachment,
-                e.Remarks,
-                e.IsDeleted,
-                e.Qty,
-                e.Rate,
-                e.TaxRate,
-                e.TaxAmt,
-                e.CreatedOnUtc,
-                e.EnterStatusId,
-                e.RoznamchaTypeId,
-                Type = roznamchaType != null ? roznamchaType.Name : null,
-                Category = category != null ? category.Name : null,
-                FromAccountName = fromAccount != null ? fromAccount.AccountName : null,
-                FromAccountNumber = fromAccount != null ? fromAccount.AccountNumber : null,
-                ToAccountName = toAccount != null ? toAccount.AccountName : null,
-                ToAccountNumber = toAccount != null ? toAccount.AccountNumber : null,
-                TransType = transType != null ? transType.Name : null,
-                TransMode = transMode != null ? transMode.Name : null,
-                TaxType = taxType != null ? taxType.Name : null,
-                StatusName = status != null ? status.Name : null
-            }).ToListAsync(ct);
+                string? processName = null;
+                if (row.RoznamchaTypeId.HasValue && typeCodeMap.TryGetValue(row.RoznamchaTypeId.Value, out var typeCode))
+                {
+                    var upper = typeCode?.ToUpperInvariant();
+                    processName = upper is "PAYMENT" or "RECEIPT"
+                        ? upper
+                        : typeNameMap.GetValueOrDefault(row.RoznamchaTypeId.Value)?.ToUpperInvariant();
+                }
 
-        decimal running = 0;
-        decimal usdRunning = 0;
-        var allLines = rows.Select(x =>
-        {
-            var amount = Math.Abs(x.Amount ?? 0);
-            var usdAmount = Math.Abs(x.UsdAmount ?? 0);
-            // Legacy columns: Credit when this account is To_AcctId, Debit when from_AccId.
-            var credit = x.ToAccountId == id ? amount : 0;
-            var debit = x.FromAccountId == id ? amount : 0;
-            var usdCredit = x.ToAccountId == id ? usdAmount : 0;
-            var usdDebit = x.FromAccountId == id ? usdAmount : 0;
-            if (!x.IsDeleted && !x.IsLedger)
-            {
-                running += credit - debit;
-                usdRunning += usdCredit - usdDebit;
-            }
-            string? processName = null;
-            if (x.RoznamchaTypeId.HasValue && typeCodeMap.TryGetValue(x.RoznamchaTypeId.Value, out var typeCode))
-            {
-                var upper = typeCode?.ToUpperInvariant();
-                processName = upper is "PAYMENT" or "RECEIPT"
-                    ? upper
-                    : typeNameMap.GetValueOrDefault(x.RoznamchaTypeId.Value)?.ToUpperInvariant();
-            }
-
-            var style = x.EnterStatusId.HasValue && processName != null
-                ? statusStyles.GetValueOrDefault((processName, x.EnterStatusId.Value))
-                : null;
+                var style = row.EnterStatusId.HasValue && processName != null
+                    ? statusStyles.GetValueOrDefault((processName, row.EnterStatusId.Value))
+                    : null;
 
             return new AccountLedgerDto
             {
-                EntryId = x.Id,
-                SNo = x.SNo,
-                ReferenceNo = x.Ref,
-                OldRef = x.OldRef,
-                Type = x.Type,
-                TransactionDate = x.TransDate,
-                Category = x.Category,
-                FromAcc = x.FromAccountName,
-                FromAccNo = x.FromAccountNumber,
-                ToAcct = x.ToAccountName,
-                ToAcctNo = x.ToAccountNumber,
-                TransType = x.TransType,
-                TransMode = x.TransMode,
-                InstrumentDate = x.InstrumentDate,
-                InstrumentNo = x.InstrumentNo,
-                Descriptions = x.Descriptions,
-                OtherAccount = x.FromAccountId == id ? x.ToAccountName : x.FromAccountName,
-                Debit = debit,
-                Credit = credit,
-                RunningBalance = running,
-                UsdCredit = usdCredit,
-                UsdDebit = usdDebit,
-                UsdRunningBalance = usdRunning,
-                IsHidden = !x.IsShow,
-                Attachment = x.Attachment,
-                Remarks = x.Remarks,
-                StatusName = x.StatusName,
-                StatusColorCode = style?.ColorCode,
-                StatusFontColor = style?.FontColor,
-                IsDeleted = x.IsDeleted,
-                Quantity = x.Qty,
-                Rate = x.Rate,
-                TaxType = x.TaxType,
-                TaxRate = x.TaxRate,
-                TaxAmt = x.TaxAmt,
-                Adjustment = x.Adjustment,
-                CreatedDate = x.CreatedOnUtc
-            };
-        }).ToList();
-
-        IEnumerable<AccountLedgerDto> filtered = allLines;
-        if (from.HasValue) filtered = filtered.Where(x => x.TransactionDate >= from.Value);
-        if (to.HasValue) filtered = filtered.Where(x => x.TransactionDate <= to.Value);
-        return filtered.ToList();
+                    EntryId = row.EntryId,
+                    SNo = row.SNo,
+                    ReferenceNo = row.ReferenceNo,
+                    OldRef = row.OldRef,
+                    Type = row.Type,
+                    TransactionDate = row.TransactionDate,
+                    Category = row.Category,
+                    FromAcc = row.FromAcc,
+                    FromAccNo = row.FromAccNo,
+                    ToAcct = row.ToAcct,
+                    ToAcctNo = row.ToAcctNo,
+                    TransType = row.TransType,
+                    TransMode = row.TransMode,
+                    InstrumentDate = row.InstrumentDate,
+                    InstrumentNo = row.InstrumentNo,
+                    Descriptions = row.Descriptions,
+                    OtherAccount = row.OtherAccount,
+                    Debit = row.Debit ?? 0,
+                    Credit = row.Credit ?? 0,
+                    RunningBalance = row.RunningBalance,
+                    UsdCredit = row.UsdCredit ?? 0,
+                    UsdDebit = row.UsdDebit ?? 0,
+                    UsdRunningBalance = row.UsdRunningBalance,
+                    IsHidden = row.IsHidden,
+                    Attachment = row.Attachment,
+                    Remarks = row.Remarks,
+                    StatusName = row.StatusName,
+                    StatusColorCode = style?.ColorCode,
+                    StatusFontColor = style?.FontColor,
+                    IsDeleted = row.IsDeleted,
+                    Quantity = row.Quantity,
+                    Rate = row.Rate,
+                    TaxType = row.TaxType,
+                    TaxRate = row.TaxRate,
+                    TaxAmt = row.TaxAmt,
+                    Adjustment = row.Adjustment,
+                    CreatedDate = row.CreatedDate
+                };
+            })
+            .ToList();
     }
 
     public async Task<AccountLedgerWorkspaceDto> LedgerWorkspaceAsync(int id, DateOnly? from, DateOnly? to, bool hidden, CancellationToken ct = default)
@@ -645,60 +578,95 @@ public sealed class AccountService(
 
     public async Task TransferHiddenEntryAsync(HiddenLedgerTransferRequest request, CancellationToken ct = default)
     {
-        var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == request.EntryId && !x.IsDeleted, ct)
-            ?? throw new KeyNotFoundException("Roznamcha entry was not found.");
-
-        var targetAccount = await db.AccountsChartAccounts.FirstOrDefaultAsync(x => x.Id == request.TransferAccountId, ct)
-            ?? throw new InvalidOperationException("Transfer target account was not found.");
-
-        var side = (request.TransferSide ?? "to").Trim().ToLowerInvariant();
-        if (side == "from")
-        {
-            entry.FromAccountId = request.TransferAccountId;
-            if (targetAccount.CategoryId.HasValue)
-                entry.CategoryId = targetAccount.CategoryId.Value;
-        }
-        else if (side == "to")
-        {
-            entry.ToAccountId = request.TransferAccountId;
-        }
-        else
-        {
-            throw new InvalidOperationException("transferSide must be 'from' or 'to'.");
-        }
-
-        if (entry.FromAccountId == entry.ToAccountId)
-            throw new InvalidOperationException("Cannot transfer both sides of a transaction to the same account.");
-
-        if (request.UnhideEntry)
-        {
-            entry.IsShow = true; // Parity with Old Software data.isSHow = null
-        }
-
-        entry.UpdatedByUserId = current.UserId;
-        entry.UpdatedOnUtc = DateTime.UtcNow;
-
-        db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
-        {
-            TenantId = entry.TenantId,
-            RoznamchaEntryId = entry.Id,
-            Action = $"Transferred ({side}) to Acct #{targetAccount.AccountNumber} ({targetAccount.AccountName})" + (request.UnhideEntry ? " & Unhidden" : ""),
-            ProcessedByUserId = current.UserId,
-            ProcessedOnUtc = DateTime.UtcNow
-        });
+        await ApplyLedgerTransferAsync(
+            request.EntryId,
+            request.TransferAccountId,
+            request.TransferSide,
+            unhideEntry: request.UnhideEntry,
+            writeProcessLog: true,
+            ct);
 
         await db.SaveChangesAsync(ct);
     }
 
     public async Task TransferLedgerAsync(LedgerTransferRequest request, CancellationToken ct = default)
     {
-        await TransferHiddenEntryAsync(new HiddenLedgerTransferRequest
+        if (request.TransferAccountId <= 0)
+            throw new InvalidOperationException("Transfer target account is required.");
+
+        var ids = request.EntryIds is { Count: > 0 }
+            ? request.EntryIds.Distinct().ToList()
+            : request.EntryId > 0
+                ? [request.EntryId]
+                : throw new InvalidOperationException("Select at least one ledger entry.");
+
+        foreach (var id in ids)
         {
-            EntryId = request.EntryId,
-            TransferAccountId = request.TransferAccountId,
-            TransferSide = request.TransferSide,
-            UnhideEntry = request.IncludeHidden
-        }, ct);
+            await ApplyLedgerTransferAsync(
+                id,
+                request.TransferAccountId,
+                request.TransferSide,
+                unhideEntry: request.IncludeHidden,
+                writeProcessLog: false,
+                ct);
+        }
+
+        await db.SaveChangesAsync(ct);
+    }
+
+    private async Task ApplyLedgerTransferAsync(
+        long entryId,
+        int transferAccountId,
+        string? transferSide,
+        bool unhideEntry,
+        bool writeProcessLog,
+        CancellationToken ct)
+    {
+        var tenantId = current.TenantId;
+        var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(
+            x => x.Id == entryId && x.TenantId == tenantId && !x.IsDeleted, ct)
+            ?? throw new KeyNotFoundException("Roznamcha entry was not found.");
+
+        var targetAccount = await db.AccountsChartAccounts.FirstOrDefaultAsync(
+            x => x.Id == transferAccountId && x.TenantId == tenantId, ct)
+            ?? throw new InvalidOperationException("Transfer target account was not found.");
+
+        var side = (transferSide ?? "to").Trim().ToLowerInvariant();
+        if (side == "from")
+        {
+            entry.FromAccountId = transferAccountId;
+            if (targetAccount.CategoryId.HasValue)
+                entry.CategoryId = targetAccount.CategoryId.Value;
+        }
+        else if (side == "to")
+        {
+            entry.ToAccountId = transferAccountId;
+            if (targetAccount.CategoryId == LegacyTransferToHideCategoryId)
+                entry.IsShow = false;
+        }
+        else
+        {
+            throw new InvalidOperationException("transferSide must be 'from' or 'to'.");
+        }
+
+        if (unhideEntry)
+            entry.IsShow = true;
+
+        entry.UpdatedByUserId = current.UserId;
+        entry.UpdatedOnUtc = DateTime.UtcNow;
+
+        if (writeProcessLog)
+        {
+            db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+        {
+            TenantId = entry.TenantId,
+            RoznamchaEntryId = entry.Id,
+                Action = $"Transferred ({side}) to Acct #{targetAccount.AccountNumber} ({targetAccount.AccountName})"
+                    + (unhideEntry ? " & Unhidden" : ""),
+            ProcessedByUserId = current.UserId,
+            ProcessedOnUtc = DateTime.UtcNow
+        });
+        }
     }
 
     private IQueryable<AccountDto> AccountQuery() =>

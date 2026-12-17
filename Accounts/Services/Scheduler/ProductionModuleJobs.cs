@@ -69,3 +69,10 @@ public sealed class FaxReconciliationJob(IServiceProvider services) : IModuleJob
     public async Task<string> ExecuteAsync(int tenantId,CancellationToken ct)
         =>$"Fax transmissions reconciled: {await services.GetRequiredService<IFaxDispatchService>().ReconcilePendingAsync(tenantId,ct)}.";
 }
+public sealed class BillingEmrPatientSyncJob(IServiceProvider services) : IModuleJob
+{
+    public ModuleJobInfo Info=>new("Billing.EmrPatientSync","Billing","EMR patient appointment sync",false,
+        "Read-only pull from EMRLive into billing patients/appointments (legacy 11:00 PKT daily parity).",ConcurrencyKey:"Billing.EmrPatientSync");
+    public async Task<string> ExecuteAsync(int tenantId,CancellationToken ct)
+        => await services.GetRequiredService<Accounts.Services.Emr.EmrPatientSyncJobService>().RunTenantAsync(tenantId,ct);
+}

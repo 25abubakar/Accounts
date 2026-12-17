@@ -191,12 +191,14 @@ namespace Accounts.Data
         public DbSet<SaleRoznamchaPlatform> SaleRoznamchaPlatforms => Set<SaleRoznamchaPlatform>();
         public DbSet<SaleRoznamchaProductCategory> SaleRoznamchaProductCategories => Set<SaleRoznamchaProductCategory>();
         public DbSet<SaleRoznamchaProduct> SaleRoznamchaProducts => Set<SaleRoznamchaProduct>();
+        public DbSet<SaleRoznamchaInventoryPlatformBatch> SaleRoznamchaInventoryPlatformBatches => Set<SaleRoznamchaInventoryPlatformBatch>();
         public DbSet<SaleRoznamchaStockReceipt> SaleRoznamchaStockReceipts => Set<SaleRoznamchaStockReceipt>();
         public DbSet<SaleRoznamchaPurchaseImport> SaleRoznamchaPurchaseImports => Set<SaleRoznamchaPurchaseImport>();
         public DbSet<SaleRoznamchaInventoryMovement> SaleRoznamchaInventoryMovements => Set<SaleRoznamchaInventoryMovement>();
         public DbSet<SaleRoznamchaSaleStatus> SaleRoznamchaSaleStatuses => Set<SaleRoznamchaSaleStatus>();
         public DbSet<SaleRoznamchaPaidStatus> SaleRoznamchaPaidStatuses => Set<SaleRoznamchaPaidStatus>();
         public DbSet<SaleRoznamchaChargeLabel> SaleRoznamchaChargeLabels => Set<SaleRoznamchaChargeLabel>();
+        public DbSet<SaleRoznamchaLocation> SaleRoznamchaLocations => Set<SaleRoznamchaLocation>();
         public DbSet<SaleRoznamchaTransactionDateLabel> SaleRoznamchaTransactionDateLabels => Set<SaleRoznamchaTransactionDateLabel>();
         public DbSet<SaleRoznamchaAmountEffect> SaleRoznamchaAmountEffects => Set<SaleRoznamchaAmountEffect>();
         public DbSet<SaleRoznamchaInvoice> SaleRoznamchaInvoices => Set<SaleRoznamchaInvoice>();
@@ -250,6 +252,7 @@ namespace Accounts.Data
         public DbSet<BillingClaimsLog>      BillingClaimsLogs     => Set<BillingClaimsLog>();
         public DbSet<BillingCarrier>        BillingCarriers       => Set<BillingCarrier>();
         public DbSet<BillingBaseInsurance>  BillingBaseInsurances => Set<BillingBaseInsurance>();
+        public DbSet<BillingPatientInsurance> BillingPatientInsurances => Set<BillingPatientInsurance>();
         public DbSet<BillingInsuranceNew>   BillingInsuranceNews  => Set<BillingInsuranceNew>();
         public DbSet<BillingProcedureCode>  BillingProcedureCodes => Set<BillingProcedureCode>();
         public DbSet<BillingDocumentProcess> BillingDocumentProcesses => Set<BillingDocumentProcess>();
@@ -304,7 +307,35 @@ namespace Accounts.Data
                 .HasIndex(x => new { x.OrgId, x.GroupCode, x.Code })
                 .IsUnique()
                 .HasFilter("[OrgId] IS NOT NULL AND [Grp_Code] IS NOT NULL AND [Code] IS NOT NULL");
-            builder.Entity<BillingApptCodeView>().ToView("vgetApptCodes").HasNoKey();
+            builder.Entity<BillingApptCodeView>(e =>
+            {
+                e.ToView("vgetApptCodes");
+                e.HasNoKey();
+                e.Property(x => x.ApptCodeId).HasColumnName("Id");
+                e.Property(x => x.AppointmentId).HasColumnName("ApptId");
+                e.Property(x => x.ProcedureCode).HasColumnName("Codes");
+                e.Property(x => x.ProcedureCodeId).HasColumnName("CodeId");
+                e.Property(x => x.LineEobStatusId).HasColumnName("Eob_StatudId");
+                e.Property(x => x.PolicyNo).HasColumnName("PolicyNumber");
+                e.Property(x => x.PatientResponsibility).HasColumnName("Pt_R");
+                e.Property(x => x.Paid).HasColumnName("Paid_Amt");
+                e.Property(x => x.CoInsurance).HasColumnName("Coins_Amt");
+                e.Property(x => x.Deductible).HasColumnName("Ded_Amt");
+                e.Property(x => x.EobAllowed).HasColumnName("EobAllowedAmt");
+                e.Property(x => x.IsUpload).HasColumnName("isUpload");
+                e.Property(x => x.IsCreatedFromEobs).HasColumnName("isCreatedFromEobs");
+                e.Property(x => x.PatientNo).HasColumnName("PatientNo");
+                e.Property(x => x.TenantId).HasColumnName("TenantId");
+                e.Property(x => x.OrgId).HasColumnName("OrgId");
+                e.Property(x => x.Dos).HasColumnName("DOS");
+                e.Ignore(x => x.Billed);
+                e.Ignore(x => x.Allowed);
+                e.Ignore(x => x.Balance);
+                e.Ignore(x => x.FillSource);
+                e.Ignore(x => x.Modifiers);
+                e.Ignore(x => x.CreatedDate);
+                e.Ignore(x => x.InsuranceCompanyId);
+            });
             // Billing domain tables already exist in SQL -- exclude from migrations:
             builder.Entity<BillingPatient>().ToTable("tblPatient").HasKey(x => x.PatientId);
             builder.Entity<BillingPerson>().ToTable("tblPerson").HasKey(x => x.PersonId);
@@ -323,6 +354,7 @@ namespace Accounts.Data
             builder.Entity<BillingClaimsLog>().ToTable("tblClaimsLog").HasKey(x => x.Id);
             builder.Entity<BillingCarrier>().ToTable("tblCarrier").HasKey(x => x.CarrierId);
             builder.Entity<BillingBaseInsurance>().ToTable("tblBaseDetailsOfInsurance").HasKey(x => x.Id);
+            builder.Entity<BillingPatientInsurance>().ToTable("tblPatientInsurance").HasKey(x => x.Id);
             builder.Entity<BillingInsuranceNew>().ToTable("tblInsuranceNew").HasKey(x => x.Id);
             builder.Entity<BillingProcedureCode>().ToTable("tblProcedureCodes").HasKey(x => x.ProcCodeId);
             builder.Entity<BillingDocumentProcess>().ToTable("tblDocumentsProcess").HasKey(x => x.Id);
@@ -383,8 +415,19 @@ namespace Accounts.Data
                 entity.HasIndex(x => new { x.TenantId, x.ImportBatchId, x.SourceRowNumber }).IsUnique();
                 entity.HasIndex(x => new { x.TenantId, x.Fingerprint });
                 entity.HasOne<CopayImportBatch>().WithMany().HasForeignKey(x => x.ImportBatchId).OnDelete(DeleteBehavior.Cascade);
-                entity.HasOne<RoznamchaEntry>().WithMany().HasForeignKey(x => x.RoznamchaEntryId).OnDelete(DeleteBehavior.Restrict);
-                entity.HasOne<CopayStatement>().WithMany().HasForeignKey(x => x.CopayStatementId).OnDelete(DeleteBehavior.Restrict);
+                // Bind the declared navigation properties explicitly.  Using the
+                // navigation-less HasOne<T>() overload here makes EF discover the
+                // navigations as separate relationships and creates shadow FKs
+                // named RoznamchaEntryId1/CopayStatementId1.  Those columns are not
+                // (and must not be) part of the normalized import schema.
+                entity.HasOne(x => x.RoznamchaEntry)
+                    .WithMany()
+                    .HasForeignKey(x => x.RoznamchaEntryId)
+                    .OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.CopayStatement)
+                    .WithMany()
+                    .HasForeignKey(x => x.CopayStatementId)
+                    .OnDelete(DeleteBehavior.Restrict);
             });
             builder.Entity<CopaySettlementLink>(entity =>
             {
@@ -653,6 +696,9 @@ namespace Accounts.Data
                 _tenantService != null && !_tenantService.IsSuperAdmin &&
                 _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<SaleRoznamchaChargeLabel>().HasQueryFilter(row =>
+                _tenantService != null && !_tenantService.IsSuperAdmin &&
+                _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
+            builder.Entity<SaleRoznamchaLocation>().HasQueryFilter(row =>
                 _tenantService != null && !_tenantService.IsSuperAdmin &&
                 _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
             builder.Entity<SaleRoznamchaTransactionDateLabel>().HasQueryFilter(row =>
@@ -1732,6 +1778,7 @@ namespace Accounts.Data
             // ——— Keyless query types (stored procedures / views) ————————————————
             builder.Entity<OrganizationVacancyPersonDto>().HasNoKey();
             builder.Entity<EmployeeByOrgAndRoleDto>().HasNoKey();
+            builder.Entity<CustomerLedgerLegacyEligibleRow>().HasNoKey();
 
             // ——— Designations (JobTitles table — tenant-scoped) ———————————————
             builder.Entity<Designation>(e =>
@@ -2333,15 +2380,15 @@ namespace Accounts.Data
                 e.HasOne<PlatformSettingStatus>().WithMany().HasForeignKey(x => x.EnterStatusId).OnDelete(DeleteBehavior.Restrict);
                 e.Property(x => x.UpdatedOnUtc).IsConcurrencyToken();
                 e.HasIndex(x => new { x.TenantId, x.TransDate });
-                // Native rows keep a unique reference. Legacy LTAccount data contains valid
-                // duplicate references, identified explicitly by LegacyEntryId.
+                // Every live row in a tenant must use a distinct journal Ref (legacy + manual).
                 e.HasIndex(x => new { x.TenantId, x.Ref }).IsUnique()
-                    .HasFilter("[Ref] IS NOT NULL AND [LegacyEntryId] IS NULL");
+                    .HasFilter("[Ref] IS NOT NULL AND [IsDeleted] = 0");
                 e.HasIndex(x => new { x.LegacyOrganizationId, x.LegacyEntryId })
                     .IsUnique()
                     .HasFilter("[LegacyOrganizationId] IS NOT NULL AND [LegacyEntryId] IS NOT NULL");
                 e.HasIndex(x => new { x.TenantId, x.CategoryId, x.TransDate });
                 e.HasIndex(x => new { x.TenantId, x.RoznamchaTypeId, x.TransDate });
+                e.HasIndex(x => new { x.TenantId, x.ProductId });
                 e.HasIndex(x => new { x.TenantId, x.InternalTransferGroupId, x.RoznamchaTypeId })
                     .IsUnique().HasFilter("[InternalTransferGroupId] IS NOT NULL");
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
@@ -2349,6 +2396,10 @@ namespace Accounts.Data
                 e.HasOne<AccountsChartAccount>().WithMany().HasForeignKey(x => x.FromAccountId).OnDelete(DeleteBehavior.Restrict);
                 e.HasOne<AccountsChartAccount>().WithMany().HasForeignKey(x => x.ToAccountId).OnDelete(DeleteBehavior.Restrict);
                 e.HasOne<StaffVacancy>().WithMany().HasForeignKey(x => x.StaffId).OnDelete(DeleteBehavior.Restrict);
+                e.HasOne<SaleRoznamchaProduct>().WithMany()
+                    .HasForeignKey(x => new { x.TenantId, x.ProductId })
+                    .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                    .OnDelete(DeleteBehavior.Restrict);
             });
             builder.Entity<AccountsChartAccount>(e =>
             {
@@ -2501,7 +2552,7 @@ namespace Accounts.Data
                 e.HasIndex(x => new { x.TenantId, x.Reference });
                 e.HasIndex(x => x.RoznamchaEntryId)
                     .IsUnique()
-                    .HasFilter("[RoznamchaEntryId] IS NOT NULL")
+                    .HasFilter("[RoznamchaEntryId] IS NOT NULL AND [PlatformBatchId] IS NULL")
                     .HasDatabaseName("IX_SaleRoznamchaStockReceipts_RoznamchaEntryId");
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
                 e.HasOne<RoznamchaEntry>().WithMany()
@@ -2523,6 +2574,16 @@ namespace Accounts.Data
                     .HasForeignKey(x => x.ToAccountId)
                     .OnDelete(DeleteBehavior.Restrict)
                     .HasConstraintName("FK_SaleRoznamchaStockReceipts_ToAccount");
+                e.HasOne<SaleRoznamchaInventoryPlatformBatch>()
+                    .WithMany(x => x.StockReceipts)
+                    .HasForeignKey(x => x.PlatformBatchId)
+                    .OnDelete(DeleteBehavior.Restrict)
+                    .IsRequired(false);
+            });
+            builder.Entity<SaleRoznamchaInventoryPlatformBatch>(e =>
+            {
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+                e.HasIndex(x => new { x.TenantId, x.RoznamchaEntryId, x.PlatformId });
             });
             builder.Entity<SaleRoznamchaInventoryMovement>(e =>
             {
@@ -2546,6 +2607,12 @@ namespace Accounts.Data
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
             });
             builder.Entity<SaleRoznamchaChargeLabel>(e =>
+            {
+                e.HasAlternateKey(x => new { x.TenantId, x.Id });
+                e.HasIndex(x => new { x.TenantId, x.Code }).IsUnique();
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+            });
+            builder.Entity<SaleRoznamchaLocation>(e =>
             {
                 e.HasAlternateKey(x => new { x.TenantId, x.Id });
                 e.HasIndex(x => new { x.TenantId, x.Code }).IsUnique();

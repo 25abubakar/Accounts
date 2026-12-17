@@ -43,10 +43,104 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
             SpListQuery.Date("@DateTo", dateTo),
             SpListQuery.Int("@RoznamchaTypeId", typeId.Value));
         var rows = spRows.Select(MapPaymentRozSpRow).ToList();
+        ApplyInternalTransferAmountDirection(rows, typeCode);
+        await ApplyEffectiveWorkflowStatusAsync(
+            tenantId,
+            typeId.Value,
+            typeCode,
+            dateFrom,
+            dateTo,
+            rows,
+            cancellationToken);
         foreach (var row in rows)
             ApplyRozListAttachmentDisplay(row);
         await ApplyRozListMediaKindAsync(tenantId, rows, cancellationToken);
         return rows;
+    }
+
+    /// <summary>
+    /// An internal transfer has two journal sides: the source Payment is a debit
+    /// (negative) and the destination Receipt is a credit (positive). Some legacy
+    /// Receipt rows were stored with the Payment sign, so normalize the API/grid
+    /// projection without rewriting historical audit values.
+    /// </summary>
+    private static void ApplyInternalTransferAmountDirection(
+        IReadOnlyList<PaymentRozListRow> rows,
+        string typeCode)
+    {
+        var receipt = typeCode.Equals("RECEIPT", StringComparison.OrdinalIgnoreCase);
+        foreach (var row in rows.Where(row =>
+                     row.TransTypeName?.Trim().Equals("Internal Transfer", StringComparison.OrdinalIgnoreCase) == true))
+        {
+            row.Debit = receipt ? Math.Abs(row.Debit ?? 0m) : -Math.Abs(row.Debit ?? 0m);
+            row.UsdDebit = receipt ? Math.Abs(row.UsdDebit ?? 0m) : -Math.Abs(row.UsdDebit ?? 0m);
+        }
+    }
+
+    /// <summary>
+    /// Keeps the grid status aligned with the actual workflow flags. Legacy/imported rows can
+    /// retain an older EnterStatusId (for example Verified) after approval or settlement, so the
+    /// display status must follow the same precedence used by the workflow: Settled, Approved,
+    /// then EnterStatusId. This is intentionally read-only and does not alter journal data.
+    /// </summary>
+    private async Task ApplyEffectiveWorkflowStatusAsync(
+        int tenantId,
+        int typeId,
+        string typeCode,
+        DateOnly dateFrom,
+        DateOnly dateTo,
+        IReadOnlyList<PaymentRozListRow> rows,
+        CancellationToken ct)
+    {
+        if (rows.Count == 0) return;
+
+        var processName = typeCode.Equals("RECEIPT", StringComparison.OrdinalIgnoreCase)
+            ? "Receipt"
+            : "Payment";
+        var statuses = await RoznamchaStatusCatalog.Query(db, processName).ToListAsync(ct);
+        var approved = statuses.FirstOrDefault(status =>
+            status.Name.Equals("Approved", StringComparison.OrdinalIgnoreCase));
+        var settled = statuses.FirstOrDefault(status =>
+            status.Name.Equals("Settled", StringComparison.OrdinalIgnoreCase));
+
+        var rowIds = rows.Select(row => row.Id).ToList();
+        // Match legacy Payment/Receipt (ROZ) grids: Settled display follows journal flags only (IsSettled),
+        // not whether a bank statement row is matched/settled. Bank linkage is separate workflow.
+        var settledEntryIds = await db.RoznamchaEntries
+            .AsNoTracking()
+            .Where(entry => entry.TenantId == tenantId
+                && entry.RoznamchaTypeId == typeId
+                && entry.TransDate >= dateFrom
+                && entry.TransDate <= dateTo
+                && !entry.IsDeleted
+                && entry.IsSettled)
+            .Select(entry => entry.Id)
+            .ToHashSetAsync(ct);
+
+        foreach (var row in rows)
+        {
+            if (settled is not null && settledEntryIds.Contains(row.Id))
+            {
+                ApplyDisplayStatus(row, settled);
+                continue;
+            }
+
+            if (approved is not null &&
+                (row.IsApproved ||
+                 row.StatusId == approved.Id ||
+                 string.Equals(row.StatusName, approved.Name, StringComparison.OrdinalIgnoreCase)))
+                ApplyDisplayStatus(row, approved);
+        }
+    }
+
+    private static void ApplyDisplayStatus(
+        PaymentRozListRow row,
+        RoznamchaStatusCatalog.Lookup status)
+    {
+        row.StatusId = status.Id;
+        row.StatusName = status.Name;
+        row.StatusColorCode = status.ColorCode;
+        row.StatusFontColor = status.FontColor;
     }
 
     private static PaymentRozListRow MapPaymentRozSpRow(PaymentRozSpListRow sp) => new()
@@ -92,6 +186,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         Image = sp.Image,
         LibRef = sp.LibRef,
         Remarks = sp.Remarks,
+        LotNumber = sp.LotNumber,
         ProcessDate = sp.ProcessDate,
     };
 
@@ -230,35 +325,59 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
     public async Task<IReadOnlyList<RozEntryProcessLogDto>> ListRoznamchaUpdateHistoryAsync(
         int tenantId, long entryId, CancellationToken cancellationToken = default)
     {
-        if (!await db.RoznamchaEntries.AsNoTracking().AnyAsync(x => x.Id == entryId, cancellationToken))
+        const int billingFollowUpProcessId = 14;
+        if (!await db.RoznamchaEntries.AsNoTracking()
+                .AnyAsync(x => x.Id == entryId && x.TenantId == tenantId, cancellationToken))
             throw new KeyNotFoundException("Review entry was not found.");
 
         var rows = await db.RoznamchaEntryProcessLogs.AsNoTracking()
-            .Where(x => x.RoznamchaEntryId == entryId)
-            .OrderByDescending(x => x.ProcessedOnUtc).ThenByDescending(x => x.Id)
+            .Where(x => x.RoznamchaEntryId == entryId &&
+                        (x.LegacyProcessId == null || x.LegacyProcessId == billingFollowUpProcessId))
+            .OrderBy(x => x.ProcessedOnUtc)
+            .ThenBy(x => x.LegacyLogId ?? x.Id)
             .ToListAsync(cancellationToken);
+
         var statusIds = rows.Where(x => x.StatusId.HasValue).Select(x => x.StatusId!.Value).Distinct().ToArray();
-        var statuses = await RoznamchaStatusCatalog.Query(db).Where(x => statusIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, cancellationToken);
+        var paymentStatuses = await RoznamchaStatusCatalog.Query(db, "Payment").ToListAsync(cancellationToken);
+        var statuses = paymentStatuses.Where(x => statusIds.Contains(x.Id))
+            .ToDictionary(x => x.Id);
+        foreach (var missingId in statusIds.Where(id => !statuses.ContainsKey(id)))
+        {
+            var fallback = await RoznamchaStatusCatalog.Query(db).FirstOrDefaultAsync(
+                x => x.Id == missingId, cancellationToken);
+            if (fallback != null)
+                statuses[missingId] = fallback;
+        }
+
         var styleRows = await db.PlatformSettingProcessStatuses.AsNoTracking()
             .Where(x => statusIds.Contains(x.StatusId) && x.Process.IsActive &&
-                (x.Process.Name == "14" || x.Process.Name == "Roznamcha" ||
-                 x.Process.Name == "RoznamchaUpdate" || x.Process.Name == "Roznamcha Update"))
+                (x.Process.Id == billingFollowUpProcessId || x.Process.Name == "Payment" ||
+                 x.Process.Name == "Roznamcha" || x.Process.Name == "RoznamchaUpdate" ||
+                 x.Process.Name == "Roznamcha Update"))
             .Select(x => new { x.StatusId, x.Id, ColorCode = x.Color == null ? null : x.Color.ColorCode, FontColor = x.Color == null ? null : x.Color.FontColor })
             .ToListAsync(cancellationToken);
         var styles = styleRows.GroupBy(x => x.StatusId).ToDictionary(x => x.Key, x => x.OrderByDescending(y => y.Id).First());
-        var userIds = rows.Where(x => !string.IsNullOrWhiteSpace(x.ProcessedByUserId))
-            .Select(x => x.ProcessedByUserId!).Distinct().ToArray();
-        var users = await db.Users.AsNoTracking().Where(x => userIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, x => x.UserName ?? x.Email ?? x.Id, cancellationToken);
+
+        var actorIds = rows.Select(x => x.ProcessedByUserId ?? x.LegacyUpdatedByUserId)
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var users = actorIds.Length == 0
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : await db.Users.AsNoTracking().Where(x => actorIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, x => x.UserName ?? x.Email ?? x.Id, StringComparer.OrdinalIgnoreCase, cancellationToken);
 
         return rows.Select(row =>
         {
-            statuses.TryGetValue(row.StatusId ?? 0, out var status);
-            styles.TryGetValue(row.StatusId ?? 0, out var style);
+            var statusId = row.StatusId ?? 0;
+            statuses.TryGetValue(statusId, out var status);
+            styles.TryGetValue(statusId, out var style);
+            var rawActor = row.ProcessedByUserId ?? row.LegacyUpdatedByUserId;
+            var processedBy = rawActor != null && users.TryGetValue(rawActor, out var name) ? name : rawActor;
             return new RozEntryProcessLogDto
             {
-                Id = row.Id,
+                Id = row.LegacyLogId ?? row.Id,
                 ProcessedOnUtc = row.ProcessedOnUtc,
                 StatusId = row.StatusId,
                 StatusName = status?.Name,
@@ -268,8 +387,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                 Remarks = row.Notes,
                 OldCheckNo = row.OldCheckNo,
                 NewCheckNo = row.NewCheckNo,
-                ProcessedBy = row.ProcessedByUserId != null && users.TryGetValue(row.ProcessedByUserId, out var name)
-                    ? name : row.ProcessedByUserId
+                ProcessedBy = processedBy
             };
         }).ToList();
     }
@@ -347,6 +465,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
             NewCheckNo = newCheckNo,
             RemindDate = request.RemindDate,
             StatusId = entry.IsDeleted ? DuplicateSettledStatusId : request.UpdatedStatusId,
+            LegacyProcessId = 14,
             ProcessedByUserId = userId,
             ProcessedOnUtc = DateTime.UtcNow
         });
@@ -424,13 +543,9 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                         x => x.TenantId == tenantId && (x.ReferenceNumber == cleanedBankRef || x.BankRef == cleanedBankRef), cancellationToken);
                     if (bankStmt != null)
                     {
-                        bankStmt.IsSettled = true;
                         bankStmt.IsManual = true;
-                        bankStmt.Remarks = entry.Ref;
-                        bankStmt.MatchedRoznamchaEntryId = entry.Id;
-                        bankStmt.StatusId = SettledStatusId;
-                        bankStmt.UpdatedByUserId = userId;
-                        bankStmt.UpdatedOnUtc = DateTime.UtcNow;
+                        BankStatementRozSettlement.ApplySettledReceiptLink(
+                            bankStmt, entry, userId, DateTime.UtcNow, SettledStatusId);
 
                         entry.IsSettled = true;
                         entry.IsManual = true;

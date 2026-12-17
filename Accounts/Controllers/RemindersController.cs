@@ -385,9 +385,15 @@ public sealed class RemindersController : ControllerBase
         try
         {
             var result = await _workflow.SettleAsync(id, kind, dto, ct);
-            var message = string.IsNullOrWhiteSpace(result.GenerateNextWarning)
-                ? "Reminder posted to Roznamcha successfully."
-                : $"Reminder posted to Roznamcha, but the next cycle was not created: {result.GenerateNextWarning}";
+            string message;
+            if (!string.IsNullOrWhiteSpace(result.GenerateNextWarning))
+                message = $"Reminder posted to Roznamcha, but the next cycle was not created: {result.GenerateNextWarning}";
+            else if (result.NextGeneratedCycleId.HasValue)
+                message = "Reminder posted to Roznamcha. The next cycle is in the grid with updated remarks.";
+            else if (dto.GenerateNext)
+                message = "Reminder posted to Roznamcha successfully.";
+            else
+                message = "Reminder posted to Roznamcha successfully.";
             result.GenerateNextWarning = null;
             return Ok(new { data = result, message });
         }
@@ -438,8 +444,12 @@ public sealed class RemindersController : ControllerBase
                 return "Ref already exists for this tenant.";
         }
 
-        if (dto.AccountTypeId.HasValue && !await IsActiveLookupAsync(dto.AccountTypeId.Value, AccountTypeLookup, ct))
-            return "Account Type must be a saved active reminder account type.";
+        if (dto.AccountTypeId.HasValue)
+        {
+            dto.AccountTypeId = await NormalizeReminderAccountTypeIdAsync(dto.AccountTypeId.Value, ct);
+            if (!await IsActiveLookupAsync(dto.AccountTypeId.Value, AccountTypeLookup, ct))
+                return "Account Type must be a saved active reminder account type.";
+        }
 
         if (dto.ReminderTypeId.HasValue && !await IsActiveLookupAsync(dto.ReminderTypeId.Value, ReminderTypeLookup, ct))
             return "Type must be a saved active receivable type.";
@@ -504,6 +514,32 @@ public sealed class RemindersController : ControllerBase
         _db.AppLookupValues.AsNoTracking().AnyAsync(x =>
             x.LookupValueId == lookupValueId && x.IsActive && x.LookupType != null &&
             x.LookupType.IsActive && x.LookupType.LookupTypeCode == lookupTypeCode, ct);
+
+    /// <summary>
+    /// Legacy payable grids exposed tblAccountType.Id (for example 1 = Coy) as AccountTypeId.
+    /// Saves validate against REMINDER_ACCOUNT_TYPE lookup values instead.
+    /// </summary>
+    private async Task<int> NormalizeReminderAccountTypeIdAsync(int accountTypeId, CancellationToken ct)
+    {
+        if (await IsActiveLookupAsync(accountTypeId, AccountTypeLookup, ct))
+            return accountTypeId;
+
+        var legacyRow = await _db.Database.SqlQueryRaw<LegacyReminderAccountTypeRow>(
+                "SELECT TOP (1) AcctType AS Name FROM dbo.tblAccountType WHERE Id = {0}",
+                accountTypeId)
+            .FirstOrDefaultAsync(ct);
+        var legacyName = legacyRow?.Name;
+        if (string.IsNullOrWhiteSpace(legacyName))
+            return accountTypeId;
+
+        var mapped = await _db.AppLookupValues.AsNoTracking()
+            .Where(x => x.IsActive && x.LookupType != null && x.LookupType.IsActive &&
+                        x.LookupType.LookupTypeCode == AccountTypeLookup &&
+                        x.DisplayText == legacyName)
+            .Select(x => (int?)x.LookupValueId)
+            .FirstOrDefaultAsync(ct);
+        return mapped ?? accountTypeId;
+    }
 
     private static void Apply(ReminderReceivable row, SaveReminderReceivableDto dto)
     {
@@ -629,6 +665,11 @@ public sealed class RemindersController : ControllerBase
             return true;
         return await _rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId.Value}_{normalized}");
     }
+}
+
+file sealed class LegacyReminderAccountTypeRow
+{
+    public string? Name { get; init; }
 }
 
 public sealed class SaveReminderReceivableDto

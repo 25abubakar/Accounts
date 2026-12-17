@@ -18,12 +18,22 @@ public interface IReferenceGeneratorService
     Task<string> AccountNumberAsync(int tenantId, string accountCode, CancellationToken ct = default);
     Task<string> PaymentReferenceAsync(int tenantId, CancellationToken ct = default);
     Task<string> ReceiptReferenceAsync(int tenantId, CancellationToken ct = default);
+    /// <summary>Next payment journal ref that is not already used on any Roznamcha row for the tenant.</summary>
+    Task<string> AllocatePaymentReferenceAsync(int tenantId, CancellationToken ct = default);
+    /// <summary>Next receipt journal ref that is not already used on any Roznamcha row for the tenant.</summary>
+    Task<string> AllocateReceiptReferenceAsync(int tenantId, CancellationToken ct = default);
     Task<string> DocumentReferenceAsync(int tenantId, CancellationToken ct = default);
+    Task<IReadOnlyList<string>> AllocateBankStatementReferencesAsync(int tenantId, int count, CancellationToken ct = default);
+    Task<string> BankStatementSeriesPrefixAsync(int tenantId, CancellationToken ct = default);
 }
 
 public interface IFileStorageService
 {
-    Task<StoredFileDto> SaveAccountsFileAsync(int tenantId, IFormFile file, CancellationToken ct = default);
+    Task<StoredFileDto> SaveAccountsFileAsync(
+        int tenantId,
+        IFormFile file,
+        AccountsLegacyWwwrootFolder folder,
+        CancellationToken ct = default);
     Task DeleteAccountsFileAsync(string storedPath, CancellationToken ct = default);
     Task<(Stream Stream, string ContentType, string FileName)?> OpenAccountsFileAsync(string storedPath, CancellationToken ct = default);
 }
@@ -73,11 +83,11 @@ public interface IRoznamchaService
     Task<IReadOnlyList<RoznamchaEntryDto>> ListAsync(int entryTypeId, DateOnly? from, DateOnly? to, CancellationToken ct = default);
     Task<RoznamchaEntryDto?> GetAsync(long id, CancellationToken ct = default);
     Task<RoznamchaEntryDto> CreateAsync(int entryTypeId, SaveRoznamchaEntryRequest request, CancellationToken ct = default);
-    Task<PaymentRozExcelImportResult> ImportPaymentsAsync(IFormFile excelFile, CancellationToken ct = default);
     Task<RoznamchaEntryDto> UpdateAsync(long id, int entryTypeId, SaveRoznamchaEntryRequest request, CancellationToken ct = default);
     Task SoftDeleteAsync(long id, string? remarks = null, CancellationToken ct = default);
     Task<RoznamchaEntryDto> UpdateStatusAsync(long id, UpdateRoznamchaStatusRequest request, CancellationToken ct = default);
-    Task<RoznamchaEntryDto> ApproveAsync(long id, CancellationToken ct = default);
+    Task<RoznamchaEntryDto> ApproveAsync(long id, CancellationToken ct = default, string? remarks = null);
+    Task<bool> HasActiveSettlementAsync(long roznamchaEntryId, CancellationToken ct = default);
     Task<RoznamchaBankSettlementResult> SettleWithBankMatchAsync(
         int roznamchaTypeId,
         string processName,
@@ -101,6 +111,23 @@ public interface IRoznamchaService
     Task UnlinkLibraryDocumentAsync(long id, long documentId, CancellationToken ct = default);
     Task UpdateRozGridInlineAsync(long id, UpdateRozGridInlineRequest request, CancellationToken ct = default);
     Task<(Stream Stream, string ContentType, string FileName)?> OpenLegacyEntryFileAsync(long id, CancellationToken ct = default);
+    Task<IReadOnlyList<PaymentRozInventoryLotDto>> ListPaymentInventoryLotsAsync(
+        long? productId,
+        int? toAccountId,
+        int? fromAccountId,
+        bool availableOnly,
+        CancellationToken ct = default);
+    Task<string> PreviewNextInventoryLotNumberAsync(
+        long? productId,
+        int? toAccountId,
+        int? departmentAccountId,
+        DateOnly? purchasedDate,
+        CancellationToken ct = default);
+    Task<PaymentRozInventoryCompletionDto> GetPaymentRozInventoryCompletionAsync(long paymentId, CancellationToken ct = default);
+    Task<PaymentRozInventoryCompletionDto> PostPaymentRozPlatformSplitsAsync(
+        long paymentId,
+        PostPaymentRozPlatformSplitsRequest request,
+        CancellationToken ct = default);
 }
 
 public interface IPayableReceivableService
@@ -125,6 +152,7 @@ public interface IBankStatementService
     Task<BankStatementTransferSettingsDto> GetTransferSettingsAsync(CancellationToken ct = default);
     Task<BankStatementTransferSettingsDto> SaveTransferSettingsAsync(SaveBankStatementTransferSettingsRequest request, CancellationToken ct = default);
     Task<BankStatementTransferResultDto> TransferToRoznamchaAsync(BankStatementTransferRequest request, CancellationToken ct = default);
+    Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentByStoredNameAsync(string attachment, CancellationToken ct = default);
 }
 
 public interface IEMarketingService

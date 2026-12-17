@@ -402,7 +402,11 @@ public sealed class AccountsReportsApiController(
             return NotFound(ApiResponse<object?>.Fail("Annual report was not found."));
         try
         {
-            var stored = await files.SaveAccountsFileAsync(current.TenantId, request.File, ct);
+            var stored = await files.SaveAccountsFileAsync(
+                current.TenantId,
+                request.File,
+                AccountsLegacyWwwrootFolder.Photos,
+                ct);
             var row = new AccountsEntryDocument
             {
                 TenantId = current.TenantId,

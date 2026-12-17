@@ -9,6 +9,11 @@ public interface IBillingServicesService
         DateOnly? dateTo,
         CancellationToken ct = default);
 
+    Task<IReadOnlyList<BillingReProcessApptAmountApiRow>> ListReProcessApptAmountDetailsAsync(
+        int tenantId,
+        int apptId,
+        CancellationToken ct = default);
+
     Task<IReadOnlyList<BillingCptsProcessedRowDto>> ListCptsProcessedAsync(
         int tenantId,
         DateOnly? dateTo,
@@ -39,6 +44,10 @@ public interface IBillingServicesService
     Task<IReadOnlyList<BillingStatusOptionDto>> ListStatusOptionsAsync(
         CancellationToken ct = default);
 
+    Task<IReadOnlyList<BillingStatusOptionDto>> ListWorkflowStatusOptionsAsync(
+        string workflowKey,
+        CancellationToken ct = default);
+
     // ── Child 4: Call List ──────────────────────────────────────────────────
     Task<IReadOnlyList<BillingCallListRowDto>> ListCallListAsync(
         int tenantId,
@@ -63,6 +72,7 @@ public interface IBillingServicesService
     // ── Child 8: Mics Report ────────────────────────────────────────────────
     Task<IReadOnlyList<BillingMicsReportRowDto>> ListMicsReportAsync(
         int tenantId,
+        DateOnly? dateFrom,
         DateOnly? dateTo,
         CancellationToken ct = default);
 

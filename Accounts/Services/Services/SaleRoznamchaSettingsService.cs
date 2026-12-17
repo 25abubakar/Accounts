@@ -14,7 +14,7 @@ public sealed class SaleRoznamchaSettingsService(
 {
     private static readonly HashSet<string> AllowedTypes =
     [
-        "transaction-type", "charge-type", "transaction-date", "paid-status", "status",
+        "transaction-type", "charge-type", "transaction-date", "paid-status", "status", "location",
     ];
 
     public async Task<IReadOnlyList<SaleRoznamchaSettingRow>> ListAsync(
@@ -42,7 +42,7 @@ public sealed class SaleRoznamchaSettingsService(
         var colorCode = type is "paid-status" or "status"
             ? NormalizeColor(request.ColorCode)
             : null;
-        var sortOrder = type is "charge-type" or "transaction-date"
+        var sortOrder = type is "charge-type" or "transaction-date" or "location"
             ? Math.Max(0, request.SortOrder)
             : 0;
 

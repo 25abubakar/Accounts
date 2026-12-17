@@ -7,6 +7,11 @@ using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using PdfSharp.Drawing;
+using PdfSharp.Pdf;
+using PdfSharp.Pdf.IO;
+using SpireDocument = Spire.Doc.Document;
+using SpireFileFormat = Spire.Doc.FileFormat;
 
 namespace Accounts.Controllers;
 
@@ -22,6 +27,8 @@ public sealed class LibraryController : ControllerBase
     private const string DocumentKind = "Document";
     private const string PictureKind = "Picture";
     private const long MaximumFileSize = 50L * 1024 * 1024;
+    private const int MaximumBatchFileCount = 100;
+    private const long MaximumBatchUploadSize = 500L * 1024 * 1024;
     private const int MaximumTemplateLength = 200_000;
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -410,6 +417,84 @@ public sealed class LibraryController : ControllerBase
         }
     }
 
+    [HttpPost("documents/batch")]
+    [RequestSizeLimit(MaximumBatchUploadSize + 1024 * 1024)]
+    [RequestFormLimits(MultipartBodyLengthLimit = MaximumBatchUploadSize)]
+    public async Task<IActionResult> CreateDocuments([FromForm] SaveLibraryDocumentsForm form, CancellationToken ct)
+    {
+        if (!_tenant.TenantId.HasValue) return Forbid();
+        if (!await HasActionAsync(DocumentsRoute, "ADD", ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Library document Add access is required." });
+
+        var files = form.Files.Where(file => file is { Length: > 0 }).ToList();
+        if (files.Count == 0) return BadRequest(new { message = "Select one or more files to upload." });
+        if (files.Count > MaximumBatchFileCount)
+            return BadRequest(new { message = $"A maximum of {MaximumBatchFileCount} files can be uploaded at once." });
+        if (files.Any(file => file.Length > MaximumFileSize))
+            return BadRequest(new { message = "Each selected file must be 50 MB or smaller." });
+        if (files.Sum(file => file.Length) > MaximumBatchUploadSize)
+            return BadRequest(new { message = "The combined upload must be 500 MB or smaller." });
+        if (!string.IsNullOrWhiteSpace(form.Title) && form.Title.Trim().Length > 200)
+            return BadRequest(new { message = "Document title must be 200 characters or less." });
+        if (!string.IsNullOrWhiteSpace(form.Description) && form.Description.Trim().Length > 1000)
+            return BadRequest(new { message = "Description must be 1000 characters or less." });
+
+        var hierarchyError = await _library.ValidateHierarchyAsync(
+            form.LibraryTypeId, form.LibrarySubTypeId, null, ct);
+        if (hierarchyError != null) return BadRequest(new { message = hierarchyError });
+        if (files.Count > 1)
+        {
+            var unsupported = files
+                .Where(file => !IsMergeableDocument(file.FileName))
+                .Select(file => Path.GetFileName(file.FileName))
+                .ToList();
+            if (unsupported.Count > 0)
+                return BadRequest(new
+                {
+                    message = "Multiple-file merge supports PDF, DOC, DOCX, JPG, JPEG and PNG files. " +
+                              $"Upload other formats separately: {string.Join(", ", unsupported)}"
+                });
+        }
+
+        string? storedFileName = null;
+        try
+        {
+            var stored = files.Count == 1
+                ? await SaveSingleBatchFileAsync(files[0], ct)
+                : await SaveFilesAsMergedPdfAsync(files, form.Title, ct);
+            storedFileName = stored.StoredFileName;
+
+            // Legacy parity: one upload operation is one Library record. The
+            // selected PDFs/images are merged into one PDF in selection order.
+            var row = await SaveNewAssetAsync(() => new LibraryDocument
+            {
+                TenantId = _tenant.RequiredTenantId,
+                LibraryTypeId = form.LibraryTypeId,
+                LibrarySubTypeId = form.LibrarySubTypeId,
+                AssetKind = DocumentKind,
+                Title = ResolveBatchRecordTitle(form.Title, files),
+                Description = Clean(form.Description),
+                OriginalFileName = stored.OriginalFileName,
+                StoredFileName = stored.StoredFileName,
+                ContentType = stored.ContentType,
+                FileExtension = stored.FileExtension,
+                FileSizeBytes = stored.FileSizeBytes,
+                IsActive = form.IsActive,
+                UploadedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier),
+                CreatedOnUtc = DateTime.UtcNow
+            }, stored.StoredFileName, ct);
+
+            return Ok(new[] { ToDocumentDto(row) });
+        }
+        catch
+        {
+            _db.ChangeTracker.Clear();
+            if (!string.IsNullOrWhiteSpace(storedFileName))
+                await DeleteStoredFileAsync(storedFileName, null, null, CancellationToken.None);
+            throw;
+        }
+    }
+
     [HttpPut("documents/{id:long}")]
     [RequestSizeLimit(MaximumFileSize + 1024 * 1024)]
     public async Task<IActionResult> UpdateDocument(long id, [FromForm] SaveLibraryDocumentForm form, CancellationToken ct)
@@ -441,9 +526,9 @@ public sealed class LibraryController : ControllerBase
             row.UpdatedOnUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
             if (newStoredFileName != null) await DeleteStoredFileAsync(previousStoredFileName, null, null, ct);
-            row.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibraryTypeId, ct);
+            row.LibraryType = await _db.LibraryTypes.SingleAsync(x => x.Id == row.LibraryTypeId, ct);
             row.LibrarySubType = row.LibrarySubTypeId.HasValue
-                ? await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibrarySubTypeId, ct)
+                ? await _db.LibraryTypes.SingleAsync(x => x.Id == row.LibrarySubTypeId, ct)
                 : null;
             return Ok(ToDocumentDto(row, await GetDocumentAttachmentReferenceAsync(row.Id, ct)));
         }
@@ -536,7 +621,7 @@ public sealed class LibraryController : ControllerBase
         };
         _db.LibraryTemplates.Add(row);
         await _db.SaveChangesAsync(ct);
-        row.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibraryTypeId, ct);
+        row.LibraryType = await _db.LibraryTypes.SingleAsync(x => x.Id == row.LibraryTypeId, ct);
         return Ok(ToTemplateDto(row));
     }
 
@@ -556,7 +641,7 @@ public sealed class LibraryController : ControllerBase
         row.IsActive = dto.IsActive;
         row.UpdatedOnUtc = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
-        row.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibraryTypeId, ct);
+        row.LibraryType = await _db.LibraryTypes.SingleAsync(x => x.Id == row.LibraryTypeId, ct);
         return Ok(ToTemplateDto(row));
     }
 
@@ -669,7 +754,7 @@ public sealed class LibraryController : ControllerBase
             row.UpdatedOnUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
             if (newStoredFileName != null) await DeleteStoredFileAsync(previousStoredFileName, null, null, ct);
-            row.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibraryTypeId, ct);
+            row.LibraryType = await _db.LibraryTypes.SingleAsync(x => x.Id == row.LibraryTypeId, ct);
             row.LibrarySubType = row.LibrarySubTypeId.HasValue
                 ? await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == row.LibrarySubTypeId, ct)
                 : null;
@@ -883,9 +968,11 @@ public sealed class LibraryController : ControllerBase
             await _db.SaveChangesAsync(ct);
             pending.DocumentReference = $"Doc-{pending.Id}";
             await _db.SaveChangesAsync(ct);
-            pending.LibraryType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == pending.LibraryTypeId, ct);
+            // Reuse EF's tracked identity instance. Assigning a second
+            // AsNoTracking LibraryType with the same key breaks batch uploads.
+            pending.LibraryType = await _db.LibraryTypes.SingleAsync(x => x.Id == pending.LibraryTypeId, ct);
             if (pending.LibrarySubTypeId.HasValue)
-                pending.LibrarySubType = await _db.LibraryTypes.AsNoTracking().SingleAsync(x => x.Id == pending.LibrarySubTypeId, ct);
+                pending.LibrarySubType = await _db.LibraryTypes.SingleAsync(x => x.Id == pending.LibrarySubTypeId, ct);
             if (transaction != null) await transaction.CommitAsync(ct);
             return pending;
         });
@@ -895,14 +982,97 @@ public sealed class LibraryController : ControllerBase
     {
         var extension = SafeExtension(file.FileName);
         var storedFileName = $"{Guid.NewGuid():N}{extension}";
-        var relativePath = Path.Combine(
-            "uploads", "library", _tenant.RequiredTenantId.ToString(), storedFileName);
-        var path = Path.Combine(GetWebRootPath(), relativePath);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var photosRoot = Path.Combine(GetWebRootPath(), "Photos");
+        Directory.CreateDirectory(photosRoot);
+        var path = Path.Combine(photosRoot, storedFileName);
         await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
         await file.CopyToAsync(stream, ct);
-        return relativePath.Replace('\\', '/');
+        return $"Photos/{storedFileName}";
     }
+
+    private async Task<StoredBatchFile> SaveSingleBatchFileAsync(IFormFile file, CancellationToken ct)
+    {
+        var storedFileName = await SaveFileAsync(file, ct);
+        return new StoredBatchFile(
+            storedFileName,
+            Path.GetFileName(file.FileName),
+            CleanContentType(file.ContentType),
+            SafeExtension(file.FileName),
+            file.Length);
+    }
+
+    private async Task<StoredBatchFile> SaveFilesAsMergedPdfAsync(
+        IReadOnlyList<IFormFile> files, string? requestedTitle, CancellationToken ct)
+    {
+        // DocPath grid shows OriginalFileName (same as single-file upload). Title may still come from the form.
+        var displayFileName = Path.GetFileName(files[0].FileName);
+        var fileName = $"{Guid.NewGuid():N}.pdf";
+        var storedFileName = $"Photos/{fileName}";
+        var photosRoot = Path.Combine(GetWebRootPath(), "Photos");
+        Directory.CreateDirectory(photosRoot);
+        var path = Path.Combine(photosRoot, fileName);
+
+        try
+        {
+            using var merged = new PdfDocument();
+            merged.Info.Title = ResolveBatchRecordTitle(requestedTitle, files);
+            foreach (var file in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                var extension = SafeExtension(file.FileName);
+                await using var input = new MemoryStream();
+                await file.CopyToAsync(input, ct);
+                input.Position = 0;
+
+                if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var source = PdfReader.Open(input, PdfDocumentOpenMode.Import);
+                    foreach (var sourcePage in source.Pages) merged.AddPage(sourcePage);
+                    continue;
+                }
+
+                if (extension is ".doc" or ".docx")
+                {
+                    using var wordDocument = new SpireDocument();
+                    wordDocument.LoadFromStream(
+                        input,
+                        extension == ".doc" ? SpireFileFormat.Doc : SpireFileFormat.Docx);
+                    using var convertedPdf = new MemoryStream();
+                    wordDocument.SaveToStream(convertedPdf, SpireFileFormat.PDF);
+                    convertedPdf.Position = 0;
+                    using var source = PdfReader.Open(convertedPdf, PdfDocumentOpenMode.Import);
+                    foreach (var sourcePage in source.Pages) merged.AddPage(sourcePage);
+                    continue;
+                }
+
+                using var image = XImage.FromStream(input);
+                var page = merged.AddPage();
+                page.Width = XUnit.FromPoint(image.PointWidth);
+                page.Height = XUnit.FromPoint(image.PointHeight);
+                using var graphics = XGraphics.FromPdfPage(page);
+                graphics.DrawImage(image, 0, 0, page.Width.Point, page.Height.Point);
+            }
+
+            if (merged.PageCount == 0)
+                throw new InvalidDataException("The selected files did not contain any mergeable pages.");
+            merged.Save(path);
+
+            return new StoredBatchFile(
+                storedFileName,
+                displayFileName,
+                "application/pdf",
+                ".pdf",
+                new FileInfo(path).Length);
+        }
+        catch
+        {
+            if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+            throw;
+        }
+    }
+
+    private static bool IsMergeableDocument(string fileName) =>
+        SafeExtension(fileName) is ".pdf" or ".doc" or ".docx" or ".jpg" or ".jpeg" or ".png";
 
     private static string SafeExtension(string fileName)
     {
@@ -1035,14 +1205,14 @@ public sealed class LibraryController : ControllerBase
 
     private async Task<string?> GetDocumentAttachmentReferenceAsync(long documentId, CancellationToken ct)
     {
-        var references = await _db.RoznamchaLibraryDocuments.AsNoTracking()
+        return await _db.RoznamchaLibraryDocuments.AsNoTracking()
             .Where(link => link.LibraryDocumentId == documentId && link.TenantId == _tenant.RequiredTenantId &&
                 link.RoznamchaEntry != null && !link.RoznamchaEntry.IsDeleted &&
                 (link.RoznamchaEntry.RoznamchaTypeId == 1 || link.RoznamchaEntry.RoznamchaTypeId == 2) &&
                 link.RoznamchaEntry.Ref != null && link.RoznamchaEntry.Ref.Trim() != "")
-            .OrderBy(link => link.RoznamchaEntry!.TransDate).ThenBy(link => link.RoznamchaEntryId)
-            .Select(link => link.RoznamchaEntry!.Ref!).ToListAsync(ct);
-        return references.Count == 0 ? null : string.Join(", ", references);
+            .OrderByDescending(link => link.CreatedOnUtc).ThenByDescending(link => link.Id)
+            .Select(link => link.RoznamchaEntry!.Ref)
+            .FirstOrDefaultAsync(ct);
     }
 
     private static LibraryDocumentDto ToDocumentDto(LibraryDocument row, string? attachmentReference = null) => new(
@@ -1087,6 +1257,17 @@ public sealed class LibraryController : ControllerBase
 
     private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     private static string CleanContentType(string? value) => string.IsNullOrWhiteSpace(value) ? "application/octet-stream" : value.Trim()[..Math.Min(150, value.Trim().Length)];
+    private static string ResolveBatchRecordTitle(string? requestedTitle, IReadOnlyList<IFormFile> files)
+    {
+        var baseTitle = Clean(requestedTitle);
+        if (baseTitle != null) return baseTitle[..Math.Min(200, baseTitle.Length)];
+        if (files.Count == 1)
+        {
+            var name = Path.GetFileNameWithoutExtension(Path.GetFileName(files[0].FileName));
+            return name[..Math.Min(200, name.Length)];
+        }
+        return $"Library documents ({files.Count} files)";
+    }
     private static string PictureContentType(string extension) => extension.ToLowerInvariant() switch
     {
         ".png" => "image/png",
@@ -1095,6 +1276,13 @@ public sealed class LibraryController : ControllerBase
         _ => "application/octet-stream"
     };
 }
+
+internal sealed record StoredBatchFile(
+    string StoredFileName,
+    string OriginalFileName,
+    string ContentType,
+    string FileExtension,
+    long FileSizeBytes);
 
 public sealed record LibraryCategoryDto(int Id, string Code, string Name, string? Description, int DisplayOrder, bool IsActive);
 public sealed record SaveLibraryCategoryDto(string Code, string Name, string? Description, int DisplayOrder, bool IsActive = true);
@@ -1111,6 +1299,16 @@ public sealed class SaveLibraryDocumentForm
     public string? Description { get; set; }
     public bool IsActive { get; set; } = true;
     public IFormFile? File { get; set; }
+}
+
+public sealed class SaveLibraryDocumentsForm
+{
+    public int LibraryTypeId { get; set; }
+    public int? LibrarySubTypeId { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public bool IsActive { get; set; } = true;
+    public List<IFormFile> Files { get; set; } = [];
 }
 
 public sealed record LibraryDocumentDto(long Id, string DocumentReference, int LibraryTypeId, string LibraryTypeName,

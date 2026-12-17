@@ -4,6 +4,7 @@ using Accounts.DTOs;
 using Accounts.Idempotency;
 using Accounts.Models;
 using Accounts.Services.Interfaces;
+using Accounts.Services.Ocr.Interfaces;
 using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -17,6 +18,7 @@ namespace Accounts.Controllers;
 public sealed class BillingClaimsController : ControllerBase
 {
     private const string MenuRoute = "/billing/claims";
+    private const string GroupCodesMenuRoute = "/billing-services/grp-codes";
     private readonly ApplicationDbContext _db;
     private readonly ITenantService _tenant;
     private readonly TenantPermissionService _tenantPermissions;
@@ -24,6 +26,7 @@ public sealed class BillingClaimsController : ControllerBase
     private readonly IBillingClaimsService _claims;
     private readonly IBillingPatientsService _patients;
     private readonly IFileStorageService _files;
+    private readonly IOcrDocumentStore _ocrStore;
 
     public BillingClaimsController(
         ApplicationDbContext db,
@@ -32,7 +35,8 @@ public sealed class BillingClaimsController : ControllerBase
         RbacService rbac,
         IBillingClaimsService claims,
         IBillingPatientsService patients,
-        IFileStorageService files)
+        IFileStorageService files,
+        IOcrDocumentStore ocrStore)
     {
         _db = db;
         _tenant = tenant;
@@ -41,15 +45,16 @@ public sealed class BillingClaimsController : ControllerBase
         _claims = claims;
         _patients = patients;
         _files = files;
+        _ocrStore = ocrStore;
     }
 
     private string? UserId() => User.FindFirstValue(ClaimTypes.NameIdentifier);
 
-    private async Task<bool> HasActionAsync(string action, CancellationToken ct)
+    private async Task<bool> HasActionAsync(string action, CancellationToken ct, string route = MenuRoute)
     {
         if (TenantPermissionService.IsSuperAdmin(User)) return true;
         if (TenantPermissionService.IsTenantAdmin(User))
-            return await _tenantPermissions.HasMenuRouteAsync(User, [MenuRoute], action, ct);
+            return await _tenantPermissions.HasMenuRouteAsync(User, [route], action, ct);
         if (!_tenant.TenantId.HasValue) return false;
         var userId = UserId();
         if (string.IsNullOrWhiteSpace(userId)) return false;
@@ -59,7 +64,7 @@ public sealed class BillingClaimsController : ControllerBase
             .FirstOrDefaultAsync(ct);
         if (!staffId.HasValue) return false;
         var menuId = await _db.Menus.AsNoTracking()
-            .Where(x => x.IsActive && x.Route == MenuRoute)
+            .Where(x => x.IsActive && x.Route == route)
             .Select(x => (int?)x.Id)
             .FirstOrDefaultAsync(ct);
         if (!menuId.HasValue) return false;
@@ -68,6 +73,10 @@ public sealed class BillingClaimsController : ControllerBase
             return true;
         return await _rbac.HasAccessAsync(staffId.Value, $"MENU_{menuId.Value}_{normalized}");
     }
+
+    private async Task<bool> CanViewGroupCodeRulesAsync(CancellationToken ct) =>
+        await HasActionAsync("VIEW", ct, GroupCodesMenuRoute) ||
+        await HasActionAsync("VIEW", ct, MenuRoute);
 
     [HttpGet]
     public async Task<IActionResult> List(
@@ -85,6 +94,16 @@ public sealed class BillingClaimsController : ControllerBase
             return Ok(await _claims.ListEobsAsync(_tenant.RequiredTenantId, dateFrom, dateTo, ct));
 
         return Ok(await _claims.ListClaimsAsync(_tenant.RequiredTenantId, dateFrom, dateTo, tab, statusId, carrierId, ct));
+    }
+
+  /// <summary>EOB group-code colors for payment/claims grids (same tblEOBGrpCodeRules as billing-services/grp-codes).</summary>
+    [HttpGet("group-code-rules")]
+    public async Task<IActionResult> ListGroupCodeRules(CancellationToken ct)
+    {
+        if (!_tenant.TenantId.HasValue || !await CanViewGroupCodeRulesAsync(ct))
+            return Forbid();
+
+        return Ok(await _ocrStore.ListGroupCodeRulesAsync(_tenant.RequiredTenantId, ct));
     }
 
     [HttpGet("{id:int}")]
@@ -206,7 +225,11 @@ public sealed class BillingClaimsController : ControllerBase
         if (request.File == null || request.File.Length == 0)
             return BadRequest(new { message = "A valid file is required." });
 
-        var stored = await _files.SaveAccountsFileAsync(_tenant.RequiredTenantId, request.File, ct);
+        var stored = await _files.SaveAccountsFileAsync(
+            _tenant.RequiredTenantId,
+            request.File,
+            AccountsLegacyWwwrootFolder.Photos,
+            ct);
         var doc = new BillingClaimEobDoc
         {
             TenantId = _tenant.RequiredTenantId,
@@ -241,6 +264,19 @@ public sealed class BillingClaimsController : ControllerBase
 
         var result = await _claims.SettledClaimsPaymentAsync(_tenant.RequiredTenantId, request.DateFrom, request.DateTo, ct);
         return Ok(result);
+    }
+
+    [HttpGet("duplicate-claims")]
+    public async Task<IActionResult> ListDuplicateClaims(
+        [FromQuery] DateOnly? dateFrom,
+        [FromQuery] DateOnly? dateTo,
+        CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("VIEW", ct))
+            return Forbid();
+
+        var rows = await _claims.ListDuplicateClaimsAsync(_tenant.RequiredTenantId, dateFrom, dateTo, ct);
+        return Ok(rows);
     }
 
     [HttpPost("batch-status")]

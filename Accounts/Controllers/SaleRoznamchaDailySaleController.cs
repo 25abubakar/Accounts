@@ -57,6 +57,14 @@ public sealed class SaleRoznamchaDailySaleController(
     }
 
     // Active inventory picker used by the Daily Sale registration form.
+    [HttpGet("available-lots")]
+    public async Task<IActionResult> AvailableLots(CancellationToken ct = default)
+    {
+        var denied = await Guard("VIEW", ct); if (denied != null) return denied;
+        return Ok(ApiResponse<IReadOnlyList<SaleRoznamchaDailySaleLotRow>>.Ok(
+            await inventory.ListAvailableLotsForDailySaleAsync(ct)));
+    }
+
     [HttpGet("products")]
     public async Task<IActionResult> Products(
         [FromQuery] int? companyId,

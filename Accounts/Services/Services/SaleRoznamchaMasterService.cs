@@ -72,6 +72,10 @@ public sealed class SaleRoznamchaMasterService(
                     ?? throw new KeyNotFoundException("Platform was not found.");
                 if (await db.SaleRoznamchaProductCategories.AnyAsync(x => x.PlatformId == id, ct))
                     throw new InvalidOperationException("Platform cannot be deleted because product categories use it.");
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"DELETE FROM dbo.SaleRoznamchaPlatformProducts WHERE TenantId = {current.TenantId} AND PlatformId = {id}", ct);
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"DELETE FROM dbo.SaleRoznamchaPlatformProductCategories WHERE TenantId = {current.TenantId} AND PlatformId = {id}", ct);
                 db.SaleRoznamchaPlatforms.Remove(row);
                 break;
             }
@@ -81,6 +85,8 @@ public sealed class SaleRoznamchaMasterService(
                     ?? throw new KeyNotFoundException("Product category was not found.");
                 if (await db.SaleRoznamchaProducts.AnyAsync(x => x.ProductCategoryId == id && !x.IsDeleted, ct))
                     throw new InvalidOperationException("Product category cannot be deleted because inventory products use it.");
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"DELETE FROM dbo.SaleRoznamchaPlatformProductCategories WHERE TenantId = {current.TenantId} AND ProductCategoryId = {id}", ct);
                 db.SaleRoznamchaProductCategories.Remove(row);
                 break;
             }
@@ -117,6 +123,66 @@ public sealed class SaleRoznamchaMasterService(
         return row.Id;
     }
 
+    private async Task SyncPlatformCatalogAsync(int platformId, CancellationToken ct)
+    {
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            DELETE mapping
+            FROM dbo.SaleRoznamchaPlatformProducts mapping
+            WHERE mapping.TenantId = {current.TenantId}
+              AND mapping.PlatformId = {platformId}
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM dbo.SaleRoznamchaProducts product
+                  WHERE product.TenantId = mapping.TenantId
+                    AND product.Id = mapping.ProductId
+                    AND product.IsDeleted = 0
+              );
+
+            INSERT INTO dbo.SaleRoznamchaPlatformProducts (TenantId, PlatformId, ProductId)
+            SELECT product.TenantId, {platformId}, product.Id
+            FROM dbo.SaleRoznamchaProducts product
+            WHERE product.TenantId = {current.TenantId}
+              AND product.IsDeleted = 0
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM dbo.SaleRoznamchaPlatformProducts existing
+                  WHERE existing.TenantId = product.TenantId
+                    AND existing.PlatformId = {platformId}
+                    AND existing.ProductId = product.Id
+              );
+
+            INSERT INTO dbo.SaleRoznamchaPlatformProductCategories (TenantId, PlatformId, ProductCategoryId)
+            SELECT category.TenantId, {platformId}, category.Id
+            FROM dbo.SaleRoznamchaProductCategories category
+            WHERE category.TenantId = {current.TenantId}
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM dbo.SaleRoznamchaPlatformProductCategories existing
+                  WHERE existing.TenantId = category.TenantId
+                    AND existing.PlatformId = {platformId}
+                    AND existing.ProductCategoryId = category.Id
+              );
+            """, ct);
+    }
+
+    private async Task SyncCategoryPlatformsAsync(int productCategoryId, CancellationToken ct)
+    {
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            DELETE FROM dbo.SaleRoznamchaPlatformProductCategories
+            WHERE TenantId = {current.TenantId} AND ProductCategoryId = {productCategoryId};
+
+            INSERT INTO dbo.SaleRoznamchaPlatformProductCategories (TenantId, PlatformId, ProductCategoryId)
+            SELECT platform.TenantId, platform.Id, {productCategoryId}
+            FROM dbo.SaleRoznamchaPlatforms platform
+            WHERE platform.TenantId = {current.TenantId};
+            """, ct);
+    }
+
     private async Task<int> SavePlatformAsync(int? id, int companyId, string name, string? requestedCode, bool isActive, CancellationToken ct)
     {
         if (!await db.SaleRoznamchaCompanies.AnyAsync(x => x.Id == companyId && x.IsActive, ct))
@@ -147,6 +213,7 @@ public sealed class SaleRoznamchaMasterService(
         row.Name = name;
         row.IsActive = isActive;
         await db.SaveChangesAsync(ct);
+        await SyncPlatformCatalogAsync(row.Id, ct);
         return row.Id;
     }
 
@@ -180,6 +247,7 @@ public sealed class SaleRoznamchaMasterService(
         row.Name = name;
         row.IsActive = isActive;
         await db.SaveChangesAsync(ct);
+        await SyncCategoryPlatformsAsync(row.Id, ct);
         return row.Id;
     }
 

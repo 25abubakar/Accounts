@@ -1,7 +1,6 @@
 using Accounts.Data;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using System.Reflection;
 
 #nullable disable
 
@@ -13,7 +12,9 @@ public sealed class AlignBillingReceiptRozListSp : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder)
     {
-        ApplySql(migrationBuilder, "Accounts.Sql.StoredProcedures.usp_Billing_ReceiptRoz_List.sql");
+        MigrationStoredProcedures.Deploy(
+            migrationBuilder,
+            "Accounts.Sql.StoredProcedures.usp_Billing_ReceiptRoz_List.sql");
 
         migrationBuilder.Sql("""
             UPDATE s
@@ -27,18 +28,4 @@ public sealed class AlignBillingReceiptRozListSp : Migration
             """);
     }
 
-    private static void ApplySql(MigrationBuilder migrationBuilder, string resourceName)
-    {
-        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
-            ?? throw new InvalidOperationException($"Missing embedded SQL resource: {resourceName}");
-        using var reader = new StreamReader(stream);
-        var sql = reader.ReadToEnd();
-        foreach (var batch in System.Text.RegularExpressions.Regex.Split(
-                     sql, @"^\s*GO\s*$",
-                     System.Text.RegularExpressions.RegexOptions.Multiline |
-                     System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-        {
-            if (!string.IsNullOrWhiteSpace(batch)) migrationBuilder.Sql(batch);
-        }
-    }
 }

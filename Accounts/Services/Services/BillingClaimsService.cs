@@ -1,6 +1,7 @@
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Models;
+using Accounts.Services.Billing;
 using Accounts.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 
@@ -9,6 +10,14 @@ namespace Accounts.Services.Services;
 public sealed class BillingClaimsService : IBillingClaimsService
 {
     private readonly ApplicationDbContext _db;
+
+    /// <summary>Legacy Patients/Create Payment → Correct (Claim/CorrectReprocessClaims) PaymentStatus filter.</summary>
+    private static readonly HashSet<string> CorrectReprocessPaymentStatusNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Processed", "Adjusted", "Appeal", "Call", "Cleared", "Closed",
+        "IMS Updated", "inActive", "NFA", "Non Economical", "Pending",
+        "Re Process", "Re Submit", "Secondary", "Secondary (M)"
+    };
 
     public BillingClaimsService(ApplicationDbContext db)
     {
@@ -437,156 +446,327 @@ public sealed class BillingClaimsService : IBillingClaimsService
     public async Task<BillingBatchActionResultDto> CorrectReprocessClaimsAsync(
         int tenantId, DateOnly? dateFrom, DateOnly? dateTo, CancellationToken ct = default)
     {
-        var specialStatusIds = await _db.Database.SqlQueryRaw<int>(
-            "SELECT StatusId FROM dbo.tblEobStatusNeglectRule WITH (NOLOCK) WHERE IsActive = 1 ORDER BY SortOrder"
-        ).ToListAsync(ct);
-        var specialSet = specialStatusIds.ToHashSet();
-
-        var mixedDefault = await _db.Database.SqlQueryRaw<int?>(
-            "SELECT TOP 1 MixedDefaultStatusId FROM dbo.tblEobStatusNeglectRule WITH (NOLOCK) WHERE IsActive = 1 AND MixedDefaultStatusId IS NOT NULL"
-        ).FirstOrDefaultAsync(ct) ?? 1074;
-
-        var process20Priorities = await _db.Database.SqlQueryRaw<int>(
-            "SELECT StatusId FROM dbo.tblProcessStatus WITH (NOLOCK) WHERE ProcessId = 20 AND S_Value IS NOT NULL ORDER BY S_Value ASC"
-        ).ToListAsync(ct);
-
-        var query = _db.BillingClaims
-            .Where(x => x.TenantId == tenantId);
-
-        if (dateFrom.HasValue || dateTo.HasValue)
+        try
         {
-            var df = dateFrom?.ToDateTime(TimeOnly.MinValue);
-            var dtLimit = dateTo?.ToDateTime(TimeOnly.MaxValue);
-            query = query.Where(x => _db.BillingAppointments.Any(a => 
-                a.AppointmentId == x.AppointmentId && a.TenantId == tenantId &&
-                (!df.HasValue || a.DOS >= df.Value) &&
-                (!dtLimit.HasValue || a.DOS <= dtLimit.Value)));
-        }
+            var rollupCtx = await BillingEobStatusNeglectRollup.LoadAsync(_db, ct);
+            var paymentStatusNames = await _db.Database
+                .SqlQueryRaw<LegacyProcessStatusRow>(
+                    """
+                    SELECT StatusId, StatusName
+                    FROM dbo.vgetProcessStatus WITH (NOLOCK)
+                    WHERE ProcessId = 20 AND StatusId IS NOT NULL
+                    """)
+                .ToDictionaryAsync(x => x.StatusId, x => x.StatusName, ct);
 
-        var candidateClaims = await query.Select(x => new { x.ClaimId, x.AppointmentId, x.EobStatusId }).ToListAsync(ct);
-        if (candidateClaims.Count == 0)
-        {
-            return new BillingBatchActionResultDto { Success = true, AffectedCount = 0, Message = "No claims found for selected range." };
-        }
-
-        var claimIds = candidateClaims.Select(x => x.ClaimId).ToList();
-
-        var amounts = await _db.BillingPaymentRows.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.ClaimId.HasValue && claimIds.Contains(x.ClaimId.Value) && x.EobStatusId.HasValue)
-            .Select(x => new { ClaimId = x.ClaimId!.Value, EobStatusId = x.EobStatusId!.Value })
-            .ToListAsync(ct);
-
-        var amountsByClaim = amounts.GroupBy(x => x.ClaimId).ToDictionary(g => g.Key, g => g.Select(a => a.EobStatusId).ToList());
-
-        var updates = new List<(int ClaimId, int NewStatusId)>();
-
-        foreach (var claim in candidateClaims)
-        {
-            if (!amountsByClaim.TryGetValue(claim.ClaimId, out var eodStatuses) || eodStatuses.Count == 0)
-                continue;
-
-            int targetStatusId;
-            bool hasOnlySpecial = eodStatuses.All(s => specialSet.Contains(s));
-            if (hasOnlySpecial && specialSet.Count > 0)
+            var claimQuery = _db.BillingClaims.AsNoTracking().Where(x => x.TenantId == tenantId);
+            if (dateFrom.HasValue || dateTo.HasValue)
             {
-                var distinct = eodStatuses.Distinct().ToList();
-                targetStatusId = distinct.Count == 1 ? distinct[0] : mixedDefault;
+                var df = dateFrom?.ToDateTime(TimeOnly.MinValue);
+                var dtLimit = dateTo?.ToDateTime(TimeOnly.MaxValue);
+                claimQuery = claimQuery.Where(x => _db.BillingAppointments.Any(a =>
+                    a.AppointmentId == x.AppointmentId && a.TenantId == tenantId &&
+                    (!df.HasValue || a.DOS >= df.Value) &&
+                    (!dtLimit.HasValue || a.DOS <= dtLimit.Value)));
             }
-            else
+
+            var claimsInRange = await claimQuery
+                .Select(x => new { x.ClaimId, x.AppointmentId, x.EobStatusId })
+                .ToListAsync(ct);
+
+            var processedList = claimsInRange.Where(item =>
             {
-                int? matched = null;
-                foreach (var priorityStatus in process20Priorities)
+                if (!item.EobStatusId.HasValue) return false;
+                if (!paymentStatusNames.TryGetValue(item.EobStatusId.Value, out var paymentStatus)) return false;
+                return !string.IsNullOrWhiteSpace(paymentStatus)
+                       && CorrectReprocessPaymentStatusNames.Contains(paymentStatus.Trim());
+            }).ToList();
+
+            if (processedList.Count == 0)
+            {
+                return new BillingBatchActionResultDto
                 {
-                    if (eodStatuses.Contains(priorityStatus))
-                    {
-                        matched = priorityStatus;
-                        break;
-                    }
+                    Success = true,
+                    AffectedCount = 0,
+                    Message = "No processed records found."
+                };
+            }
+
+            var appointmentIds = processedList
+                .Where(x => x.AppointmentId.HasValue)
+                .Select(x => x.AppointmentId!.Value)
+                .Distinct()
+                .ToList();
+
+            var apptCodes = await _db.BillingApptCodes.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.AppointmentId.HasValue && appointmentIds.Contains(x.AppointmentId.Value))
+                .Select(x => new { x.ApptCodeId, x.AppointmentId })
+                .ToListAsync(ct);
+
+            var codesByAppointment = apptCodes
+                .GroupBy(x => x.AppointmentId!.Value)
+                .ToDictionary(g => g.Key, g => g.Select(x => x.ApptCodeId).ToList());
+
+            var apptCodeIds = apptCodes.Select(x => x.ApptCodeId).ToList();
+            var amountRows = await _db.BillingPaymentRows
+                .Where(x => x.TenantId == tenantId && x.ApptCodeId.HasValue && apptCodeIds.Contains(x.ApptCodeId.Value))
+                .Select(x => new { ApptCodeId = x.ApptCodeId!.Value, x.EobStatusId })
+                .ToListAsync(ct);
+
+            var amountsByApptCode = amountRows
+                .Where(x => x.EobStatusId.HasValue)
+                .GroupBy(x => x.ApptCodeId)
+                .ToDictionary(g => g.Key, g => g.Select(x => x.EobStatusId!.Value).ToList());
+
+            var claimIdsToUpdate = processedList.Select(x => x.ClaimId).Distinct().ToList();
+            var claimEntities = await _db.BillingClaims
+                .Where(x => x.TenantId == tenantId && claimIdsToUpdate.Contains(x.ClaimId))
+                .ToDictionaryAsync(x => x.ClaimId, ct);
+
+            var updatedCount = 0;
+            var skippedCount = 0;
+
+            foreach (var item in processedList)
+            {
+                if (!item.AppointmentId.HasValue
+                    || !codesByAppointment.TryGetValue(item.AppointmentId.Value, out var codeIds)
+                    || codeIds.Count == 0)
+                {
+                    skippedCount++;
+                    continue;
                 }
-                targetStatusId = matched ?? eodStatuses.First();
+
+                var eodStatuses = new List<int>();
+                foreach (var codeId in codeIds)
+                {
+                    if (amountsByApptCode.TryGetValue(codeId, out var statuses))
+                        eodStatuses.AddRange(statuses);
+                }
+
+                if (eodStatuses.Count == 0)
+                {
+                    skippedCount++;
+                    continue;
+                }
+
+                if (!claimEntities.TryGetValue(item.ClaimId, out var claimInfo))
+                {
+                    skippedCount++;
+                    continue;
+                }
+
+                if (!BillingEobStatusNeglectRollup.TryResolveClaimEobStatus(eodStatuses, rollupCtx, out var targetStatusId))
+                {
+                    skippedCount++;
+                    continue;
+                }
+
+                claimInfo.EobStatusId = targetStatusId;
+                updatedCount++;
             }
 
-            if (claim.EobStatusId != targetStatusId)
+            if (updatedCount > 0)
+                await _db.SaveChangesAsync(ct);
+
+            return new BillingBatchActionResultDto
             {
-                updates.Add((claim.ClaimId, targetStatusId));
-            }
+                Success = true,
+                AffectedCount = updatedCount,
+                Message = $"Total processed records: {processedList.Count}, Updated: {updatedCount}, Skipped: {skippedCount}"
+            };
         }
-
-        if (updates.Count > 0)
+        catch (Exception ex)
         {
-            foreach (var chunk in updates.Chunk(500))
+            return new BillingBatchActionResultDto
             {
-                var ids = string.Join(",", chunk.Select(u => $"({u.ClaimId}, {u.NewStatusId})"));
-                var sql = $@"
-UPDATE c
-SET c.EobStatusId = v.NewStatusId
-FROM dbo.tblInsPTClaims c
-JOIN (VALUES {ids}) AS v(ClaimId, NewStatusId) ON c.ClaimId = v.ClaimId
-WHERE c.TenantId = {tenantId};";
-                await _db.Database.ExecuteSqlRawAsync(sql, ct);
-            }
+                Success = false,
+                AffectedCount = 0,
+                Message = $"Error: {ex.Message}"
+            };
         }
-
-        return new BillingBatchActionResultDto
-        {
-            Success = true,
-            AffectedCount = updates.Count,
-            Message = $"Correction completed successfully. Updated {updates.Count} claim(s)."
-        };
     }
 
     public async Task<BillingBatchActionResultDto> SettledClaimsPaymentAsync(
         int tenantId, DateOnly? dateFrom, DateOnly? dateTo, CancellationToken ct = default)
     {
-        var fromDate = dateFrom?.ToString("yyyy-MM-dd");
-        var toDate = dateTo?.ToString("yyyy-MM-dd");
-
-        var sqlAmounts = $@"
-UPDATE cmd
-SET cmd.EobStatusId = 20
-FROM dbo.tblClaimCodeAmountDetails cmd
-JOIN dbo.RoznamchaEntries r
-  ON (r.EobCheckNo = LTRIM(RTRIM(cmd.EobCheckNo)) OR r.InstrumentNo = LTRIM(RTRIM(cmd.EobCheckNo)))
-JOIN dbo.tblInsPTClaims c ON c.ClaimId = cmd.ClaimId
-LEFT JOIN dbo.tblAppointment a ON a.AppointmentId = c.AppointmentId
-WHERE cmd.TenantId = {tenantId}
-  AND cmd.EobCheckNo IS NOT NULL
-  AND cmd.PaidAmount > 0
-  AND (cmd.EobStatusId IS NULL OR cmd.EobStatusId <> 20)
-  AND r.TenantId = {tenantId}
-  AND r.IsDeleted = 0
-  AND r.EnterStatusId = 20
-  AND r.IsSettled = 1
-  {(fromDate != null ? $"AND (a.DOS >= '{fromDate}')" : "")}
-  {(toDate != null ? $"AND (a.DOS <= '{toDate}')" : "")};";
-
-        var affectedAmounts = await _db.Database.ExecuteSqlRawAsync(sqlAmounts, ct);
-
-        var sqlClaims = $@"
-UPDATE c
-SET c.EobStatusId = 20
-FROM dbo.tblInsPTClaims c
-LEFT JOIN dbo.tblAppointment a ON a.AppointmentId = c.AppointmentId
-WHERE c.TenantId = {tenantId}
-  {(fromDate != null ? $"AND (a.DOS >= '{fromDate}')" : "")}
-  {(toDate != null ? $"AND (a.DOS <= '{toDate}')" : "")}
-  AND EXISTS (
-      SELECT 1 FROM dbo.tblClaimCodeAmountDetails cmd
-      WHERE cmd.ClaimId = c.ClaimId AND cmd.EobStatusId = 20
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM dbo.tblClaimCodeAmountDetails cmd
-      WHERE cmd.ClaimId = c.ClaimId AND cmd.PaidAmount > 0 AND (cmd.EobStatusId IS NULL OR cmd.EobStatusId <> 20)
-  );";
-
-        var affectedClaims = await _db.Database.ExecuteSqlRawAsync(sqlClaims, ct);
-
-        return new BillingBatchActionResultDto
+        try
         {
-            Success = true,
-            AffectedCount = affectedAmounts,
-            Message = $"Settled payment processed successfully. {affectedAmounts} remittance record(s) and {affectedClaims} claim(s) marked as Settled."
-        };
+            var gridRows = await ListClaimsAsync(tenantId, dateFrom, dateTo, "payment", null, null, ct);
+            var data = gridRows
+                .Where(x => !string.IsNullOrWhiteSpace(x.EobCheckNumber))
+                .ToList();
+
+            if (data.Count == 0)
+            {
+                return new BillingBatchActionResultDto { Success = true, AffectedCount = 0, Message = string.Empty };
+            }
+
+            var settledRozKeys = await _db.RoznamchaEntries.AsNoTracking()
+                .Where(r => r.TenantId == tenantId && !r.IsDeleted && r.EnterStatusId == 20 && r.IsSettled)
+                .Select(r => new { r.EobCheckNo, r.InstrumentNo })
+                .ToListAsync(ct);
+
+            var settledChecks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var row in settledRozKeys)
+            {
+                if (!string.IsNullOrWhiteSpace(row.EobCheckNo))
+                    settledChecks.Add(row.EobCheckNo.Trim());
+                if (!string.IsNullOrWhiteSpace(row.InstrumentNo))
+                    settledChecks.Add(row.InstrumentNo.Trim());
+            }
+
+            static bool IsSettledCheck(HashSet<string> keys, string? checkNo)
+            {
+                if (string.IsNullOrWhiteSpace(checkNo)) return false;
+                return keys.Contains(checkNo.Trim());
+            }
+
+            var appointmentIds = data
+                .Select(x => int.TryParse(x.AppointmentId, out var apptId) ? apptId : (int?)null)
+                .Where(x => x.HasValue)
+                .Select(x => x!.Value)
+                .Distinct()
+                .ToList();
+
+            var apptCodes = await _db.BillingApptCodes
+                .Where(x => x.TenantId == tenantId && x.AppointmentId.HasValue && appointmentIds.Contains(x.AppointmentId.Value))
+                .ToListAsync(ct);
+
+            var apptCodeIds = apptCodes.Select(x => x.ApptCodeId).ToList();
+            var amountDetails = await _db.BillingPaymentRows
+                .Where(x => x.TenantId == tenantId && x.ApptCodeId.HasValue && apptCodeIds.Contains(x.ApptCodeId.Value))
+                .ToListAsync(ct);
+
+            var amountsByApptCode = amountDetails
+                .GroupBy(x => x.ApptCodeId!.Value)
+                .ToDictionary(g => g.Key, g => g.ToList());
+
+            var lineUpdates = 0;
+            foreach (var code in apptCodes)
+            {
+                if (!amountsByApptCode.TryGetValue(code.ApptCodeId, out var rows))
+                    continue;
+
+                foreach (var amount in rows)
+                {
+                    if (amount.EobStatusId == 20)
+                        continue;
+                    if (amount.EobStatusId == 1080)
+                        continue;
+                    if (string.IsNullOrWhiteSpace(amount.EobCheckNo) || (amount.PaidAmount ?? 0) <= 0)
+                        continue;
+                    if (!IsSettledCheck(settledChecks, amount.EobCheckNo))
+                        continue;
+
+                    amount.EobStatusId = 20;
+                    lineUpdates++;
+                }
+            }
+
+            var claimIds = data.Select(x => x.Id).Distinct().ToList();
+            var claims = await _db.BillingClaims
+                .Where(x => x.TenantId == tenantId && claimIds.Contains(x.ClaimId))
+                .ToListAsync(ct);
+
+            var claimUpdates = 0;
+            foreach (var claimData in claims)
+            {
+                if (!IsSettledCheck(settledChecks, claimData.EobCheckNo))
+                    continue;
+                claimData.EobStatusId = 20;
+                claimUpdates++;
+            }
+
+            if (lineUpdates > 0 || claimUpdates > 0)
+                await _db.SaveChangesAsync(ct);
+
+            return new BillingBatchActionResultDto
+            {
+                Success = true,
+                AffectedCount = lineUpdates + claimUpdates,
+                Message = "Succesfully..........!"
+            };
+        }
+        catch (Exception ex)
+        {
+            return new BillingBatchActionResultDto
+            {
+                Success = false,
+                AffectedCount = 0,
+                Message = $"Error: {ex.Message}"
+            };
+        }
+    }
+
+    public async Task<IReadOnlyList<BillingDuplicateClaimRowDto>> ListDuplicateClaimsAsync(
+        int tenantId,
+        DateOnly? dateFrom,
+        DateOnly? dateTo,
+        CancellationToken ct = default)
+    {
+        var list = await ListClaimsAsync(tenantId, dateFrom, dateTo, "payment", null, null, ct);
+        var candidates = list
+            .Where(x => !string.IsNullOrWhiteSpace(x.PatientNumber)
+                        && !string.IsNullOrWhiteSpace(x.DateOfService)
+                        && !string.IsNullOrWhiteSpace(x.CptIcd))
+            .ToList();
+
+        static DateTime? ParseDos(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            return DateTime.TryParse(value, out var dt) ? dt.Date : null;
+        }
+
+        var groupNo = 0;
+        var duplicateRows = new List<BillingDuplicateClaimRowDto>();
+
+        foreach (var group in candidates
+                     .Select(x => new { Row = x, Dos = ParseDos(x.DateOfService) })
+                     .Where(x => x.Dos.HasValue)
+                     .GroupBy(x => new
+                     {
+                         PatientNo = x.Row.PatientNumber!.Trim(),
+                         Dos = x.Dos!.Value,
+                         Cpt = x.Row.CptIcd!.Trim()
+                     })
+                     .Where(g => g.Count() > 1)
+                     .OrderBy(g => g.Key.PatientNo)
+                     .ThenBy(g => g.Key.Dos)
+                     .ThenBy(g => g.Key.Cpt))
+        {
+            groupNo++;
+            var ordered = group.Select(x => x.Row).OrderBy(x => x.Id).ToList();
+            for (var index = 0; index < ordered.Count; index++)
+            {
+                var x = ordered[index];
+                duplicateRows.Add(new BillingDuplicateClaimRowDto
+                {
+                    Id = x.Id,
+                    PatientNumber = x.PatientNumber,
+                    PatientName = x.PatientName,
+                    PatientType = x.PatientType,
+                    DateOfService = x.DateOfService,
+                    Office = x.Office,
+                    PolicyNumber = x.PolicyNumber,
+                    CptIcd = x.CptIcd,
+                    GroupCodes = x.GroupCodes,
+                    ClaimAmount = x.ClaimAmount,
+                    InsuranceAmount = x.InsuranceAmount,
+                    PaidAmount = x.PaidAmount,
+                    Status = x.Status,
+                    EobStatus = x.EobStatus,
+                    EobCheckNumber = x.EobCheckNumber,
+                    DuplicateGroupNo = groupNo,
+                    DuplicateCount = ordered.Count,
+                    DuplicateRowType = index == 0 ? "Main Entry" : "Duplicate Entry"
+                });
+            }
+        }
+
+        return duplicateRows
+            .OrderBy(x => x.DuplicateGroupNo)
+            .ThenBy(x => x.DuplicateRowType == "Main Entry" ? 0 : 1)
+            .ThenBy(x => x.Id)
+            .ToList();
     }
 
     public async Task<BillingBatchActionResultDto> BatchUpdateStatusAsync(
@@ -715,6 +895,12 @@ WHERE c.TenantId = {tenantId}
             AffectedCount = claims.Count,
             Message = $"Updated AR state for {claims.Count} claim(s)."
         };
+    }
+
+    private sealed class LegacyProcessStatusRow
+    {
+        public int StatusId { get; set; }
+        public string StatusName { get; set; } = string.Empty;
     }
 }
 

@@ -235,7 +235,7 @@ public sealed class BillingReceiptRozController : ControllerBase
         string? storedFileName = null;
         if (file is { Length: > 0 })
         {
-            var stored = await _files.SaveAccountsFileAsync(tenantId, file, ct);
+            var stored = await _files.SaveAccountsFileAsync(tenantId, file, AccountsLegacyWwwrootFolder.Photos, ct);
             storedFileName = stored.FileName;
         }
 
@@ -440,7 +440,11 @@ public sealed class BillingReceiptRozController : ControllerBase
         if (request.File == null || request.File.Length == 0)
             return BadRequest(new { message = "A valid file is required." });
 
-        var stored = await _files.SaveAccountsFileAsync(_tenant.RequiredTenantId, request.File, ct);
+        var stored = await _files.SaveAccountsFileAsync(
+            _tenant.RequiredTenantId,
+            request.File,
+            AccountsLegacyWwwrootFolder.Photos,
+            ct);
         var doc = new AccountsEntryDocument
         {
             TenantId = _tenant.RequiredTenantId,

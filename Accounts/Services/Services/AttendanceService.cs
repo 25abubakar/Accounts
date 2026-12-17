@@ -21,7 +21,8 @@ public sealed partial class AttendanceService : IAttendanceService
         decimal? AccountsPerHour,
         decimal? PostingPerHour,
         decimal? CurrentPay,
-        decimal? BasicSalary);
+        decimal? BasicSalary,
+        string? WorkingDays);
     private const string TimingHolidayTypeLookupCode = "TIMING_HOLIDAY_TYPE";
     private const string AttendanceStatusProcessName = "Attendance";
     private const string AttendanceDisplayStatusProcessName = "Attendance Display Status";
@@ -982,7 +983,8 @@ public sealed partial class AttendanceService : IAttendanceService
                         row.AccountsPerHour,
                         row.PostingPerHour,
                         row.CurrentPay,
-                        row.BasicSalary),
+                        row.BasicSalary,
+                        row.WorkingDays),
                 })
                 .ToDictionaryAsync(row => row.PersonId, row => row.Source, cancellationToken);
             var reportRowsByDay = periodRows.ToDictionary(row => (row.PersonId, row.Date));
@@ -1067,51 +1069,20 @@ public sealed partial class AttendanceService : IAttendanceService
         }
     }
 
-    /// <summary>
-    /// Legacy LT daily attendance (StaffDailyDayAttendanceGrid / embedded deduction SP):
-    /// PD = Accounts/Posting per-day, else salary ÷ 26, else monthly rate;
-    /// PH = Accounts/Posting per-hour, else PD ÷ that row's WHrs (required minutes).
-    /// </summary>
     private static (decimal PerDay, decimal PerHour) ResolveLegacyDailyRates(
         DailyAttendanceRowDto row,
         AttendanceDeductionReportRow monthlyRate,
-        AttendanceHrRateSource? hr)
-    {
-        const int legacySalaryDivisorDays = 26;
-
-        decimal profileDay = 0m;
-        decimal profileHour = 0m;
-        decimal salary = 0m;
-        if (hr is not null)
-        {
-            profileDay = CoalescePositive(hr.AccountsPerDay, hr.PostingPerDay);
-            profileHour = CoalescePositive(hr.AccountsPerHour, hr.PostingPerHour);
-            salary = CoalescePositive(hr.CurrentPay, hr.BasicSalary);
-        }
-
-        var perDay = profileDay;
-        if (perDay <= 0 && salary > 0)
-            perDay = decimal.Round(salary / legacySalaryDivisorDays, 2, MidpointRounding.AwayFromZero);
-        if (perDay <= 0)
-            perDay = monthlyRate.PerDay;
-
-        decimal perHour;
-        if (profileHour > 0)
-            perHour = profileHour;
-        else if (perDay > 0 && row.RequiredMinutes > 0)
-            perHour = decimal.Round(perDay / (row.RequiredMinutes / 60m), 2, MidpointRounding.AwayFromZero);
-        else
-            perHour = monthlyRate.PerHour;
-
-        return (Math.Max(0m, perDay), Math.Max(0m, perHour));
-    }
-
-    private static decimal CoalescePositive(decimal? primary, decimal? secondary)
-    {
-        if (primary is > 0) return primary.Value;
-        if (secondary is > 0) return secondary.Value;
-        return 0m;
-    }
+        AttendanceHrRateSource? hr) =>
+        AttendanceLegacyPayRates.ResolveDailyRates(
+            row,
+            monthlyRate,
+            hr?.AccountsPerDay,
+            hr?.PostingPerDay,
+            hr?.AccountsPerHour,
+            hr?.PostingPerHour,
+            hr?.CurrentPay,
+            hr?.BasicSalary,
+            hr?.WorkingDays);
 
 
     private async Task EnsureAttendancePayDetailsPreparedAsync(
