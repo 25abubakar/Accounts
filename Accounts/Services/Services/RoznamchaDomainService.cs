@@ -552,7 +552,21 @@ public sealed class RoznamchaService(
         }
 
         if (matched > 0)
+        {
             await db.SaveChangesAsync(ct);
+            var affectedBankIds = await db.BankStatements
+                .Where(bank => bank.MatchedRoznamchaEntryId != null && settledEntryIds.Contains(bank.MatchedRoznamchaEntryId.Value))
+                .Select(bank => bank.Id)
+                .ToListAsync(ct);
+            foreach (var bankId in affectedBankIds.Distinct())
+            {
+                var bankRow = await db.BankStatements.FirstOrDefaultAsync(x => x.Id == bankId, ct);
+                if (bankRow != null)
+                    await MirrorBankStatementFromRoznamchaAsync(bankRow, ct);
+            }
+            if (affectedBankIds.Count > 0)
+                await db.SaveChangesAsync(ct);
+        }
 
         var unmatched = entries.Count - matched;
         var summary = matched > 0
@@ -619,23 +633,6 @@ public sealed class RoznamchaService(
                     bankRows = fallback;
             }
 
-            foreach (var bankRow in bankRows)
-            {
-                bankRow.IsSettled = false;
-                bankRow.IsMatched = false;
-                bankRow.IsManual = false;
-                bankRow.MatchedRoznamchaEntryId = null;
-                var rozRef = entry.Ref?.Trim();
-                if (!string.IsNullOrWhiteSpace(rozRef)
-                    && string.Equals(bankRow.Remarks?.Trim(), rozRef, StringComparison.OrdinalIgnoreCase))
-                    bankRow.Remarks = null;
-                if (!string.IsNullOrWhiteSpace(rozRef)
-                    && string.Equals(bankRow.AccountNumber?.Trim(), rozRef, StringComparison.OrdinalIgnoreCase))
-                    bankRow.AccountNumber = null;
-                bankRow.UpdatedByUserId = current.UserId;
-                bankRow.UpdatedOnUtc = DateTime.UtcNow;
-            }
-
             entry.BankLtRef = null;
             entry.IsSettled = false;
             entry.IsApproved = true;
@@ -654,6 +651,9 @@ public sealed class RoznamchaService(
                 ProcessedByUserId = current.UserId,
                 ProcessedOnUtc = DateTime.UtcNow
             });
+
+            foreach (var bankRow in bankRows)
+                await MirrorBankStatementFromRoznamchaAsync(bankRow, ct);
         }
 
         await db.SaveChangesAsync(ct);
@@ -791,6 +791,20 @@ public sealed class RoznamchaService(
 
         var baseQuery = db.BankStatements.Where(x =>
             x.ChartAccountId == chartAccountId && !x.IsSettled);
+
+        if (!string.IsNullOrWhiteSpace(entry.BankLtRef))
+        {
+            var bankLtRef = entry.BankLtRef.Trim();
+            var byLtRef = await baseQuery
+                .Where(x => x.ReferenceNumber == bankLtRef
+                    || x.BankRef == bankLtRef
+                    || x.TransactionReferenceNumber == bankLtRef)
+                .OrderBy(x => x.Id)
+                .ToListAsync(ct);
+            var ltRefMatch = PickAmountMatch(byLtRef, rozBatch, useReceiptCredit);
+            if (ltRefMatch != null)
+                return ltRefMatch;
+        }
 
         // Instrument is optional. When present and it matches amount on a bank
         // line, use it; otherwise always fall through to amount + date matching.
@@ -2213,11 +2227,72 @@ public sealed class RoznamchaService(
 
     private async Task<bool> HasActiveSettlementAsync(RoznamchaEntry entry, CancellationToken ct)
     {
-        if (entry.IsSettled || !string.IsNullOrWhiteSpace(entry.BankLtRef))
+        if (entry.IsSettled)
             return true;
 
         return await db.BankStatements.AsNoTracking()
             .AnyAsync(x => x.MatchedRoznamchaEntryId == entry.Id && x.IsSettled, ct);
+    }
+
+    /// <summary>
+    /// Payment/Receipt Roz is authoritative. Bank statement settle flags follow whether any
+    /// linked journal row on that account is settled (FK, BankLtRef, or amount match).
+    /// </summary>
+    private async Task MirrorBankStatementFromRoznamchaAsync(BankStatement bank, CancellationToken ct)
+    {
+        if (!bank.ChartAccountId.HasValue)
+            return;
+
+        var accountId = bank.ChartAccountId.Value;
+        var isCredit = bank.Credit.GetValueOrDefault() > 0;
+        var isDebit = bank.Debit.GetValueOrDefault() > 0;
+        if (isCredit == isDebit)
+            return;
+
+        var refNo = NormalizeBankReference(bank.ReferenceNumber)
+            ?? NormalizeBankReference(bank.BankRef)
+            ?? NormalizeBankReference(bank.TransactionReferenceNumber);
+
+        var rozSide = db.RoznamchaEntries.AsNoTracking()
+            .Where(entry => entry.TenantId == bank.TenantId
+                && !entry.IsDeleted
+                && entry.IsShow);
+
+        rozSide = isCredit
+            ? rozSide.Where(entry => entry.RoznamchaTypeId == 2 && entry.ToAccountId == accountId)
+            : rozSide.Where(entry => entry.RoznamchaTypeId == 1 && entry.FromAccountId == accountId);
+
+        var settledLinked = await rozSide.Where(entry => entry.IsSettled && (
+                bank.MatchedRoznamchaEntryId == entry.Id
+                || (refNo != null && entry.BankLtRef != null && entry.BankLtRef.Trim() == refNo
+                    && RozAmountMatchesBankLine(entry, bank, isCredit))))
+            .Select(entry => entry.Id)
+            .ToListAsync(ct);
+
+        var shouldSettle = settledLinked.Count > 0;
+        bank.IsSettled = shouldSettle;
+        bank.IsMatched = shouldSettle;
+        if (!shouldSettle)
+        {
+            bank.MatchedRoznamchaEntryId = null;
+        }
+        else if (!bank.MatchedRoznamchaEntryId.HasValue)
+        {
+            bank.MatchedRoznamchaEntryId = settledLinked.OrderBy(id => id).First();
+        }
+
+        bank.UpdatedByUserId = current.UserId;
+        bank.UpdatedOnUtc = DateTime.UtcNow;
+    }
+
+    private static string? NormalizeBankReference(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private static bool RozAmountMatchesBankLine(RoznamchaEntry entry, BankStatement bank, bool isCredit)
+    {
+        var rozAmount = Math.Abs(entry.Amount);
+        var lineAmount = isCredit ? bank.Credit.GetValueOrDefault() : bank.Debit.GetValueOrDefault();
+        return Math.Abs(rozAmount - lineAmount) < 0.005m;
     }
 
     public async Task UpdateRozGridInlineAsync(long id, UpdateRozGridInlineRequest request, CancellationToken ct = default)
