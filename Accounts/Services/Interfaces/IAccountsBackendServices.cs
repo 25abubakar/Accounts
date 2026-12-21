@@ -85,6 +85,7 @@ public interface IRoznamchaService
     Task<RoznamchaEntryDto> CreateAsync(int entryTypeId, SaveRoznamchaEntryRequest request, CancellationToken ct = default);
     Task<RoznamchaEntryDto> UpdateAsync(long id, int entryTypeId, SaveRoznamchaEntryRequest request, CancellationToken ct = default);
     Task SoftDeleteAsync(long id, string? remarks = null, CancellationToken ct = default);
+    Task RestoreSoftDeletedAsync(long id, CancellationToken ct = default);
     Task<RoznamchaEntryDto> UpdateStatusAsync(long id, UpdateRoznamchaStatusRequest request, CancellationToken ct = default);
     Task<RoznamchaEntryDto> ApproveAsync(long id, CancellationToken ct = default, string? remarks = null);
     Task<bool> HasActiveSettlementAsync(long roznamchaEntryId, CancellationToken ct = default);
@@ -105,6 +106,7 @@ public interface IRoznamchaService
     Task<IReadOnlyList<EntryAttachmentDto>> ListAttachmentsAsync(long id, CancellationToken ct = default);
     Task DeleteAttachmentAsync(long attachmentId, CancellationToken ct = default);
     Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentAsync(long attachmentId, CancellationToken ct = default);
+    Task<long?> ResolveRoznamchaEntryIdForAttachmentAsync(long attachmentId, CancellationToken ct = default);
     Task<IReadOnlyList<RoznamchaProcessLogDto>> ListProcessLogsAsync(long id, CancellationToken ct = default);
     Task<IReadOnlyList<LibraryDocumentLinkDto>> ListLibraryDocumentsAsync(long id, CancellationToken ct = default);
     Task<IReadOnlyList<LibraryDocumentLinkDto>> LinkLibraryDocumentsAsync(long id, IReadOnlyCollection<long> documentIds, CancellationToken ct = default);

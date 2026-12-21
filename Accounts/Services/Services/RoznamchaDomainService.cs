@@ -1,6 +1,7 @@
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Models;
+using Accounts.Services;
 using Accounts.Services.Interfaces;
 using ExcelDataReader;
 using Microsoft.AspNetCore.Http;
@@ -209,6 +210,66 @@ public sealed class RoznamchaService(
         }, ct);
     }
 
+    public async Task RestoreSoftDeletedAsync(long id, CancellationToken ct = default)
+    {
+        var row = await db.RoznamchaEntries.FirstOrDefaultAsync(
+                x => x.Id == id && x.TenantId == current.TenantId, ct)
+            ?? throw new KeyNotFoundException("Transaction was not found.");
+        if (!row.IsDeleted)
+            throw new InvalidOperationException("This transaction is not deleted.");
+
+        var entries = new List<RoznamchaEntry> { row };
+        if (row.InternalTransferGroupId.HasValue)
+        {
+            var linked = await db.RoznamchaEntries
+                .Where(x => x.TenantId == row.TenantId
+                    && x.InternalTransferGroupId == row.InternalTransferGroupId
+                    && x.Id != row.Id)
+                .ToListAsync(ct);
+            foreach (var linkedEntry in linked.Where(x => x.IsDeleted))
+                entries.Add(linkedEntry);
+        }
+
+        await ExecuteInTransactionAsync(async () =>
+        {
+            foreach (var entry in entries.DistinctBy(x => x.Id))
+            {
+                entry.IsDeleted = false;
+                entry.IsShow = true;
+                var restoredStatus = await ResolveStatusBeforeSoftDeleteAsync(
+                    entry.Id, entry.RoznamchaTypeId ?? 0, ct);
+                if (restoredStatus.HasValue)
+                    entry.EnterStatusId = restoredStatus.Value;
+                entry.UpdatedByUserId = current.UserId;
+                entry.UpdatedOnUtc = DateTime.UtcNow;
+                await AddProcessLogAsync(entry.Id, "Restored", null, ct, restoredStatus);
+            }
+            await db.SaveChangesAsync(ct);
+        }, ct);
+    }
+
+    private async Task<int?> ResolveStatusBeforeSoftDeleteAsync(long entryId, int roznamchaTypeId, CancellationToken ct)
+    {
+        var deletedOn = await db.RoznamchaEntryProcessLogs.AsNoTracking()
+            .Where(log => log.RoznamchaEntryId == entryId && log.Action == "SoftDeleted")
+            .MaxAsync(log => (DateTime?)log.ProcessedOnUtc, ct);
+
+        var priorStatusId = await db.RoznamchaEntryProcessLogs.AsNoTracking()
+            .Where(log => log.RoznamchaEntryId == entryId
+                && log.StatusId.HasValue
+                && log.Action != "SoftDeleted"
+                && (!deletedOn.HasValue || log.ProcessedOnUtc < deletedOn.Value))
+            .OrderByDescending(log => log.ProcessedOnUtc)
+            .Select(log => log.StatusId)
+            .FirstOrDefaultAsync(ct);
+
+        if (priorStatusId.HasValue)
+            return priorStatusId;
+
+        var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, roznamchaTypeId, ct);
+        return await RoznamchaStatusCatalog.FindStatusIdAsync(db, processName, "Entered", ct);
+    }
+
     public async Task<RoznamchaEntryDto> UpdateStatusAsync(long id, UpdateRoznamchaStatusRequest request, CancellationToken ct = default)
     {
         var row = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted, ct)
@@ -267,6 +328,9 @@ public sealed class RoznamchaService(
             .Select(status => (int?)status.Id)
             .FirstOrDefaultAsync(ct)
             ?? throw new InvalidOperationException("Approved status is not configured for this process.");
+
+        if (row.IsApproved && row.EnterStatusId == approvedStatusId)
+            return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Approved transaction could not be reloaded.");
 
         // Old LTAccount updates the current row and its process log to the same status.
         // Keep these values in one SaveChanges call so the log can never say Approved while
@@ -896,10 +960,13 @@ public sealed class RoznamchaService(
             DocumentReference = x.DocumentReference, Remarks = x.Remarks
         }).ToList();
 
+        var coveredPaths = documentRows.Select(d => d.StoredPath).ToList();
+        await AppendLegacyDocumentProcessAttachmentsAsync(entry.Id, entry.Ref, entry.CreatedOnUtc, coveredPaths, rows, ct);
+
         var legacyPath = FirstUncoveredLegacyStoragePath(
             entry.Attachment,
             entry.ImagePath,
-            documentRows.Select(d => d.StoredPath).ToList());
+            coveredPaths);
         if (legacyPath != null)
         {
             rows.Insert(0, new EntryAttachmentDto
@@ -918,6 +985,65 @@ public sealed class RoznamchaService(
         return rows;
     }
 
+    private async Task AppendLegacyDocumentProcessAttachmentsAsync(
+        long entryId,
+        string? entryRef,
+        DateTime createdOnUtc,
+        List<string?> coveredPaths,
+        List<EntryAttachmentDto> rows,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(entryRef))
+            return;
+
+        var trimmedRef = entryRef.Trim();
+        var tenantId = current.TenantId;
+        var processRows = await db.BillingDocumentProcesses.IgnoreQueryFilters().AsNoTracking()
+            .Where(row => row.EntryRef == trimmedRef &&
+                (tenantId <= 0 || row.TenantId == null || row.TenantId == tenantId))
+            .OrderByDescending(row => row.Id)
+            .Select(row => new
+            {
+                row.Id,
+                row.D_Ref,
+                row.Attachment,
+                row.AttachmentPath,
+                row.Remarks,
+                row.CreatedDate
+            })
+            .ToListAsync(ct);
+
+        foreach (var process in processRows)
+        {
+            var storedPath = ResolveDocumentProcessStoragePath(process.AttachmentPath, process.Attachment);
+            if (string.IsNullOrWhiteSpace(storedPath))
+                continue;
+            if (coveredPaths.Any(path => StoragePathsEquivalent(path, storedPath)))
+                continue;
+
+            coveredPaths.Add(storedPath);
+            var fileName = Path.GetFileName(NormalizeStoragePath(storedPath)) ?? storedPath;
+            rows.Add(new EntryAttachmentDto
+            {
+                Id = RoznamchaLegacyAttachmentIds.EncodeDocumentProcess(process.Id),
+                EntryId = entryId,
+                FileName = fileName,
+                ContentType = GetAttachmentMimeType(fileName),
+                FileSizeBytes = 0,
+                UploadedOnUtc = process.CreatedDate ?? createdOnUtc,
+                DocumentReference = string.IsNullOrWhiteSpace(process.D_Ref) ? trimmedRef : process.D_Ref,
+                Remarks = string.IsNullOrWhiteSpace(process.Remarks) ? "Legacy document" : process.Remarks
+            });
+        }
+    }
+
+    private static string? ResolveDocumentProcessStoragePath(string? attachmentPath, string? attachment) =>
+        !string.IsNullOrWhiteSpace(attachmentPath)
+            ? attachmentPath.Trim()
+            : !string.IsNullOrWhiteSpace(attachment)
+                ? attachment.Trim()
+                : null;
+
     public async Task DeleteAttachmentAsync(long attachmentId, CancellationToken ct = default)
     {
         if (attachmentId < 0) return;
@@ -931,7 +1057,11 @@ public sealed class RoznamchaService(
     public async Task<(Stream Stream, string ContentType, string FileName)?> OpenAttachmentAsync(long attachmentId, CancellationToken ct = default)
     {
         if (attachmentId < 0)
+        {
+            if (RoznamchaLegacyAttachmentIds.TryDecodeDocumentProcess(attachmentId, out var documentProcessId))
+                return await OpenDocumentProcessAttachmentAsync(documentProcessId, ct);
             return await OpenLegacyEntryFileForEntryIdAsync(-attachmentId, requireTenantMatch: false, ct);
+        }
 
         var row = await db.AccountsEntryDocuments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == attachmentId, ct);
         if (row != null)
@@ -950,6 +1080,68 @@ public sealed class RoznamchaService(
         }
 
         return null;
+    }
+
+    private async Task<(Stream Stream, string ContentType, string FileName)?> OpenDocumentProcessAttachmentAsync(
+        int documentProcessId, CancellationToken ct)
+    {
+        var tenantId = current.TenantId;
+        var row = await db.BillingDocumentProcesses.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.Id == documentProcessId &&
+                (tenantId <= 0 || x.TenantId == null || x.TenantId == tenantId))
+            .Select(x => new { x.AttachmentPath, x.Attachment, x.CreatedDate, x.EntryRef })
+            .FirstOrDefaultAsync(ct);
+        if (row == null)
+            return null;
+
+        var storedPath = ResolveDocumentProcessStoragePath(row.AttachmentPath, row.Attachment);
+        if (string.IsNullOrWhiteSpace(storedPath))
+            return null;
+
+        var opened = await TryOpenStoredPathAsync(storedPath, row.CreatedDate, ct);
+        if (opened == null)
+            return null;
+
+        var fileName = Path.GetFileName(NormalizeStoragePath(storedPath)) ?? storedPath;
+        return (opened.Value.Stream, opened.Value.ContentType, fileName);
+    }
+
+    public async Task<long?> ResolveRoznamchaEntryIdForAttachmentAsync(long attachmentId, CancellationToken ct = default)
+    {
+        if (attachmentId > 0)
+        {
+            return await db.AccountsEntryDocuments.AsNoTracking()
+                .Where(x => x.Id == attachmentId && x.RoznamchaEntryId != null)
+                .Select(x => x.RoznamchaEntryId)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        if (RoznamchaLegacyAttachmentIds.TryDecodeDocumentProcess(attachmentId, out var documentProcessId))
+        {
+            var tenantId = current.TenantId;
+            var entryRef = await db.BillingDocumentProcesses.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.Id == documentProcessId &&
+                    (tenantId <= 0 || x.TenantId == null || x.TenantId == tenantId))
+                .Select(x => x.EntryRef)
+                .FirstOrDefaultAsync(ct);
+            if (string.IsNullOrWhiteSpace(entryRef))
+                return null;
+
+            return await db.RoznamchaEntries.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.Ref == entryRef.Trim() &&
+                    (tenantId <= 0 || x.TenantId == tenantId))
+                .OrderByDescending(x => x.Id)
+                .Select(x => (long?)x.Id)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        var legacyEntryId = -attachmentId;
+        if (legacyEntryId <= 0)
+            return null;
+
+        var exists = await db.RoznamchaEntries.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(x => x.Id == legacyEntryId, ct);
+        return exists ? legacyEntryId : null;
     }
 
     private static bool StoragePathsEquivalent(string? left, string? right) =>
@@ -1339,10 +1531,11 @@ public sealed class RoznamchaService(
         target.InternalTransferGroupId = source.InternalTransferGroupId;
         target.RoznamchaTypeId = typeId;
         target.OldRef = source.OldRef;
-        target.FromAccountId = source.ToAccountId;
-        target.ToAccountId = source.FromAccountId;
-        target.CategoryId = await db.AccountsChartAccounts.AsNoTracking()
-            .Where(x => x.Id == source.ToAccountId).Select(x => x.CategoryId).SingleAsync(ct);
+        // Keep the same from/to as the source voucher so Receipt ROZ grid and bank
+        // settlement match the Payment ROZ entry (sign differs; accounts do not).
+        target.FromAccountId = source.FromAccountId;
+        target.ToAccountId = source.ToAccountId;
+        target.CategoryId = source.CategoryId;
         target.ProjectId = source.ProjectId;
         target.CustomerId = source.CustomerId;
         target.StaffId = source.StaffId;
@@ -2129,6 +2322,25 @@ public sealed class RoznamchaService(
         {
             var opened = await TryOpenStoredPathAsync(document.StoredPath, document.UploadedOnUtc, ct);
             if (opened != null) return opened;
+        }
+
+        if (!string.IsNullOrWhiteSpace(entry.Ref))
+        {
+            var trimmedRef = entry.Ref.Trim();
+            var tenantId = current.TenantId;
+            var processPaths = await db.BillingDocumentProcesses.IgnoreQueryFilters().AsNoTracking()
+                .Where(row => row.EntryRef == trimmedRef &&
+                    (tenantId <= 0 || row.TenantId == null || row.TenantId == tenantId))
+                .OrderByDescending(row => row.Id)
+                .Select(row => new { row.AttachmentPath, row.Attachment, row.CreatedDate })
+                .ToListAsync(ct);
+            foreach (var process in processPaths)
+            {
+                var storedPath = ResolveDocumentProcessStoragePath(process.AttachmentPath, process.Attachment);
+                if (string.IsNullOrWhiteSpace(storedPath)) continue;
+                var opened = await TryOpenStoredPathAsync(storedPath, process.CreatedDate, ct);
+                if (opened != null) return opened;
+            }
         }
 
         var libraryDocumentIds = await db.RoznamchaLibraryDocuments.AsNoTracking()

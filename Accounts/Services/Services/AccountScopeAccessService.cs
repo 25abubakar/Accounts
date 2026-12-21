@@ -248,6 +248,10 @@ namespace Accounts.Services.Services
         private async Task<AccountScopeAccessResult> ValidateCoreAsync(
             string userId, CancellationToken cancellationToken)
         {
+            var principal = _http.HttpContext?.User;
+            if (principal != null && TenantPermissionService.IsSuperAdmin(principal))
+                return AccountScopeAccessResult.Allowed();
+
             if (_db.Database.IsSqlServer())
             {
                 var procedure = await TryStoredProcedureAsync(userId, cancellationToken);

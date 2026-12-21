@@ -1,4 +1,5 @@
 using Accounts.Services.Interfaces;
+using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authentication;
 using System.Security.Claims;
 
@@ -12,6 +13,16 @@ namespace Accounts.Middleware
 
         public async Task InvokeAsync(HttpContext context, IAccountScopeAccessService accessService)
         {
+            // System Super Admin is not subject to tenant/org scope checks (same as
+            // RBAC and my-menus). The stored proc only reads Users.IsSuperAdmin;
+            // the SuperAdmin role and stamped claim must bypass here too.
+            if (context.User.Identity?.IsAuthenticated == true &&
+                TenantPermissionService.IsSuperAdmin(context.User))
+            {
+                await _next(context);
+                return;
+            }
+
             if (context.User.Identity?.IsAuthenticated == true)
             {
                 var userId = context.User.FindFirstValue(ClaimTypes.NameIdentifier);

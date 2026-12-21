@@ -129,10 +129,19 @@ namespace Accounts.Services.Services
                 .Select(g => g.MenuId)
                 .ToHashSetAsync();
 
-            var roleIds = await LoadTenantRolePermissionIdsAsync(tenantId, jobTitle, deptId);
-            var seedPermissionIds = effectivePermissionIds.Count > 0
-                ? effectivePermissionIds.Concat(roleIds).Distinct().ToList()
-                : roleIds.ToList();
+            var hasDelegatedGrants = menus.Count > 0;
+            IReadOnlyCollection<int> seedPermissionIds;
+            if (hasDelegatedGrants)
+            {
+                seedPermissionIds = effectivePermissionIds;
+            }
+            else
+            {
+                var roleIds = await LoadTenantRolePermissionIdsAsync(tenantId, jobTitle, deptId);
+                seedPermissionIds = effectivePermissionIds.Count > 0
+                    ? effectivePermissionIds.Concat(roleIds).Distinct().ToList()
+                    : roleIds.ToList();
+            }
 
             foreach (var permissionId in seedPermissionIds)
             {
@@ -387,19 +396,21 @@ namespace Accounts.Services.Services
                     continue;
                 }
 
-                foreach (var role in tenantRolesByTenant[employee.TenantId]
-                    .Where(r => string.Equals(r.JobTitle, employee.JobTitle, StringComparison.OrdinalIgnoreCase)
-                                && (r.DeptId == null || r.DeptId == employee.DepartmentId))
-                    .GroupBy(r => r.PermissionId)
-                    .Select(g => g.OrderByDescending(r => r.DeptId.HasValue).First())
-                    .Where(r => r.IsAllowed))
-                {
-                    if (features.TryGetValue(role.PermissionId, out var key) && !IsDenied(key) &&
-                        IsAllowedByCeiling(key, employeeCeiling, semanticMenus))
-                        keys.Add(key);
-                }
-
                 var employeeGrants = grantsByStaff[employee.StaffId].ToList();
+                if (employeeGrants.Count == 0)
+                {
+                    foreach (var role in tenantRolesByTenant[employee.TenantId]
+                        .Where(r => string.Equals(r.JobTitle, employee.JobTitle, StringComparison.OrdinalIgnoreCase)
+                                    && (r.DeptId == null || r.DeptId == employee.DepartmentId))
+                        .GroupBy(r => r.PermissionId)
+                        .Select(g => g.OrderByDescending(r => r.DeptId.HasValue).First())
+                        .Where(r => r.IsAllowed))
+                    {
+                        if (features.TryGetValue(role.PermissionId, out var key) && !IsDenied(key) &&
+                            IsAllowedByCeiling(key, employeeCeiling, semanticMenus))
+                            keys.Add(key);
+                    }
+                }
                 foreach (var grant in employeeGrants)
                 {
                     if (!deniedMenuIds.Contains(grant.MenuId) &&
@@ -501,12 +512,33 @@ namespace Accounts.Services.Services
 
             var result = new HashSet<int>();
 
-            var roleIds = await LoadTenantRolePermissionIdsAsync(tenantId, jobTitle, deptId);
-            foreach (var permissionId in roleIds)
+            var menuGrants = await _db.StaffMenuAccesses
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(ma => ma.StaffId == staffId && ma.IsAllow)
+                .Select(ma => new
+                {
+                    ma.MenuId,
+                    Features = ma.AccessFeatures
+                        .Select(af => new { af.PermissionId, af.IsAllow })
+                        .ToList()
+                })
+                .ToListAsync();
+
+            // Tenant Admin delegated grants are authoritative. Job-title defaults
+            // apply only while no explicit StaffMenuAccess rows exist (new hires).
+            var hasDelegatedGrants = menuGrants.Count > 0;
+
+            var roleIds = new HashSet<int>();
+            if (!hasDelegatedGrants)
             {
-                if (featureKeys.TryGetValue(permissionId, out var key) &&
-                    IsAllowedByCeiling(key, ceiling, semanticMenus))
-                    result.Add(permissionId);
+                roleIds = await LoadTenantRolePermissionIdsAsync(tenantId, jobTitle, deptId);
+                foreach (var permissionId in roleIds)
+                {
+                    if (featureKeys.TryGetValue(permissionId, out var key) &&
+                        IsAllowedByCeiling(key, ceiling, semanticMenus))
+                        result.Add(permissionId);
+                }
             }
 
             var deniedMenuIds = await _db.StaffMenuAccesses
@@ -524,19 +556,6 @@ namespace Accounts.Services.Services
                     deniedMenuIds.Contains(menuId));
             }
 
-            var menuGrants = await _db.StaffMenuAccesses
-                .IgnoreQueryFilters()
-                .AsNoTracking()
-                .Where(ma => ma.StaffId == staffId && ma.IsAllow)
-                .Select(ma => new
-                {
-                    ma.MenuId,
-                    Features = ma.AccessFeatures
-                        .Select(af => new { af.PermissionId, af.IsAllow })
-                        .ToList()
-                })
-                .ToListAsync();
-
             foreach (var grant in menuGrants)
             {
                 foreach (var feature in grant.Features)
@@ -550,7 +569,7 @@ namespace Accounts.Services.Services
                 }
             }
 
-            if (roleIds.Count > 0 || menuGrants.Count > 0)
+            if (hasDelegatedGrants || roleIds.Count > 0)
                 return result;
 
             // ── Legacy fallback: RolePermissions + DepartmentAccessMatrix ──

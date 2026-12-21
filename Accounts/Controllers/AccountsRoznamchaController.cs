@@ -618,6 +618,11 @@ public sealed class AccountsRoznamchaController : ControllerBase
     public Task<IActionResult> DeletePaymentRoz(long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
         DeleteRozEntry(id, "PAYMENT", PaymentRozRoute, request?.Remarks, ct);
 
+    [HttpPost("payment-roz/{id:long}/restore")]
+    [Idempotent]
+    public Task<IActionResult> RestorePaymentRoz(long id, CancellationToken ct) =>
+        RestoreRozEntry(id, "PAYMENT", PaymentRozRoute, ct);
+
     [HttpPatch("payment-roz/{id:long}/inline")]
     [HttpPut("payment-roz/{id:long}/inline")]
     public Task<IActionResult> UpdatePaymentRozInline(long id, [FromBody] UpdateRozGridInlineRequest request, CancellationToken ct) =>
@@ -735,6 +740,11 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public Task<IActionResult> DeleteReceiptRoz(long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
         DeleteRozEntry(id, "RECEIPT", ReceiptRozRoute, request?.Remarks, ct);
+
+    [HttpPost("receipt-roz/{id:long}/restore")]
+    [Idempotent]
+    public Task<IActionResult> RestoreReceiptRoz(long id, CancellationToken ct) =>
+        RestoreRozEntry(id, "RECEIPT", ReceiptRozRoute, ct);
 
     [HttpPatch("receipt-roz/{id:long}/inline")]
     [HttpPut("receipt-roz/{id:long}/inline")]
@@ -879,12 +889,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [HttpGet("attachments/{attachmentId:long}/download")]
     public async Task<IActionResult> DownloadEntryAttachment(long attachmentId, [FromQuery] bool inline = false, CancellationToken ct = default)
     {
-        var entryId = attachmentId < 0
-            ? -attachmentId
-            : await _db.AccountsEntryDocuments.AsNoTracking()
-                .Where(x => x.Id == attachmentId && x.RoznamchaEntryId != null)
-                .Select(x => x.RoznamchaEntryId)
-                .FirstOrDefaultAsync(ct);
+        var entryId = await _transactions.ResolveRoznamchaEntryIdForAttachmentAsync(attachmentId, ct);
         if (!entryId.HasValue) return NotFound(ApiResponse<object?>.Fail("Attachment was not found."));
         var route = await ResolveEntryRouteAsync(entryId.Value, ct);
         if (route is null || _tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "VIEW", ct)) return Forbid();
@@ -1081,6 +1086,23 @@ public sealed class AccountsRoznamchaController : ControllerBase
         catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
     }
 
+    private async Task<IActionResult> RestoreRozEntry(long id, string typeCode, string route, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "EDIT", ct))
+            return Forbid();
+        try
+        {
+            var typeId = await ResolveRoznamchaTypeIdAsync(typeCode, ct);
+            if (!typeId.HasValue || !await _db.RoznamchaEntries.AsNoTracking()
+                    .AnyAsync(x => x.Id == id && x.RoznamchaTypeId == typeId.Value && x.IsDeleted, ct))
+                return NotFound(ApiResponse<object?>.Fail("Deleted transaction was not found."));
+            await _transactions.RestoreSoftDeletedAsync(id, ct);
+            return Ok(ApiResponse<object?>.Ok(new { id }, "Transaction restored successfully."));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object?>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
+    }
+
     private async Task<string?> ResolveEntryRouteAsync(long id, CancellationToken ct)
     {
         var code = await (from entry in _db.RoznamchaEntries.AsNoTracking()
@@ -1149,47 +1171,91 @@ public sealed class AccountsRoznamchaController : ControllerBase
         if (entries.Count == 0)
             return BadRequest(ApiResponse<object?>.Fail($"None of the selected {entryLabel}s could be processed (deleted or wrong type)."));
 
-        foreach (var entry in entries)
-        {
-            if (await _transactions.HasActiveSettlementAsync(entry.Id, ct))
-                return BadRequest(ApiResponse<object?>.Fail(
-                    $"{entry.Ref ?? entry.Id.ToString()} is still settled with a bank statement. " +
-                    "Use Unsettle to reverse the bank match first, then Process again if the row should be Approved."));
-        }
-
-        var alreadyApproved = entries.FirstOrDefault(x =>
-            x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId.Value));
-        if (alreadyApproved != null)
-            return BadRequest(ApiResponse<object?>.Fail(
-                $"{alreadyApproved.Ref ?? alreadyApproved.Id.ToString()} is already Approved. " +
-                "Use Settle to match it with a bank statement."));
-
-        var locked = entries.FirstOrDefault(x => x.IsLocked);
-        if (locked != null)
-            return BadRequest(ApiResponse<object?>.Fail(
-                $"{locked.Ref ?? locked.Id.ToString()} is settled/locked and cannot be processed again."));
-
         var missing = ids.Except(entries.Select(x => x.Id)).Count();
         var useApproveWorkflow = marksApproved || (approvedStatusId.HasValue && statusId == approvedStatusId.Value);
+        var processedCount = 0;
+        var skippedAlreadyApproved = 0;
+        var failures = new List<string>();
+
         foreach (var entry in entries)
         {
+            var label = entry.Ref ?? entry.Id.ToString();
+            if (await _transactions.HasActiveSettlementAsync(entry.Id, ct))
+            {
+                failures.Add(
+                    $"{label} is still settled with a bank statement. Use Unsettle first, then Process again.");
+                continue;
+            }
+
             if (useApproveWorkflow)
-                await _transactions.ApproveAsync(entry.Id, ct, request.Comments);
-            else
+            {
+                // Legacy rows may have EnterStatusId = Approved while IsApproved is still false.
+                // Only skip when the approval flag is already set; otherwise complete the workflow.
+                if (entry.IsApproved)
+                {
+                    skippedAlreadyApproved++;
+                    continue;
+                }
+
+                try
+                {
+                    await _transactions.ApproveAsync(entry.Id, ct, request.Comments);
+                    processedCount++;
+                }
+                catch (InvalidOperationException ex)
+                {
+                    failures.Add($"{label}: {ex.Message}");
+                }
+                catch (KeyNotFoundException ex)
+                {
+                    failures.Add($"{label}: {ex.Message}");
+                }
+
+                continue;
+            }
+
+            if (entry.IsLocked && entry.IsSettled)
+            {
+                failures.Add($"{label} is settled/locked and cannot be processed again.");
+                continue;
+            }
+
+            try
             {
                 await _transactions.UpdateStatusAsync(entry.Id, new UpdateRoznamchaStatusRequest
                 {
                     EntryStatusId = statusId,
                     Remarks = request.Comments
                 }, ct);
+                processedCount++;
+            }
+            catch (InvalidOperationException ex)
+            {
+                failures.Add($"{label}: {ex.Message}");
+            }
+            catch (KeyNotFoundException ex)
+            {
+                failures.Add($"{label}: {ex.Message}");
             }
         }
 
-        var message = $"{entries.Count} {entryLabel}(s) processed successfully.";
-        if (missing > 0)
-            message += $" {missing} selected row(s) were skipped because they were not found.";
+        if (processedCount == 0 && failures.Count == 0 && skippedAlreadyApproved == 0)
+            return BadRequest(ApiResponse<object?>.Fail($"None of the selected {entryLabel}s could be processed."));
 
-        return Ok(ApiResponse<object>.Ok(new { processedCount = entries.Count, skippedCount = missing }, message));
+        if (processedCount == 0 && failures.Count > 0)
+            return BadRequest(ApiResponse<object?>.Fail(failures[0]));
+
+        var message = $"{processedCount} {entryLabel}(s) processed successfully.";
+        if (skippedAlreadyApproved > 0)
+            message += $" {skippedAlreadyApproved} row(s) were already Approved and were skipped.";
+        if (failures.Count > 0)
+            message += $" {failures.Count} row(s) could not be processed: {failures[0]}";
+        if (missing > 0)
+            message += $" {missing} selected row(s) were not found.";
+
+        return Ok(ApiResponse<object>.Ok(
+            new { processedCount, skippedCount = missing + skippedAlreadyApproved, failureCount = failures.Count },
+            message));
     }
 
     private async Task<IActionResult> SettleRozEntriesAsync(
