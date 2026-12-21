@@ -331,13 +331,8 @@ public sealed class RoznamchaService(
              (roznamchaTypeId == 2 &&
               x.InstrumentNo != null && x.InstrumentNo != "")) &&
             (x.IsApproved || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId)) &&
-            !db.RoznamchaEntryProcessLogs.Any(settlement =>
-                settlement.RoznamchaEntryId == x.Id &&
-                (settlement.StatusId == settledStatusId || settlement.Action.StartsWith("Settled")) &&
-                !db.RoznamchaEntryProcessLogs.Any(reverse =>
-                    reverse.RoznamchaEntryId == x.Id &&
-                    (reverse.Action == "SettlementReversed" || reverse.Action == "Unsettled") &&
-                    reverse.ProcessedOnUtc > settlement.ProcessedOnUtc)));
+            !db.BankStatements.Any(bank =>
+                bank.MatchedRoznamchaEntryId == x.Id && bank.IsSettled));
 
         if (isReceipt)
         {
@@ -733,6 +728,8 @@ public sealed class RoznamchaService(
         var baseQuery = db.BankStatements.Where(x =>
             x.ChartAccountId == chartAccountId && !x.IsSettled);
 
+        // Instrument is optional. When present and it matches amount on a bank
+        // line, use it; otherwise always fall through to amount + date matching.
         if (!string.IsNullOrWhiteSpace(entry.InstrumentNo))
         {
             var instrumentNo = entry.InstrumentNo.Trim();
@@ -741,28 +738,10 @@ public sealed class RoznamchaService(
                 .OrderBy(x => x.Id)
                 .ToListAsync(ct);
 
-            // Instrument number is the primary reconciliation key in legacy
-            // Payment/Receipt Roznamcha. Amount is used only to disambiguate
-            // duplicate statement lines carrying the same instrument number.
-            var match = PickAmountMatch(byInstrument, rozBatch, useReceiptCredit);
-            if (match != null)
-                return match;
+            var instrumentAmountMatch = PickAmountMatch(byInstrument, rozBatch, useReceiptCredit);
+            if (instrumentAmountMatch != null)
+                return instrumentAmountMatch;
 
-            // Preserve the legacy instrument-primary behavior for a single row.
-            // A multi-row bill is stricter: its aggregate must equal one bank
-            // line, otherwise unrelated rows sharing a reused instrument could
-            // be incorrectly settled together.
-            if (byInstrument.Count > 0 && rozBatch.Count == 1)
-                return byInstrument[0];
-            if (byInstrument.Count > 0)
-                return null;
-
-            // Recovery for data settled by an older build: that build could
-            // link the statement to only the first bill row. If the already
-            // linked row plus the remaining approved rows now equals the one
-            // bank line, reuse that statement and settle only the companions.
-            // This is deliberately aggregate-exact; a settled bank row is
-            // never reopened merely because its instrument number matches.
             var settledByInstrument = await db.BankStatements
                 .Where(x => x.ChartAccountId == chartAccountId
                     && x.IsSettled
@@ -795,16 +774,43 @@ public sealed class RoznamchaService(
             }
         }
 
-        // Without an instrument match, both amount and date must match. Accept
-        // either the bank posting date or value date because statement formats
-        // do not consistently populate the same date column.
+        return await PickBankMatchByAmountAndDate(baseQuery, rozBatch, useReceiptCredit, ct);
+    }
+
+    private async Task<BankStatement?> PickBankMatchByAmountAndDate(
+        IQueryable<BankStatement> baseQuery,
+        IReadOnlyList<RoznamchaEntry> rozBatch,
+        bool useReceiptCredit,
+        CancellationToken ct)
+    {
+        // Amount and date must both match (posting or value date). Allow ±29 days
+        // because bank posting often differs from roz TransDate by a few days.
+        const int dateToleranceDays = 29;
         var transactionDates = rozBatch.Select(x => x.TransDate).Distinct().ToList();
-        var byTransDate = await baseQuery
+        var unsettledOnAccount = await baseQuery.OrderBy(x => x.Id).ToListAsync(ct);
+
+        static bool BankDateWithinTolerance(DateOnly rozDate, DateOnly? posting, DateOnly? value, int toleranceDays)
+        {
+            if (posting.HasValue && Math.Abs(posting.Value.DayNumber - rozDate.DayNumber) <= toleranceDays)
+                return true;
+            if (value.HasValue && Math.Abs(value.Value.DayNumber - rozDate.DayNumber) <= toleranceDays)
+                return true;
+            return false;
+        }
+
+        bool WithinTolerance(BankStatement row) =>
+            transactionDates.Any(rozDate => BankDateWithinTolerance(rozDate, row.PostingDate, row.ValueDate, dateToleranceDays));
+
+        var byExactTransDate = unsettledOnAccount
             .Where(x => (x.PostingDate.HasValue && transactionDates.Contains(x.PostingDate.Value)) ||
                         (x.ValueDate.HasValue && transactionDates.Contains(x.ValueDate.Value)))
-            .OrderBy(x => x.Id)
-            .ToListAsync(ct);
-        return PickAmountMatch(byTransDate, rozBatch, useReceiptCredit);
+            .ToList();
+        var exact = PickAmountMatch(byExactTransDate, rozBatch, useReceiptCredit);
+        if (exact != null)
+            return exact;
+
+        var byTolerance = unsettledOnAccount.Where(WithinTolerance).ToList();
+        return PickAmountMatch(byTolerance, rozBatch, useReceiptCredit);
     }
 
     private static BankStatement? PickAmountMatch(
@@ -818,7 +824,7 @@ public sealed class RoznamchaService(
         static bool AmountEq(decimal? a, decimal b) =>
             a.HasValue && Math.Abs(a.Value - b) < 0.01m;
 
-        var localAmount = Math.Abs(rozBatch.Sum(entry => entry.Amount ?? 0m));
+        var localAmount = Math.Abs(rozBatch.Sum(entry => (entry.Amount ?? 0m) + (entry.Adjustment ?? 0m)));
         var usdAmount = Math.Abs(rozBatch.Sum(entry => entry.UsdAmount ?? 0m));
 
         foreach (var row in candidates)
@@ -2017,30 +2023,8 @@ public sealed class RoznamchaService(
         if (entry.IsSettled || !string.IsNullOrWhiteSpace(entry.BankLtRef))
             return true;
 
-        if (await db.BankStatements.AsNoTracking()
-                .AnyAsync(x => x.MatchedRoznamchaEntryId == entry.Id && x.IsSettled, ct))
-            return true;
-
-        var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, entry.RoznamchaTypeId, ct);
-        var settledStatusId = await RoznamchaStatusCatalog.Query(db, processName)
-            .Where(status => status.Code == "SETTLED" || status.Name == "Settled")
-            .Select(status => (int?)status.Id)
-            .FirstOrDefaultAsync(ct);
-
-        var latestSettlement = await db.RoznamchaEntryProcessLogs.AsNoTracking()
-            .Where(log => log.RoznamchaEntryId == entry.Id &&
-                ((settledStatusId.HasValue && log.StatusId == settledStatusId.Value) ||
-                 log.Action.StartsWith("Settled")))
-            .MaxAsync(log => (DateTime?)log.ProcessedOnUtc, ct);
-        if (!latestSettlement.HasValue)
-            return false;
-
-        var latestReversal = await db.RoznamchaEntryProcessLogs.AsNoTracking()
-            .Where(log => log.RoznamchaEntryId == entry.Id &&
-                (log.Action == "SettlementReversed" || log.Action == "Unsettled"))
-            .MaxAsync(log => (DateTime?)log.ProcessedOnUtc, ct);
-
-        return !latestReversal.HasValue || latestSettlement.Value >= latestReversal.Value;
+        return await db.BankStatements.AsNoTracking()
+            .AnyAsync(x => x.MatchedRoznamchaEntryId == entry.Id && x.IsSettled, ct);
     }
 
     public async Task UpdateRozGridInlineAsync(long id, UpdateRozGridInlineRequest request, CancellationToken ct = default)
