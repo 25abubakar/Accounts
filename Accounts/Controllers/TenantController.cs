@@ -523,7 +523,6 @@ namespace Accounts.Controllers
                     }),
                     creatorId);
 
-                await PruneRevokedStaffMenusAsync(id, validMenuIds);
                 await transaction.CommitAsync();
             });
 
@@ -566,18 +565,6 @@ namespace Accounts.Controllers
             }
 
             var creatorId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-            var viewMenuIds = requested.Values.Where(a => a.CanView).Select(a => a.MenuId).ToArray();
-            var grantsJson = JsonSerializer.Serialize(requested.Values
-                .OrderBy(g => g.MenuId)
-                .Select(g => new
-                {
-                    menuId = g.MenuId,
-                    canView = g.CanView,
-                    canAdd = g.CanAdd,
-                    canEdit = g.CanEdit,
-                    canDelete = g.CanDelete
-                }));
-
             var strategy = _db.Database.CreateExecutionStrategy();
             await strategy.ExecuteAsync(async () =>
             {
@@ -589,37 +576,6 @@ namespace Accounts.Controllers
                     .ExecuteDeleteAsync();
 
                 await InsertTenantMenuGrantsAsync(id, requested.Values, creatorId);
-
-                await _db.StaffMenuAccesses
-                    .Where(grant => grant.Staff != null && grant.Staff.TenantId == id && !viewMenuIds.Contains(grant.MenuId))
-                    .ExecuteDeleteAsync();
-
-                await _db.Database.ExecuteSqlRawAsync("""
-                    DELETE af
-                    FROM dbo.AccessFeatures af
-                    INNER JOIN dbo.StaffMenuAccess sma ON sma.Id = af.StaffMenuAccessId
-                    INNER JOIN dbo.StaffVacancy sv ON sv.StaffId = sma.StaffId
-                    INNER JOIN dbo.Features f ON f.PermissionId = af.PermissionId
-                    LEFT JOIN OPENJSON(@GrantsJson)
-                    WITH (
-                        MenuId int '$.menuId',
-                        CanView bit '$.canView',
-                        CanAdd bit '$.canAdd',
-                        CanEdit bit '$.canEdit',
-                        CanDelete bit '$.canDelete'
-                    ) g ON g.MenuId = sma.MenuId
-                    WHERE sv.TenantId = @TenantId
-                      AND f.FeatureKey LIKE N'MENU_%'
-                      AND (
-                            g.MenuId IS NULL
-                         OR (f.FeatureKey LIKE N'MENU_%_VIEW' AND ISNULL(g.CanView, 0) = 0)
-                         OR (f.FeatureKey LIKE N'MENU_%_ADD' AND ISNULL(g.CanAdd, 0) = 0)
-                         OR (f.FeatureKey LIKE N'MENU_%_EDIT' AND ISNULL(g.CanEdit, 0) = 0)
-                         OR (f.FeatureKey LIKE N'MENU_%_DELETE' AND ISNULL(g.CanDelete, 0) = 0)
-                      );
-                    """,
-                    new SqlParameter("@TenantId", id),
-                    new SqlParameter("@GrantsJson", grantsJson));
 
                 await transaction.CommitAsync();
             });
@@ -705,15 +661,6 @@ namespace Accounts.Controllers
                 new SqlParameter("@TenantId", tenantId),
                 new SqlParameter("@GrantedBy", (object?)grantedByUserId ?? DBNull.Value),
                 new SqlParameter("@GrantsJson", JsonSerializer.Serialize(payload)));
-        }
-
-        private async Task PruneRevokedStaffMenusAsync(int tenantId, IReadOnlySet<int> allowedMenuIds)
-        {
-            await _db.StaffMenuAccesses
-                .Where(grant => grant.Staff != null &&
-                    grant.Staff.TenantId == tenantId &&
-                    !allowedMenuIds.Contains(grant.MenuId))
-                .ExecuteDeleteAsync();
         }
 
         private async Task<string> GenerateLoginIdAsync(string prefix)
