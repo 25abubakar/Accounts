@@ -197,6 +197,7 @@ public sealed class RoznamchaService(
             foreach (var entry in entries)
             {
                 entry.IsDeleted = true;
+                entry.IsApproved = false;
                 entry.UpdatedByUserId = current.UserId;
                 entry.UpdatedOnUtc = DateTime.UtcNow;
                 if (!string.IsNullOrWhiteSpace(remarks)) entry.Remarks = Clean(remarks, 2000);
@@ -1574,7 +1575,8 @@ public sealed class RoznamchaService(
         target.BankLtRef = source.BankLtRef;
         target.TransDate = source.TransDate;
         target.IsShow = source.IsShow;
-        target.IsSettled = source.IsSettled;
+        // Counterpart settles only when its own bank line is matched, not when the payment side settles.
+        target.IsSettled = false;
         target.LibRef = source.LibRef;
         target.IsLedger = source.IsLedger;
         target.IsManual = source.IsManual;
@@ -2290,7 +2292,7 @@ public sealed class RoznamchaService(
 
     private static bool RozAmountMatchesBankLine(RoznamchaEntry entry, BankStatement bank, bool isCredit)
     {
-        var rozAmount = Math.Abs(entry.Amount);
+        var rozAmount = Math.Abs(entry.Amount.GetValueOrDefault());
         var lineAmount = isCredit ? bank.Credit.GetValueOrDefault() : bank.Debit.GetValueOrDefault();
         return Math.Abs(rozAmount - lineAmount) < 0.005m;
     }
