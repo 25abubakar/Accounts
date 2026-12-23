@@ -145,6 +145,7 @@ namespace Accounts.Data
         public DbSet<TenantMenuPermission>     TenantMenuPermissions    => Set<TenantMenuPermission>();
         public DbSet<TenantRolePermission>     TenantRolePermissions    => Set<TenantRolePermission>();
         public DbSet<ProcessActionAuthority>   ProcessActionAuthorities => Set<ProcessActionAuthority>();
+        public DbSet<WorkflowPinPolicy> WorkflowPinPolicies => Set<WorkflowPinPolicy>();
 
         // â”€â”€ Communication Center â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         public DbSet<AppLookupType>     AppLookupTypes     => Set<AppLookupType>();
@@ -2128,6 +2129,12 @@ namespace Accounts.Data
             {
                 e.HasIndex(x => new { x.TenantId, x.PersonId, x.Year, x.Month }).IsUnique();
                 e.HasIndex(x => new { x.TenantId, x.OrganizationId, x.Year, x.Month });
+                e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
+            });
+            builder.Entity<WorkflowPinPolicy>(e =>
+            {
+                e.HasQueryFilter(row => _tenantService != null && !_tenantService.IsSuperAdmin &&
+                    _tenantService.TenantId != null && row.TenantId == _tenantService.TenantId);
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);
             });
             builder.Entity<ProcessActionAuthority>(e =>
