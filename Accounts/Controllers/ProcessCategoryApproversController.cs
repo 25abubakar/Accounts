@@ -4,6 +4,7 @@ using Accounts.Services.Services;
 using Accounts.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -16,6 +17,7 @@ namespace Accounts.Controllers;
 [ApiController]
 [Route("api/process-category-approvers")]
 [Authorize]
+[TypeFilter(typeof(CanceledWorkflowRequestFilter))]
 public sealed class ProcessCategoryApproversController : ControllerBase
 {
     private readonly ApplicationDbContext _db;
@@ -41,6 +43,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> GetAll(CancellationToken ct)
     {
+        try
+        {
         var denied = await Guard("VIEW", ct); if (denied != null) return denied;
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue)
             return Forbid();
@@ -147,6 +151,11 @@ public sealed class ProcessCategoryApproversController : ControllerBase
 
         var pinPolicies = await ProcessWorkflowPinRules.ListAsync(_db, tenantId, ct);
         return Ok(new { categories, assignments, actionAuthorities, pinPolicies });
+        }
+        catch (Exception ex) when (IsCanceledRequest(ex, ct))
+        {
+            return StatusCode(499);
+        }
     }
 
     [HttpGet("pin-policies")]
@@ -192,6 +201,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     [HttpGet("staff")]
     public async Task<IActionResult> GetStaff(CancellationToken ct)
     {
+        try
+        {
         var denied = await Guard("VIEW", ct); if (denied != null) return denied;
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue)
             return Forbid();
@@ -227,6 +238,11 @@ public sealed class ProcessCategoryApproversController : ControllerBase
                 }, ct);
 
         return Ok(rows);
+        }
+        catch (Exception ex) when (IsCanceledRequest(ex, ct))
+        {
+            return StatusCode(499);
+        }
     }
 
     [HttpPost]
@@ -507,6 +523,11 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     private static bool IsValidPin(string value) =>
         value.Length is >= 4 and <= 8 && value.All(char.IsDigit);
 
+    private bool IsCanceledRequest(Exception ex, CancellationToken ct) =>
+        (ct.IsCancellationRequested || HttpContext.RequestAborted.IsCancellationRequested) &&
+        (ex is OperationCanceledException ||
+         (ex is SqlException sql && sql.Message.Contains("cancel", StringComparison.OrdinalIgnoreCase)));
+
     private async Task<IActionResult?> Guard(string action, CancellationToken ct)
     {
         const string route = "/hr/process/report";
@@ -537,10 +558,10 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     {
         var connection = _db.Database.GetDbConnection();
         var closeWhenDone = connection.State != ConnectionState.Open;
-        if (closeWhenDone) await connection.OpenAsync(ct);
-
         try
         {
+            if (closeWhenDone) await connection.OpenAsync(ct);
+
             await using var command = connection.CreateCommand();
             command.CommandText = sql;
             command.CommandType = CommandType.Text;
@@ -554,7 +575,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         }
         finally
         {
-            if (closeWhenDone) await connection.CloseAsync();
+            if (closeWhenDone && connection.State != ConnectionState.Closed)
+                await connection.CloseAsync();
         }
     }
 
@@ -562,10 +584,10 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     {
         var connection = _db.Database.GetDbConnection();
         var closeWhenDone = connection.State != ConnectionState.Open;
-        if (closeWhenDone) await connection.OpenAsync(ct);
-
         try
         {
+            if (closeWhenDone) await connection.OpenAsync(ct);
+
             await using var command = connection.CreateCommand();
             command.CommandText = sql;
             command.CommandType = CommandType.Text;
@@ -575,7 +597,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         }
         finally
         {
-            if (closeWhenDone) await connection.CloseAsync();
+            if (closeWhenDone && connection.State != ConnectionState.Closed)
+                await connection.CloseAsync();
         }
     }
 
@@ -591,6 +614,21 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     {
         var ordinal = reader.GetOrdinal(name);
         return reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+    }
+
+    private sealed class CanceledWorkflowRequestFilter : IExceptionFilter
+    {
+        public void OnException(ExceptionContext context)
+        {
+            if (!context.HttpContext.RequestAborted.IsCancellationRequested) return;
+            if (context.Exception is not OperationCanceledException &&
+                !(context.Exception is SqlException sql &&
+                  sql.Message.Contains("cancel", StringComparison.OrdinalIgnoreCase)))
+                return;
+
+            context.ExceptionHandled = true;
+            context.Result = new StatusCodeResult(499);
+        }
     }
 }
 
