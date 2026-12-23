@@ -102,6 +102,10 @@ namespace Accounts.Controllers
         private async Task<bool> HasAccessControlPermissionAsync(params string[] actions)
         {
             if (IsSuperAdminUser) return true;
+            // Access Control is owned by the Tenant Admin role. The tenant
+            // ceiling limits what can be delegated; it does not gate access to
+            // the delegation screen itself.
+            if (IsTenantAdminUser) return (await CurrentTenantIdAsync()).HasValue;
 
             var normalizedActions = actions
                 .Where(action => !string.IsNullOrWhiteSpace(action))

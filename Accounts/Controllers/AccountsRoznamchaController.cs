@@ -1270,14 +1270,22 @@ public sealed class AccountsRoznamchaController : ControllerBase
         if (selectedIds.Count == 0 && request.DateTo < request.DateFrom)
             return BadRequest(ApiResponse<object?>.Fail("Date To must be on or after Date From."));
 
-        var result = await _transactions.SettleWithBankMatchAsync(
-            rozTypeId,
-            processName,
-            selectedIds.Count > 0 ? selectedIds : null,
-            request.DateFrom,
-            request.DateTo,
-            request.Comments,
-            ct);
+        RoznamchaBankSettlementResult result;
+        try
+        {
+            result = await _transactions.SettleWithBankMatchAsync(
+                rozTypeId,
+                processName,
+                selectedIds.Count > 0 ? selectedIds : null,
+                request.DateFrom,
+                request.DateTo,
+                request.Comments,
+                ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(ApiResponse<object?>.Fail(ex.Message));
+        }
 
         if (result.EligibleCount == 0)
             return BadRequest(ApiResponse<object?>.Fail(result.Summary));

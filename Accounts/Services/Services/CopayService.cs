@@ -714,7 +714,15 @@ public sealed class CopayService(
             .ToListAsync(ct);
 
         var statusIds = rows.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToList();
-        var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
+        if (merchantBatch)
+        {
+            statusIds.Add(StatusOpen);
+            statusIds.Add(18);
+            statusIds.Add(StatusSettled);
+        }
+        var statuses = merchantBatch
+            ? await LoadRoznamchaStatusStylesAsync(statusIds, ct)
+            : await LoadCopayStatusStylesAsync(statusIds, ct);
         var modeIds = rows.Where(x => x.TransModeId.HasValue).Select(x => x.TransModeId!.Value).Distinct().ToList();
         var modes = await db.AccountsTransModes.AsNoTracking().Where(x => modeIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
@@ -744,7 +752,7 @@ public sealed class CopayService(
 
         var items = rows.Select(r =>
         {
-            statuses.TryGetValue(r.EnterStatusId ?? 0, out var statusStyle);
+            var statusStyle = ResolveRozGridStatus(r, merchantBatch, statuses);
             accounts.TryGetValue(r.FromAccountId ?? 0, out var fromAcc);
             accounts.TryGetValue(r.ToAccountId ?? 0, out var toAcc);
 
@@ -784,7 +792,7 @@ public sealed class CopayService(
                 ReferralSource = r.ReferralSource,
                 Qty = r.Qty,
                 Rate = r.Rate,
-                EnterStatusId = r.EnterStatusId,
+                EnterStatusId = statusStyle.Id,
                 EnterStatusName = statusStyle.Name,
                 IsDeleted = r.IsDeleted,
                 Attachment = r.Attachment,
@@ -2576,52 +2584,66 @@ public sealed class CopayService(
         return null;
     }
 
-    private sealed record CopayStatusStyle(string Name, string? ColorCode, string? FontColor);
+    private sealed record CopayStatusStyle(int Id, string Name, string? ColorCode, string? FontColor);
 
     private async Task<IReadOnlyDictionary<int, CopayStatusStyle>> LoadCopayStatusStylesAsync(
         IEnumerable<int> statusIds, CancellationToken ct)
+        => await LoadProcessStatusStylesAsync(statusIds, ct, "Copay", "Receipt", "Payment");
+
+    /// <summary>
+    /// Merchant-to-bank is a Receipt roz grid. Old software reads StatusName/ColorCode from
+    /// vgetProcessStatus for Payment (14) and Receipt (15), not the shared status master.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<int, CopayStatusStyle>> LoadRoznamchaStatusStylesAsync(
+        IEnumerable<int> statusIds, CancellationToken ct)
+        => await LoadProcessStatusStylesAsync(statusIds, ct, "Receipt", "Payment");
+
+    private async Task<IReadOnlyDictionary<int, CopayStatusStyle>> LoadProcessStatusStylesAsync(
+        IEnumerable<int> statusIds, CancellationToken ct, params string[] processNames)
     {
         var ids = statusIds.Where(x => x > 0).Distinct().ToList();
         if (ids.Count == 0) return new Dictionary<int, CopayStatusStyle>();
 
         var map = new Dictionary<int, CopayStatusStyle>();
-        var catalog = await RoznamchaStatusCatalog.Query(db, "Copay").Where(x => ids.Contains(x.Id)).ToListAsync(ct);
-        foreach (var row in catalog)
-            map[row.Id] = new CopayStatusStyle(row.Name, row.ColorCode, row.FontColor);
-
-        var missing = ids.Where(id => !map.ContainsKey(id)).ToList();
-        if (missing.Count == 0) return map;
-
-        var names = await db.PlatformSettingStatuses.AsNoTracking()
-            .Where(x => missing.Contains(x.Id))
-            .Select(x => new { x.Id, x.Name })
-            .ToListAsync(ct);
-        var colors = await db.PlatformSettingProcessStatuses.AsNoTracking()
-            .Where(x => missing.Contains(x.StatusId) && x.Process.IsActive && x.Process.Name == "Copay")
-            .Select(x => new
-            {
-                x.StatusId,
-                ColorCode = x.Color != null ? x.Color.ColorCode : null,
-                FontColor = x.Color != null ? x.Color.FontColor : null
-            })
-            .ToListAsync(ct);
-        var colorByStatus = colors
-            .GroupBy(x => x.StatusId)
-            .ToDictionary(x => x.Key, x => x.First());
-
-        foreach (var row in names)
+        foreach (var processName in processNames)
         {
-            colorByStatus.TryGetValue(row.Id, out var color);
-            map[row.Id] = new CopayStatusStyle(
-                row.Name,
-                color?.ColorCode,
-                color?.FontColor);
+            var missing = ids.Where(id => !map.ContainsKey(id)).ToList();
+            if (missing.Count == 0) break;
+
+            var catalog = await RoznamchaStatusCatalog.Query(db, processName)
+                .Where(x => missing.Contains(x.Id))
+                .ToListAsync(ct);
+            foreach (var row in catalog)
+                map[row.Id] = new CopayStatusStyle(row.Id, row.Name, row.ColorCode, row.FontColor);
         }
 
-        foreach (var id in missing.Where(id => !map.ContainsKey(id)))
-            map[id] = new CopayStatusStyle("Unspecified", null, null);
+        foreach (var id in ids.Where(id => !map.ContainsKey(id)))
+            map[id] = new CopayStatusStyle(id, "Unspecified", null, null);
 
         return map;
+    }
+
+    private static CopayStatusStyle ResolveRozGridStatus(
+        RoznamchaEntry row,
+        bool merchantBatch,
+        IReadOnlyDictionary<int, CopayStatusStyle> statuses)
+    {
+        if (merchantBatch)
+        {
+            if (row.IsSettled && statuses.TryGetValue(StatusSettled, out var settled))
+                return settled;
+            if (row.IsApproved && statuses.TryGetValue(18, out var approved))
+                return approved;
+        }
+
+        if (row.EnterStatusId is int statusId && statuses.TryGetValue(statusId, out var stored)
+            && !string.Equals(stored.Name, "Unspecified", StringComparison.OrdinalIgnoreCase))
+            return stored;
+
+        if (merchantBatch && statuses.TryGetValue(StatusOpen, out var entered))
+            return entered;
+
+        return new CopayStatusStyle(row.EnterStatusId ?? 0, "Unspecified", null, null);
     }
 
     private static string GetTransModeName(int? modeId) => modeId switch

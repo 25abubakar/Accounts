@@ -15,8 +15,7 @@ public static class AdministrativeRoleAccessPolicy
 
     private static readonly string[] TenantAdminRoutes =
     [
-        "/dashboard", "/groups/companies", "/groups/hierarchy", "/groups/partners",
-        "/organization", "/tenants", "/roles", "/security/roles",
+        "/dashboard", "/roles", "/security/roles",
         "/hr/staff", "/hr/persons", "/hr/retired", "/hr/vacancies", "/hr/positions",
         "/access/admin", "/access/groups", "/access/dept", "/access/department",
         "/access/matrix", "/access/staff", "/rbac/staff"

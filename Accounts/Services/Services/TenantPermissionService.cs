@@ -1,3 +1,4 @@
+using Accounts.Authorization;
 using Accounts.Data;
 using Accounts.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
@@ -55,38 +56,39 @@ public sealed class TenantPermissionService
         string? httpMethod = null,
         CancellationToken cancellationToken = default)
     {
-        if (IsSuperAdmin(user)) return true;
-        if (!IsTenantAdmin(user))
+        var isSuperAdmin = IsSuperAdmin(user);
+        var isTenantAdmin = IsTenantAdmin(user);
+        if (!isSuperAdmin && !isTenantAdmin)
         {
             var staffId = await ResolveStaffIdAsync(user, cancellationToken);
             return staffId.HasValue && _rbac != null &&
                 await _rbac.HasAccessAsync(staffId.Value, featureKey);
         }
 
-        var tenantId = GetTenantId(user);
-        if (!tenantId.HasValue || string.IsNullOrWhiteSpace(featureKey)) return false;
-        var capability = ResolveCapability(featureKey, httpMethod);
+        if (string.IsNullOrWhiteSpace(featureKey)) return false;
+        if (isTenantAdmin && !GetTenantId(user).HasValue) return false;
 
-        // MENU_{id}[_ACTION] can be resolved directly from the tenant ceiling.
-        if (TryParseMenuFeature(featureKey, out var menuId, out var menuCapability))
+        // TenantMenuPermissions is a delegation ceiling, not the Tenant
+        // Admin's personal operational access.
+        if (TryParseMenuFeature(featureKey, out var menuId, out _))
         {
-            capability = menuCapability;
-            var ceiling = await GetCeilingAsync(tenantId.Value, cancellationToken);
-            return ceiling.TryGetValue(menuId, out var grant) && Matches(grant, capability);
+            var route = await _db.Menus.AsNoTracking()
+                .Where(menu => menu.Id == menuId && menu.IsActive)
+                .Select(menu => menu.Route)
+                .FirstOrDefaultAsync(PermissionLookupCancellation);
+            return AdministrativeRoleAccessPolicy.CanAccessRoute(isSuperAdmin, isTenantAdmin, route);
         }
 
-        // Semantic keys (PERSON_EDIT, etc.) are allowed only when mapped to a
-        // menu that remains inside the Super Admin ceiling.
-        var menuIds = await (
+        // Semantic feature keys are limited to the role-owned admin surface.
+        var mappedRoutes = await (
             from feature in _db.Features.AsNoTracking()
             join mapping in _db.MenuPermissions.AsNoTracking()
                 on feature.PermissionId equals mapping.PermissionId
-            where feature.FeatureKey == featureKey
-            select mapping.MenuId).ToListAsync(cancellationToken);
-        if (menuIds.Count == 0) return false;
-
-        var tenantCeiling = await GetCeilingAsync(tenantId.Value, cancellationToken);
-        return menuIds.Any(id => tenantCeiling.TryGetValue(id, out var grant) && Matches(grant, capability));
+            join menu in _db.Menus.AsNoTracking() on mapping.MenuId equals menu.Id
+            where feature.FeatureKey == featureKey && menu.IsActive
+            select menu.Route).ToListAsync(PermissionLookupCancellation);
+        return mappedRoutes.Any(route =>
+            AdministrativeRoleAccessPolicy.CanAccessRoute(isSuperAdmin, isTenantAdmin, route));
     }
 
     public async Task<bool> HasMenuRouteAsync(
@@ -95,17 +97,20 @@ public sealed class TenantPermissionService
         string action,
         CancellationToken cancellationToken = default)
     {
-        if (IsSuperAdmin(user)) return true;
+        var isSuperAdmin = IsSuperAdmin(user);
+        var isTenantAdmin = IsTenantAdmin(user);
 
-        var tenantId = GetTenantId(user);
         var normalizedRoutes = routes
             .Where(route => !string.IsNullOrWhiteSpace(route))
             .Select(route => route.Trim().ToLower())
             .Distinct()
             .ToArray();
-        if (!tenantId.HasValue || normalizedRoutes.Length == 0) return false;
+        if (normalizedRoutes.Length == 0) return false;
+        if (isTenantAdmin && !GetTenantId(user).HasValue) return false;
+        if (isSuperAdmin || isTenantAdmin)
+            return normalizedRoutes.Any(route =>
+                AdministrativeRoleAccessPolicy.CanAccessRoute(isSuperAdmin, isTenantAdmin, route));
 
-        var capability = ResolveCapability(action, null);
         var routeSet = normalizedRoutes.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var menuIds = await _db.Menus.AsNoTracking()
             .Where(menu => menu.Route != null && menu.IsActive)
@@ -117,7 +122,7 @@ public sealed class TenantPermissionService
             .ToList();
         if (matchingMenuIds.Count == 0) return false;
 
-        if (!IsTenantAdmin(user))
+        if (!isTenantAdmin)
         {
             var staffId = await ResolveStaffIdAsync(user, cancellationToken);
             if (!staffId.HasValue || _rbac == null) return false;
@@ -131,15 +136,7 @@ public sealed class TenantPermissionService
             return false;
         }
 
-        return await _db.TenantMenuPermissions.IgnoreQueryFilters().AsNoTracking()
-            .AnyAsync(grant =>
-                matchingMenuIds.Contains(grant.MenuId) &&
-                grant.TenantId == tenantId.Value &&
-                grant.IsAllow &&
-                (capability == TenantCapability.Add ? grant.CanAdd :
-                 capability == TenantCapability.Edit ? grant.CanEdit :
-                 capability == TenantCapability.Delete ? grant.CanDelete :
-                 grant.CanView), PermissionLookupCancellation);
+        return false;
     }
 
     private async Task<Guid?> ResolveStaffIdAsync(ClaimsPrincipal user, CancellationToken cancellationToken)

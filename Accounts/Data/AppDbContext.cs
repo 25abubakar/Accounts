@@ -2377,6 +2377,7 @@ namespace Accounts.Data
             // ── Accounts / ROZ module ───────────────────────────────────────────
             builder.Entity<RoznamchaEntry>(e =>
             {
+                e.ToTable(tb => tb.HasTrigger("trg_BankSettleHold_RoznamchaEntries"));
                 e.HasOne<PlatformSettingStatus>().WithMany().HasForeignKey(x => x.EnterStatusId).OnDelete(DeleteBehavior.Restrict);
                 e.Property(x => x.UpdatedOnUtc).IsConcurrencyToken();
                 e.HasIndex(x => new { x.TenantId, x.TransDate });
@@ -2475,6 +2476,7 @@ namespace Accounts.Data
             });
             builder.Entity<BankStatement>(e =>
             {
+                e.ToTable(tb => tb.HasTrigger("trg_BankSettleHold_BankStatements"));
                 e.HasIndex(x => new { x.TenantId, x.StatementDate });
                 e.HasIndex(x => new { x.TenantId, x.IsMatched });
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);

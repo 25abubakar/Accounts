@@ -3,73 +3,35 @@ using Accounts.Models;
 namespace Accounts.Services.Services;
 
 /// <summary>
-/// Payment/Receipt bank settle rules from old LTAccount
-/// RoznamchaService.SettledAccountEntryAsync. First matching statement row wins.
+/// Payment/Receipt bank settle rules from the live old LTAccount button
+/// RoznamchaService.SettledAccountsEntryAsync. First matching statement row wins.
 /// </summary>
 internal static class LegacyAccountBankSettleMatch
 {
-    // Old account.Id == 2 is DIB-LT USD. Chart ids were preserved in the migration.
-    internal const int LegacyUsdStatementAccountId = 2;
-
-    // Runtime result of the old To_AcctId condition:
-    // To == 24 || To == 56 && To == 57 || To == 60 && To == 61 || To == 62
-    // which settles only To_AcctId 24 or 62.
-    internal static bool IsLegacyTaxAmountOnlyAccount(int? toAccountId) =>
-        toAccountId == 24 || toAccountId == 62;
-
     internal static BankStatement? Pick(
         RoznamchaEntry entry,
         int chartAccountId,
         IReadOnlyList<BankStatement> unsettledInDateRange)
     {
-        var credit = LedgerSideAmount(entry, chartAccountId, creditSide: true, usd: false);
-        var debit = LedgerSideAmount(entry, chartAccountId, creditSide: false, usd: false);
-        var usdCredit = LedgerSideAmount(entry, chartAccountId, creditSide: true, usd: true);
-        var usdDebit = LedgerSideAmount(entry, chartAccountId, creditSide: false, usd: true);
-
-        if (chartAccountId == LegacyUsdStatementAccountId)
+        // Live old settle: payment matches bank Debit, receipt matches bank Credit.
+        // Currency 2 uses the USD ledger amount. Posting date must equal TransDate.
+        var usd = entry.CurrencyId == 2;
+        if (entry.RoznamchaTypeId == 1)
         {
-            if (usdCredit != null)
-                return First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Credit == usdCredit);
-            if (usdDebit != null)
-                return First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Debit == usdDebit);
-            return null;
+            if (entry.FromAccountId != chartAccountId)
+                return null;
+            var debit = LedgerSideAmount(entry, chartAccountId, creditSide: false, usd: usd);
+            return debit == null
+                ? null
+                : First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Debit == debit);
         }
 
-        if (entry.TransModeId == 7)
-        {
-            if (credit != null)
-                return FirstWithoutInstrument(unsettledInDateRange, row => row.Credit == credit);
-            if (debit != null)
-                return FirstWithoutInstrument(unsettledInDateRange, row => row.Debit == debit);
+        if (entry.ToAccountId != chartAccountId)
             return null;
-        }
-
-        if (IsLegacyTaxAmountOnlyAccount(entry.ToAccountId))
-        {
-            if (credit != null)
-                return FirstWithoutInstrument(unsettledInDateRange, row => row.Credit == credit);
-            if (debit != null)
-                return FirstWithoutInstrument(unsettledInDateRange, row => row.Debit == debit);
-            return null;
-        }
-
-        if (entry.CurrencyId == 2)
-        {
-            if (usdCredit != null)
-                return FirstWithoutInstrument(
-                    unsettledInDateRange,
-                    row => row.PostingDate == entry.TransDate && row.Credit == usdCredit);
-            if (usdDebit != null)
-                return First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Debit == usdDebit);
-            return null;
-        }
-
-        if (credit != null)
-            return First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Credit == credit);
-        if (debit != null)
-            return First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Debit == debit);
-        return null;
+        var credit = LedgerSideAmount(entry, chartAccountId, creditSide: true, usd: usd);
+        return credit == null
+            ? null
+            : First(unsettledInDateRange, row => row.PostingDate == entry.TransDate && row.Credit == credit);
     }
 
     internal static BankStatement? PickBilling(
@@ -115,14 +77,6 @@ internal static class LegacyAccountBankSettleMatch
 
         var raw = usd ? entry.UsdAmount : entry.Amount;
         return raw.HasValue ? Math.Abs(raw.Value) : null;
-    }
-
-    private static BankStatement? FirstWithoutInstrument(
-        IReadOnlyList<BankStatement> rows,
-        Func<BankStatement, bool> predicate)
-    {
-        var match = First(rows, predicate);
-        return match != null && match.InstrumentNo == null ? match : null;
     }
 
     private static BankStatement? First(

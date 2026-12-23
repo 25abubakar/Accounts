@@ -122,10 +122,10 @@ public sealed class RoznamchaService(
             : null;
         if (row.IsSettled)
             throw new InvalidOperationException("Settled transaction cannot be edited.");
-        if (row.IsLocked && inventoryPurchase == null)
+        if (row.IsLocked && row.IsSettled && inventoryPurchase == null)
             throw new InvalidOperationException("Locked transaction cannot be edited.");
         var counterpart = await FindTransferCounterpartAsync(row, ct);
-        if (counterpart?.IsLocked == true)
+        if (counterpart?.IsLocked == true && counterpart.IsSettled)
             throw new InvalidOperationException("The linked internal transfer entry is locked; neither side can be edited.");
         await ValidateAsync(entryTypeId, request, ct);
         if (request.LibraryDocumentIds != null)
@@ -189,7 +189,8 @@ public sealed class RoznamchaService(
         {
             if (await HasActiveSettlementAsync(entry, ct))
                 throw new InvalidOperationException("Settled transaction is final and cannot be deleted. Reverse its settlement through the authorized Unsettle workflow first.");
-            if (entry.IsLocked) throw new InvalidOperationException("An internal transfer side or transaction is locked and cannot be deleted.");
+            if (entry.IsLocked && entry.IsSettled)
+                throw new InvalidOperationException("An internal transfer side or transaction is locked and cannot be deleted.");
             await EnsureNotInventoryPostedAsync(entry.Id, "deleted", ct);
         }
         await ExecuteInTransactionAsync(async () =>
@@ -346,9 +347,8 @@ public sealed class RoznamchaService(
         // the grid row remains Verified.
         row.EnterStatusId = approvedStatusId;
         row.IsApproved = true;
-        // Approval is not the terminal state. The row remains editable until a
-        // statement line is matched and the transaction is actually settled.
-        row.IsLocked = false;
+        // Live old ApprovedSelectedEntry locks the row when status becomes Approved.
+        row.IsLocked = true;
         if (string.IsNullOrWhiteSpace(row.BankLtRef))
             row.IsSettled = false;
         row.UpdatedByUserId = current.UserId;
@@ -385,7 +385,7 @@ public sealed class RoznamchaService(
             .Where(x => x.Code == "SETTLED")
             .Select(x => (int?)x.Id)
             .FirstOrDefaultAsync(ct) ?? 20;
-        // Old SettledAccountEntryAsync: statement accounts with a bank account number,
+        // Live old SettledAccountsEntryAsync: statement accounts with a bank account number,
         // ledger rows for that account, approved, not deleted.
         var statementAccountIds = await db.AccountsChartAccounts.AsNoTracking()
             .Where(x => x.IsStatement && x.TenantId == current.TenantId && x.BankAccountNumber != null)
@@ -426,11 +426,6 @@ public sealed class RoznamchaService(
             };
         }
 
-        var manualSettledStatusId = await db.PlatformSettingStatuses.AsNoTracking()
-            .Where(x => x.Id == 1066 && x.IsActive)
-            .Select(x => (int?)x.Id)
-            .FirstOrDefaultAsync(ct);
-
         var matched = 0;
         var settledEntryIds = new HashSet<long>();
         var consumedBankIds = new HashSet<long>();
@@ -457,15 +452,11 @@ public sealed class RoznamchaService(
             if (bankMatch == null)
                 continue;
 
-            // Old settle writes Settled, or 1066 when the journal row is manual.
-            var nextStatusId = entry.IsManual && manualSettledStatusId.HasValue
-                ? manualSettledStatusId.Value
-                : settledStatusId;
+            // Live old settle writes Settled 20 on both the journal row and the bank line.
+            var nextStatusId = settledStatusId;
             var bankRef = bankMatch.ReferenceNumber ?? bankMatch.BankRef ?? bankMatch.TransactionReferenceNumber;
             bankMatch.IsSettled = true;
             bankMatch.IsMatched = true;
-            if (entry.IsManual)
-                bankMatch.IsManual = true;
             bankMatch.MatchedRoznamchaEntryId = entry.Id;
             var rozRef = string.IsNullOrWhiteSpace(entry.Ref) ? $"Entry #{entry.Id}" : entry.Ref.Trim();
             bankMatch.Remarks = Clean(rozRef, 2000);
@@ -692,6 +683,8 @@ public sealed class RoznamchaService(
         HashSet<long> consumedBankIds,
         CancellationToken ct)
     {
+        _ = dateFrom;
+        _ = dateTo;
         // Old instrument branch: InstrumentNo != null matches the first bank row
         // with that instrument on this account. No amount, date, or unsettled filter.
         if (entry.InstrumentNo != null)
@@ -704,12 +697,12 @@ public sealed class RoznamchaService(
                 .FirstOrDefaultAsync(ct);
         }
 
+        // Live old no-instrument match uses unsettled bank lines on this account.
+        // Posting date is compared with the journal TransDate, not the screen filter.
         var unsettledInDateRange = await db.BankStatements
             .Where(x => x.TenantId == current.TenantId
                 && x.ChartAccountId == chartAccountId
-                && !x.IsSettled
-                && x.PostingDate >= dateFrom
-                && x.PostingDate <= dateTo)
+                && !x.IsSettled)
             .OrderBy(x => x.Id)
             .ToListAsync(ct);
 
@@ -2061,12 +2054,22 @@ public sealed class RoznamchaService(
             ? rozSide.Where(entry => entry.RoznamchaTypeId == 2 && entry.ToAccountId == accountId)
             : rozSide.Where(entry => entry.RoznamchaTypeId == 1 && entry.FromAccountId == accountId);
 
-        var settledLinked = await rozSide.Where(entry => entry.IsSettled && (
+        // Amount matching stays in memory: EF cannot translate the local helper into SQL.
+        var linkedCandidates = await rozSide.Where(entry => entry.IsSettled && (
                 bank.MatchedRoznamchaEntryId == entry.Id
-                || (refNo != null && entry.BankLtRef != null && entry.BankLtRef.Trim() == refNo
-                    && RozAmountMatchesBankLine(entry, bank, isCredit))))
-            .Select(entry => entry.Id)
+                || (refNo != null && entry.BankLtRef != null && entry.BankLtRef == refNo)))
+            .Select(entry => new { entry.Id, entry.Amount, entry.BankLtRef })
             .ToListAsync(ct);
+        var lineAmount = isCredit ? bank.Credit.GetValueOrDefault() : bank.Debit.GetValueOrDefault();
+        var settledLinked = linkedCandidates
+            .Where(entry =>
+                bank.MatchedRoznamchaEntryId == entry.Id
+                || (refNo != null
+                    && !string.IsNullOrWhiteSpace(entry.BankLtRef)
+                    && entry.BankLtRef.Trim() == refNo
+                    && Math.Abs(Math.Abs(entry.Amount.GetValueOrDefault()) - lineAmount) < 0.005m))
+            .Select(entry => entry.Id)
+            .ToList();
 
         var shouldSettle = settledLinked.Count > 0;
         bank.IsSettled = shouldSettle;

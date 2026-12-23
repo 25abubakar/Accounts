@@ -1,3 +1,4 @@
+using Accounts.Authorization;
 using Accounts.Data;
 using Accounts.Configuration;
 using Accounts.Models;
@@ -350,7 +351,6 @@ namespace Accounts.Controllers
 
             try
             {
-            bool isFullAccess = TenantPermissionService.IsSuperAdmin(User);
             _ = int.TryParse(User.FindFirstValue(ITenantService.ClaimTenantId), out var claimedTenantId);
             var appUser = new
             {
@@ -363,56 +363,7 @@ namespace Accounts.Controllers
                 TenantId = claimedTenantId > 0 ? (int?)claimedTenantId : null
             };
 
-            if (appUser?.IsSuperAdmin == true)
-            {
-                var allMenus = await _db.Menus.AsNoTracking()
-                    .Where(m => m.IsActive)
-                    .OrderBy(m => m.SortOrder)
-                    .ToListAsync(ct);
-
-                var allLookup = allMenus.ToLookup(m => m.ParentId);
-                var saMenus   = BuildFullTreeStatic(null, allLookup);
-
-                var allFeatureKeys = await _db.Features.AsNoTracking()
-                    .Select(f => f.FeatureKey).ToListAsync(ct);
-
-                return Ok(new
-                {
-                    status        = true,
-                    isFullAccess  = true,
-                    isSuperAdmin  = true,
-                    isTenantAdmin = false,
-                    tenantId      = (int?)null,
-                    staffId       = (Guid?)null,
-                    menus         = saMenus,
-                    permissions   = allFeatureKeys,
-                    permissionDetails = new List<object>()
-                });
-            }
-
-            if (isFullAccess)
-            {
-                var allSidebar  = await _rbac.GetFilteredSidebarAsync(Guid.Empty);
-                var allFeatures = await _db.Features.AsNoTracking()
-                    .OrderBy(f => f.Module).ThenBy(f => f.FeatureKey)
-                    .Select(f => new { f.PermissionId, f.FeatureKey, f.FeatureName, f.Module })
-                    .ToListAsync(ct);
-
-                return Ok(new
-                {
-                    status        = true,
-                    isFullAccess  = true,
-                    isSuperAdmin  = false,
-                    isTenantAdmin = appUser?.IsTenantAdmin ?? false,
-                    tenantId      = appUser?.TenantId,
-                    staffId       = (Guid?)null,
-                    menus         = allSidebar,
-                    permissions   = allFeatures.Select(f => f.FeatureKey).ToList(),
-                    permissionDetails = allFeatures
-                });
-            }
-
-            if (appUser?.IsTenantAdmin == true && appUser.TenantId.HasValue)
+            if (appUser.IsSuperAdmin || (appUser.IsTenantAdmin && appUser.TenantId.HasValue))
             {
                 var taPersonId = (Guid?)null;
                 var taStaffId = (Guid?)null;
@@ -430,31 +381,19 @@ namespace Accounts.Controllers
                     taStaffId = taPerson.StaffId;
                 }
 
-                var tenantGrants = await _db.TenantMenuPermissions
-                    .AsNoTracking()
-                    .Where(tmp => tmp.TenantId == appUser.TenantId.Value && tmp.IsAllow)
-                    .Select(tmp => new
-                    {
-                        tmp.MenuId,
-                        tmp.CanView,
-                        tmp.CanAdd,
-                        tmp.CanEdit,
-                        tmp.CanDelete
-                    })
-                    .ToListAsync(ct);
-                var tenantGrantedMenuIds = tenantGrants
-                    .Where(grant => grant.CanView)
-                    .Select(grant => grant.MenuId)
-                    .ToHashSet();
-
                 var allMenus = await _db.Menus.AsNoTracking()
                     .Where(m => m.IsActive)
                     .OrderBy(m => m.SortOrder)
                     .ToListAsync(ct);
 
                 var byId       = allMenus.ToDictionary(m => m.Id);
-                var visibleIds = new HashSet<int>(tenantGrantedMenuIds);
-                // Bubble up ancestors so tree structure is preserved
+                var directlyAllowedIds = allMenus
+                    .Where(menu => AdministrativeRoleAccessPolicy.CanAccessRoute(
+                        appUser.IsSuperAdmin, appUser.IsTenantAdmin, menu.Route))
+                    .Select(menu => menu.Id)
+                    .ToHashSet();
+                var visibleIds = new HashSet<int>(directlyAllowedIds);
+                // Include ancestors only to preserve the sidebar tree.
                 foreach (var menuId in visibleIds.ToList())
                 {
                     var current = byId.GetValueOrDefault(menuId);
@@ -471,33 +410,37 @@ namespace Accounts.Controllers
 
                 var tenantSidebar = BuildFullTreeStatic(null, filteredLookup);
 
-                var autoKeys = new HashSet<string>();
-                foreach (var grant in tenantGrants)
+                var autoKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var menuId in directlyAllowedIds)
                 {
-                    if (grant.CanView)
-                    {
-                        autoKeys.Add($"MENU_{grant.MenuId}");
-                        autoKeys.Add($"MENU_{grant.MenuId}_VIEW");
-                    }
-                    if (grant.CanAdd) autoKeys.Add($"MENU_{grant.MenuId}_ADD");
-                    if (grant.CanEdit) autoKeys.Add($"MENU_{grant.MenuId}_EDIT");
-                    if (grant.CanDelete) autoKeys.Add($"MENU_{grant.MenuId}_DELETE");
+                    autoKeys.Add($"MENU_{menuId}");
+                    autoKeys.Add($"MENU_{menuId}_VIEW");
+                    autoKeys.Add($"MENU_{menuId}_ADD");
+                    autoKeys.Add($"MENU_{menuId}_EDIT");
+                    autoKeys.Add($"MENU_{menuId}_DELETE");
                 }
+                var semanticKeys = await (
+                    from feature in _db.Features.AsNoTracking()
+                    join mapping in _db.MenuPermissions.AsNoTracking()
+                        on feature.PermissionId equals mapping.PermissionId
+                    where directlyAllowedIds.Contains(mapping.MenuId)
+                    select feature.FeatureKey).Distinct().ToListAsync(ct);
+                autoKeys.UnionWith(semanticKeys);
                 var allGrantedKeys = autoKeys.ToList();
 
                 return Ok(new
                 {
                     status        = true,
                     isFullAccess  = false,
-                    isSuperAdmin  = false,
-                    isTenantAdmin = true,
+                    isSuperAdmin  = appUser.IsSuperAdmin,
+                    isTenantAdmin = appUser.IsTenantAdmin,
                     tenantId      = appUser.TenantId,
                     personId      = taPersonId,
                     staffId       = taStaffId,
                     menus         = tenantSidebar,
                     permissions   = allGrantedKeys,
                     permissionDetails = new List<object>(),
-                    accessSource  = "TenantMenuPermissions"
+                    accessSource  = "AdministrativeRolePolicy"
                 });
             }
 
