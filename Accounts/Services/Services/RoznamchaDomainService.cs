@@ -279,15 +279,10 @@ public sealed class RoznamchaService(
                 .FirstOrDefaultAsync(x => x.Id == request.EntryStatusId, ct);
             if (statusMeta is null)
                 throw new InvalidOperationException("Status is not configured for this process in Settings / Configuration.");
-            row.EnterStatusId = request.EntryStatusId;
             if (IsApprovedStatusCode(statusMeta.Code))
-            {
-                row.IsApproved = true;
-                row.IsLocked = true;
-                if (string.IsNullOrWhiteSpace(row.BankLtRef))
-                    row.IsSettled = false;
-            }
-            else if (statusMeta.Code is "ENTERED" or "VERIFIED")
+                return await ApproveAsync(id, ct, request.Remarks);
+            row.EnterStatusId = request.EntryStatusId;
+            if (statusMeta.Code is "ENTERED" or "VERIFIED")
             {
                 // The grid uses these flags before the status ID when displaying the row.
                 row.IsApproved = false;
@@ -329,7 +324,7 @@ public sealed class RoznamchaService(
     {
         var row = await db.RoznamchaEntries.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Transaction was not found.");
-        if (await HasActiveSettlementAsync(row, ct))
+        if (row.IsSettled || await HasActiveSettlementAsync(row, ct))
             throw new InvalidOperationException("Settled transaction cannot be approved again. Reverse its settlement through the authorized Unsettle workflow first.");
 
         var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, row.RoznamchaTypeId, ct);
@@ -342,15 +337,11 @@ public sealed class RoznamchaService(
         if (row.IsApproved && row.EnterStatusId == approvedStatusId)
             return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Approved transaction could not be reloaded.");
 
-        // Old LTAccount updates the current row and its process log to the same status.
-        // Keep these values in one SaveChanges call so the log can never say Approved while
-        // the grid row remains Verified.
+        // Record approval even when this same save also settles the journal.
         row.EnterStatusId = approvedStatusId;
         row.IsApproved = true;
         // Live old ApprovedSelectedEntry locks the row when status becomes Approved.
         row.IsLocked = true;
-        if (string.IsNullOrWhiteSpace(row.BankLtRef))
-            row.IsSettled = false;
         row.UpdatedByUserId = current.UserId;
         row.UpdatedOnUtc = DateTime.UtcNow;
 
@@ -364,6 +355,7 @@ public sealed class RoznamchaService(
             ProcessedByUserId = current.UserId,
             ProcessedOnUtc = DateTime.UtcNow
         });
+        await RozApprovalSettlement.TryMatchAsync(db, row, processName, current.UserId, ct);
         await db.SaveChangesAsync(ct);
         return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Approved transaction could not be reloaded.");
     }
@@ -396,10 +388,9 @@ public sealed class RoznamchaService(
             x.TenantId == current.TenantId &&
             !x.IsDeleted &&
             !x.IsSettled &&
+            !x.IsMatchedCopay &&
             x.IsShow &&
             x.RoznamchaTypeId == roznamchaTypeId &&
-            ((x.FromAccountId.HasValue && statementAccountIds.Contains(x.FromAccountId.Value)) ||
-             (x.ToAccountId.HasValue && statementAccountIds.Contains(x.ToAccountId.Value))) &&
             approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId &&
             !db.BankStatements.Any(bank =>
                 bank.MatchedRoznamchaEntryId == x.Id && bank.IsSettled));
@@ -410,6 +401,16 @@ public sealed class RoznamchaService(
         else
             query = query.Where(x => x.TransDate >= dateFrom && x.TransDate <= dateTo);
 
+        // A pending billing receipt can still point to a clearing account until its credit is found.
+        var billingCategory = processName == "Receipt"
+            ? await BillingCategoryResolver.ResolveBillingCategoryIdAsync(db, current.TenantId, ct) : null;
+        var billingIds = billingCategory.HasValue
+            ? await BillingCategoryResolver.ApplyBillingCategoryFilter(query, db, current.TenantId, billingCategory.Value)
+                .Where(x => x.UsdAmount > 0).Select(x => x.Id).ToListAsync(ct)
+            : new List<long>();
+        query = query.Where(x => billingIds.Contains(x.Id) ||
+            (x.FromAccountId.HasValue && statementAccountIds.Contains(x.FromAccountId.Value)) ||
+            (x.ToAccountId.HasValue && statementAccountIds.Contains(x.ToAccountId.Value)));
         // Old ledger order is TransDate, Id.
         var entries = await query.OrderBy(x => x.TransDate).ThenBy(x => x.Id).ToListAsync(ct);
         if (entries.Count == 0)
@@ -436,50 +437,26 @@ public sealed class RoznamchaService(
                 .Distinct()
                 .ToList();
 
-            BankStatement? bankMatch = null;
-            foreach (var accountId in accountIds)
+            var billing = billingIds.Contains(entry.Id);
+            BankStatement? bankMatch = billing
+                ? await RozApprovalSettlement.FindBillingMatchAsync(db, entry, automatic: false, ct) : null;
+            if (!billing)
             {
-                bankMatch = await FindBankStatementMatchAsync(entry, accountId, consumedBankIds, ct);
-                if (bankMatch != null)
-                    break;
+                foreach (var accountId in accountIds)
+                {
+                    bankMatch = await FindBankStatementMatchAsync(entry, accountId, consumedBankIds, ct);
+                    if (bankMatch != null) break;
+                }
             }
 
             // A legacy instrument lookup can also return a line already linked to another journal.
-            if (bankMatch == null || consumedBankIds.Contains(bankMatch.Id) ||
+            if (bankMatch == null || bankMatch.IsSettled || consumedBankIds.Contains(bankMatch.Id) ||
                 (bankMatch.MatchedRoznamchaEntryId.HasValue && bankMatch.MatchedRoznamchaEntryId != entry.Id))
                 continue;
 
-            // Live old settle writes Settled 20 on both the journal row and the bank line.
-            var nextStatusId = settledStatusId;
-            var bankRef = bankMatch.ReferenceNumber ?? bankMatch.BankRef ?? bankMatch.TransactionReferenceNumber;
-            bankMatch.IsSettled = true;
-            bankMatch.IsMatched = true;
-            bankMatch.MatchedRoznamchaEntryId = entry.Id;
-            var rozRef = string.IsNullOrWhiteSpace(entry.Ref) ? $"Entry #{entry.Id}" : entry.Ref.Trim();
-            bankMatch.Remarks = Clean(rozRef, 2000);
-            bankMatch.AccountNumber = Clean(rozRef, 50);
-            bankMatch.UpdatedByUserId = current.UserId;
-            bankMatch.UpdatedOnUtc = DateTime.UtcNow;
+            RozApprovalSettlement.Apply(db, entry, bankMatch, settledStatusId, current.UserId, billing,
+                Clean(comments, 2000), automatic: false);
             consumedBankIds.Add(bankMatch.Id);
-
-            entry.BankLtRef = bankRef;
-            entry.IsSettled = true;
-            entry.IsApproved = true;
-            entry.IsLocked = true;
-            entry.EnterStatusId = nextStatusId;
-            entry.UpdatedByUserId = current.UserId;
-            entry.UpdatedOnUtc = DateTime.UtcNow;
-
-            db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
-            {
-                TenantId = current.TenantId,
-                RoznamchaEntryId = entry.Id,
-                Action = "SettledBank",
-                Notes = Clean(comments ?? $"Matched bank statement {bankMatch.ReferenceNumber ?? bankMatch.Id.ToString()}", 2000),
-                StatusId = nextStatusId,
-                ProcessedByUserId = current.UserId,
-                ProcessedOnUtc = DateTime.UtcNow
-            });
             matched++;
         }
 
@@ -624,7 +601,7 @@ public sealed class RoznamchaService(
 
             var notApproved = selected.Where(x => !x.IsSettled && !IsApprovedStatus(x, approvedStatusId)).ToList();
             if (notApproved.Count > 0)
-                return "Settle requires Approved status (legacy status 18). Use Process on the selected row(s) first, or pick rows that are already Approved.";
+                return "Manual Settle requires Approved status. Use Approve first, or select pending Approved rows.";
         }
         else
         {
@@ -659,13 +636,14 @@ public sealed class RoznamchaService(
         HashSet<long> consumedBankIds,
         CancellationToken ct)
     {
-        // Old instrument branch: InstrumentNo != null matches the first bank row
-        // with that instrument on this account. No amount, date, or unsettled filter.
-        if (entry.InstrumentNo != null)
+        // A manual retry must not reclaim a line consumed by an earlier approval.
+        if (!string.IsNullOrWhiteSpace(entry.InstrumentNo))
         {
             return await db.BankStatements
                 .Where(x => x.TenantId == current.TenantId
                     && x.ChartAccountId == chartAccountId
+                    && !x.IsSettled && !x.IsMatched && !x.IsReversal && x.MatchedRoznamchaEntryId == null
+                    && !consumedBankIds.Contains(x.Id)
                     && x.InstrumentNo == entry.InstrumentNo)
                 .OrderBy(x => x.Id)
                 .FirstOrDefaultAsync(ct);
@@ -677,8 +655,8 @@ public sealed class RoznamchaService(
             .Where(x => x.TenantId == current.TenantId
                 && x.ChartAccountId == chartAccountId
                 && x.PostingDate == entry.TransDate
-                && (x.MatchedRoznamchaEntryId == null || x.MatchedRoznamchaEntryId == entry.Id)
-                && !x.IsSettled)
+                && x.MatchedRoznamchaEntryId == null
+                && !x.IsSettled && !x.IsMatched && !x.IsReversal)
             .OrderBy(x => x.Id)
             .ToListAsync(ct);
 

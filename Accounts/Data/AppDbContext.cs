@@ -2477,6 +2477,9 @@ namespace Accounts.Data
             builder.Entity<BankStatement>(e =>
             {
                 e.ToTable(tb => tb.HasTrigger("trg_BankSettleHold_BankStatements"));
+                // Simultaneous approval and manual settlement must not both claim the same line.
+                e.Property(x => x.IsSettled).IsConcurrencyToken();
+                e.Property(x => x.MatchedRoznamchaEntryId).IsConcurrencyToken();
                 e.HasIndex(x => new { x.TenantId, x.StatementDate });
                 e.HasIndex(x => new { x.TenantId, x.IsMatched });
                 e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Restrict);

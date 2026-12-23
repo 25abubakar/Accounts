@@ -971,6 +971,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         var approved = status.Code.Equals("APPROVED", StringComparison.OrdinalIgnoreCase) ||
                        status.Code.Equals("APPROVE", StringComparison.OrdinalIgnoreCase);
+        var autoSettledCount = 0;
+        var updatedCount = 0;
         foreach (var entry in entries)
         {
             var processName = await RoznamchaStatusCatalog.ProcessForEntryAsync(_db, entry.RoznamchaTypeId, ct);
@@ -978,12 +980,13 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 return BadRequest(ApiResponse<object?>.Fail("Selected status is not configured for this entry's process."));
             if (entry.IsLocked && entry.EnterStatusId != request.EntryStatusId)
                 return BadRequest(ApiResponse<object?>.Fail($"Locked entry {entry.Ref ?? entry.Id.ToString()} cannot be changed."));
+            if (approved && processName != null && entry.IsApproved && entry.EnterStatusId == request.EntryStatusId)
+                continue;
             entry.EnterStatusId = request.EntryStatusId;
             if (approved)
             {
                 entry.IsApproved = true;
-                if (!entry.IsSettled)
-                    entry.IsLocked = false;
+                entry.IsLocked = processName != null;
             }
             entry.UpdatedByUserId = userId;
             entry.UpdatedOnUtc = DateTime.UtcNow;
@@ -994,9 +997,13 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 StatusId = request.EntryStatusId,
                 ProcessedByUserId = userId
             });
+            if (approved && await RozApprovalSettlement.TryMatchAsync(_db, entry, processName, userId, ct))
+                autoSettledCount++;
+            updatedCount++;
         }
-        await _db.SaveChangesAsync(ct);
-        return Ok(ApiResponse<object>.Ok(new { updatedCount = entries.Count }, $"{entries.Count} entry(s) updated successfully."));
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException) { return Conflict(ApiResponse<object?>.Fail("A bank line or entry changed. Refresh and try again.")); }
+        return Ok(ApiResponse<object>.Ok(new { updatedCount, autoSettledCount }, $"{updatedCount} entry(s) updated successfully."));
     }
 
     [HttpPost("receipt-roz/{id:long}/attachments")]
@@ -1203,6 +1210,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
         var missing = ids.Except(entries.Select(x => x.Id)).Count();
         var useApproveWorkflow = requiredAction == "APPROVE";
         var processedCount = 0;
+        var autoSettledCount = 0;
         var skippedAlreadyApproved = 0;
         var failures = new List<string>();
 
@@ -1227,8 +1235,13 @@ public sealed class AccountsRoznamchaController : ControllerBase
 
                 try
                 {
-                    await _transactions.ApproveAsync(entry.Id, ct, request.Comments);
+                    var approved = await _transactions.ApproveAsync(entry.Id, ct, request.Comments);
+                    if (approved.IsSettled) autoSettledCount++;
                     processedCount++;
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    return Conflict(ApiResponse<object?>.Fail($"{processedCount} approved. {label} or its bank line changed. Refresh before retrying."));
                 }
                 catch (InvalidOperationException ex)
                 {
@@ -1268,6 +1281,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
             return BadRequest(ApiResponse<object?>.Fail(failures[0]));
 
         var message = $"{processedCount} {entryLabel}(s) processed successfully.";
+        if (useApproveWorkflow)
+            message = $"{processedCount} {entryLabel}(s) approved. {autoSettledCount} auto-settled, {processedCount - autoSettledCount} remain Approved.";
         if (skippedAlreadyApproved > 0)
             message += $" {skippedAlreadyApproved} row(s) were already Approved and were skipped.";
         if (failures.Count > 0)
@@ -1276,7 +1291,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
             message += $" {missing} selected row(s) were not found.";
 
         return Ok(ApiResponse<object>.Ok(
-            new { processedCount, skippedCount = missing + skippedAlreadyApproved, failureCount = failures.Count },
+            new { processedCount, autoSettledCount, skippedCount = missing + skippedAlreadyApproved, failureCount = failures.Count },
             message));
     }
 
@@ -1306,6 +1321,10 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 request.DateTo,
                 request.Comments,
                 ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(ApiResponse<object?>.Fail("A bank line or entry changed. Refresh and retry pending entries."));
         }
         catch (InvalidOperationException ex)
         {
