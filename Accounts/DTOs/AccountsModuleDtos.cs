@@ -449,6 +449,7 @@ public sealed class UpdateRoznamchaStatusRequest
     public bool? IsShownHidden { get; set; }
     public bool? IsLocked { get; set; }
     public string? Remarks { get; set; }
+    public string? PinCode { get; set; }
 }
 
 public sealed class EntryAttachmentDto
@@ -491,6 +492,7 @@ public sealed class BulkRoznamchaStatusRequest
     public int EntryStatusId { get; set; }
     public string? Comments { get; set; }
     public bool LockWhenApproved { get; set; }
+    public string? PinCode { get; set; }
 }
 
 public sealed class RoznamchaUpdateListRow

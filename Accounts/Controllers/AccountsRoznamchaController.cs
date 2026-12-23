@@ -512,12 +512,19 @@ public sealed class AccountsRoznamchaController : ControllerBase
             return Forbid();
 
         var actions = await MyRozAuthorities(processName).Select(a => a.ActionCode).ToListAsync(ct);
+        var processCode = ProcessWorkflowPinRules.RozProcessCode(processName);
+        var tenantId = _tenant.RequiredTenantId;
         return Ok(ApiResponse<object>.Ok(new
         {
             canProcess = actions.Contains("PROCESS"),
             canApprove = actions.Contains("APPROVE"),
             canSettle = actions.Contains("SETTLE"),
-            canUnsettle = actions.Contains("UNSETTLE") && await HasActionAsync(route, "EDIT", ct)
+            canUnsettle = actions.Contains("UNSETTLE") && await HasActionAsync(route, "EDIT", ct),
+            pinProcess = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "PROCESS", ct),
+            pinApprove = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "APPROVE", ct),
+            pinSettle = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "SETTLE", ct),
+            pinUnsettle = processName == "Payment" &&
+                await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, "PAYMENT_ROZ_REVERSE", "UNSETTLE", ct)
         }));
     }
 
@@ -948,6 +955,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
             if (action == null || !await HasActionAsync(route, "VIEW", ct) ||
                 !await MyRozAuthorities(module).AnyAsync(a => a.ActionCode == action, ct))
                 return Forbid();
+            var pinError = await GuardRozPinAsync(ProcessWorkflowPinRules.RozProcessCode(module), action, request.PinCode, ct);
+            if (pinError != null) return pinError;
         }
         var settledStatusIds = await RoznamchaStatusCatalog.Query(_db)
             .Where(status => status.Code == "SETTLED" || status.Name == "Settled")
@@ -1199,6 +1208,9 @@ public sealed class AccountsRoznamchaController : ControllerBase
             return BadRequest(ApiResponse<object?>.Fail("Use Settle or Delete for this status."));
         if (!await MyRozAuthorities(processName).AnyAsync(a => a.ActionCode == requiredAction, ct))
             return Forbid();
+        var processPinError = await GuardRozPinAsync(
+            ProcessWorkflowPinRules.RozProcessCode(processName), requiredAction, request.PinCode, ct);
+        if (processPinError != null) return processPinError;
 
         var tenantId = _tenant.RequiredTenantId;
         var entries = await _db.RoznamchaEntries
@@ -1304,6 +1316,9 @@ public sealed class AccountsRoznamchaController : ControllerBase
     {
         if (!await MyRozAuthorities(processName).AnyAsync(a => a.ActionCode == "SETTLE", ct))
             return Forbid();
+        var settlePinError = await GuardRozPinAsync(
+            ProcessWorkflowPinRules.RozProcessCode(processName), "SETTLE", request.PinCode, ct);
+        if (settlePinError != null) return settlePinError;
         var selectedIds = request.Ids.Where(id => id > 0).Distinct().ToList();
         if (request.Ids.Count > 0 && selectedIds.Count == 0)
             return BadRequest(ApiResponse<object?>.Fail("Select a valid entry before settling."));
@@ -1388,11 +1403,19 @@ public sealed class AccountsRoznamchaController : ControllerBase
             {
                 message = "Unsettle is not assigned to you in Workflow Authorities > Payment Roz > Unsettle."
             });
-        if (string.IsNullOrWhiteSpace(authority.PinHash))
-            return Conflict(new { message = "Configure your Payment Roz Reverse PIN in Workflow Authorities before continuing." });
-        return ProcessAuthorityPinHasher.Verify(pinCode?.Trim() ?? string.Empty, authority.PinHash)
-            ? null
-            : BadRequest(new { message = "Invalid Payment Roz Reverse security PIN." });
+        var pin = await ProcessWorkflowPinRules.CheckAsync(
+            _db, _tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier),
+            "PAYMENT_ROZ_REVERSE", "UNSETTLE", pinCode, "Payment Roz Reverse", ct);
+        return pin.Allowed ? null : StatusCode(pin.StatusCode, new { message = pin.Message });
+    }
+
+    private async Task<IActionResult?> GuardRozPinAsync(string processCode, string actionCode, string? pinCode, CancellationToken ct)
+    {
+        var label = $"{processCode.Replace('_', ' ')} {actionCode}";
+        var pin = await ProcessWorkflowPinRules.CheckAsync(
+            _db, _tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier),
+            processCode, actionCode, pinCode, label, ct);
+        return pin.Allowed ? null : StatusCode(pin.StatusCode, ApiResponse<object?>.Fail(pin.Message ?? "PIN verification failed."));
     }
 }
 
@@ -1401,6 +1424,7 @@ public sealed class ProcessReceiptRozRequest
     public List<long> Ids { get; set; } = [];
     public int? EntryStatusId { get; set; }
     public string? Comments { get; set; }
+    public string? PinCode { get; set; }
 }
 
 public sealed class SettleReceiptRozRequest
@@ -1410,6 +1434,7 @@ public sealed class SettleReceiptRozRequest
     public DateOnly DateTo { get; set; }
     public int? EntryStatusId { get; set; }
     public string? Comments { get; set; }
+    public string? PinCode { get; set; }
 }
 
 public sealed class UnsettlePaymentRozRequest

@@ -564,16 +564,11 @@ public sealed class AttendanceController : ControllerBase
         if (await HasLockedPayrollAsync(dto.PersonId, dto.Year, dto.Month, ct))
             return Conflict(new { message = "This payroll is already in review or finalized. Reopen the payroll before approving its deduction adjustment." });
 
-        var currentStaffId = await CurrentStaffIdAsync(ct);
-        var pinAuthority = currentStaffId.HasValue
-            ? await _db.ProcessActionAuthorities.AsNoTracking().SingleOrDefaultAsync(authority =>
-                authority.StaffId == currentStaffId.Value && authority.ProcessCode == "DEDUCTION" &&
-                authority.ActionCode == "APPROVE" && authority.IsActive, ct)
-            : null;
-        if (string.IsNullOrWhiteSpace(pinAuthority?.PinHash))
-            return Conflict(new { message = "Configure your Deduction Adjustment PIN in Workflow Authorities before approval." });
-        if (!ProcessAuthorityPinHasher.Verify(dto.PinCode?.Trim() ?? string.Empty, pinAuthority.PinHash))
-            return BadRequest(new { message = "Invalid Deduction Adjustment security PIN." });
+        var deductionPin = await ProcessWorkflowPinRules.CheckAsync(
+            _db, _tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier),
+            "DEDUCTION", "APPROVE", dto.PinCode, "Deduction Adjustment", ct);
+        if (!deductionPin.Allowed)
+            return StatusCode(deductionPin.StatusCode, new { message = deductionPin.Message });
 
         var record = await _db.AttendanceMonthlySettlements
             .FirstOrDefaultAsync(s => s.PersonId == dto.PersonId 

@@ -145,7 +145,48 @@ public sealed class ProcessCategoryApproversController : ControllerBase
                     IsCurrentUser = reader.GetBoolean(reader.GetOrdinal("IsCurrentUser"))
                 }, ct);
 
-        return Ok(new { categories, assignments, actionAuthorities });
+        var pinPolicies = await ProcessWorkflowPinRules.ListAsync(_db, tenantId, ct);
+        return Ok(new { categories, assignments, actionAuthorities, pinPolicies });
+    }
+
+    [HttpGet("pin-policies")]
+    public async Task<IActionResult> GetPinPolicies(CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue) return Forbid();
+        return Ok(await ProcessWorkflowPinRules.ListAsync(_db, _tenant.TenantId.Value, ct));
+    }
+
+    [HttpPut("pin-policies")]
+    public async Task<IActionResult> UpdatePinPolicy([FromBody] UpdateWorkflowPinPolicyDto dto, CancellationToken ct)
+    {
+        var denied = await Guard("EDIT", ct); if (denied != null) return denied;
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue) return Forbid();
+        var processCode = NormalizeProcessCode(dto.ProcessCode);
+        var actionCode = NormalizeActionCode(dto.ActionCode);
+        if (processCode == null || actionCode == null || !IsValidProcessAction(processCode, actionCode))
+            return BadRequest(new { message = "Select a valid workflow action before changing its PIN requirement." });
+
+        var tenantId = _tenant.RequiredTenantId;
+        var row = await _db.WorkflowPinPolicies.SingleOrDefaultAsync(item =>
+            item.TenantId == tenantId && item.ProcessCode == processCode && item.ActionCode == actionCode, ct);
+        if (row == null)
+        {
+            row = new WorkflowPinPolicy { TenantId = tenantId, ProcessCode = processCode, ActionCode = actionCode };
+            _db.WorkflowPinPolicies.Add(row);
+        }
+        row.Required = dto.Required;
+        row.UpdatedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "";
+        row.UpdatedOnUtc = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        return Ok(new
+        {
+            message = dto.Required
+                ? "PIN is now required for this action. Assigned staff must set their PIN before they can continue."
+                : "PIN is no longer required for this action.",
+            processCode,
+            actionCode,
+            required = dto.Required
+        });
     }
 
     [HttpGet("staff")]
@@ -363,7 +404,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
             row.Id == id && row.TenantId == _tenant.RequiredTenantId && row.StaffId == staffId.Value && row.IsActive, ct);
         if (authority == null)
             return NotFound(new { message = "This workflow authority is not assigned to your account." });
-        if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
+        if (!await ProcessWorkflowPinRules.IsRequiredAsync(_db, _tenant.RequiredTenantId, authority.ProcessCode, authority.ActionCode, ct))
             return BadRequest(new { message = "This workflow stage does not require a security PIN." });
 
         var newPin = dto.NewPin?.Trim() ?? string.Empty;
@@ -399,7 +440,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
             row.Id == id && row.TenantId == _tenant.RequiredTenantId && row.StaffId == staffId.Value && row.IsActive, ct);
         if (authority == null)
             return NotFound(new { message = "This workflow authority is not assigned to your account." });
-        if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
+        if (!await ProcessWorkflowPinRules.IsRequiredAsync(_db, _tenant.RequiredTenantId, authority.ProcessCode, authority.ActionCode, ct))
             return BadRequest(new { message = "This workflow stage does not use a security PIN." });
         if (string.IsNullOrWhiteSpace(authority.PinHash))
             return Conflict(new { message = "No PIN has been configured for this stage yet." });
@@ -420,7 +461,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
 
         var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(row => row.Id == id && row.TenantId == _tenant.RequiredTenantId, ct);
         if (authority == null) return NotFound(new { message = "Process authority assignment not found." });
-        if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
+        if (!await ProcessWorkflowPinRules.IsRequiredAsync(_db, _tenant.RequiredTenantId, authority.ProcessCode, authority.ActionCode, ct))
             return BadRequest(new { message = "This workflow stage does not require a security PIN." });
 
         authority.PinHash = ProcessAuthorityPinHasher.Hash(pin);
@@ -624,4 +665,11 @@ public sealed class UpdateAuthorityPinDto
 public sealed class InitializeAuthorityPinDto
 {
     public string? Pin { get; set; }
+}
+
+public sealed class UpdateWorkflowPinPolicyDto
+{
+    public string ProcessCode { get; set; } = string.Empty;
+    public string ActionCode { get; set; } = string.Empty;
+    public bool Required { get; set; }
 }

@@ -89,6 +89,7 @@ public sealed class BillingSettleRequest
     public DateOnly? DateFrom { get; set; }
     public DateOnly? DateTo { get; set; }
     public string? Remarks { get; set; }
+    public string? PinCode { get; set; }
 }
 
 public sealed class BillingTransferAccountRequest
@@ -114,6 +115,7 @@ public sealed class BillingStatusUpdateRequest
     public int StatusId { get; set; }
     public string? Remarks { get; set; }
     public string? PolicyNumber { get; set; }
+    public string? PinCode { get; set; }
 }
 
 // ── Child 2: Claims DTOs ───────────────────────────────────────────────────────

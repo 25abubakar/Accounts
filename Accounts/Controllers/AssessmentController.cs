@@ -247,19 +247,10 @@ public sealed class AssessmentController : ControllerBase
         var tenantId = access.Context!.Value.TenantId;
         var approverUserId = access.Context.Value.UserId;
 
-        var approverStaffId = await _db.Persons.AsNoTracking()
-            .Where(person => person.IdentityUserId == approverUserId && person.Staff != null)
-            .Select(person => (Guid?)person.Staff!.StaffId)
-            .FirstOrDefaultAsync(ct);
-        var pinAuthority = approverStaffId.HasValue
-            ? await _db.ProcessActionAuthorities.AsNoTracking().SingleOrDefaultAsync(authority =>
-                authority.StaffId == approverStaffId.Value && authority.ProcessCode == "ASSESSMENT" &&
-                authority.ActionCode == "PAY" && authority.IsActive, ct)
-            : null;
-        if (string.IsNullOrWhiteSpace(pinAuthority?.PinHash))
-            return Conflict(new { message = "Configure your Final Assessment Pay PIN in Workflow Authorities before approval." });
-        if (!ProcessAuthorityPinHasher.Verify(dto.PinCode?.Trim() ?? string.Empty, pinAuthority.PinHash))
-            return BadRequest(new { message = "Invalid Final Assessment security PIN." });
+        var assessmentPin = await ProcessWorkflowPinRules.CheckAsync(
+            _db, tenantId, approverUserId, "ASSESSMENT", "PAY", dto.PinCode, "Final Assessment Pay", ct);
+        if (!assessmentPin.Allowed)
+            return StatusCode(assessmentPin.StatusCode, new { message = assessmentPin.Message });
 
         await AssessmentSchema.EnsureCurrentAsync(_db);
 

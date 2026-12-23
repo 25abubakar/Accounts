@@ -134,6 +134,11 @@ public sealed class BillingReceiptRozController : ControllerBase
         if (!await BillingCategoryResolver.IsBillingRozEnabledAsync(_db, _tenant.RequiredTenantId, ct))
             return BadRequest(new { message = "Billing Receipt (ROZ) is not configured for this company." });
 
+        var pin = await ProcessWorkflowPinRules.CheckAsync(
+            _db, _tenant.RequiredTenantId, UserId(), "RECEIPT_ROZ", "SETTLE", request.PinCode, "Receipt Roz SETTLE", ct);
+        if (!pin.Allowed)
+            return StatusCode(pin.StatusCode, new { success = false, message = pin.Message });
+
         var count = await _billing.SettleReceiptRozAsync(_tenant.RequiredTenantId, request, UserId(), ct);
         return Ok(new { success = true, count, message = $"{count} entry(ies) settled successfully." });
     }
@@ -154,6 +159,19 @@ public sealed class BillingReceiptRozController : ControllerBase
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
             return Forbid();
+
+        var statusCode = await RoznamchaStatusCatalog.Query(_db, "Receipt")
+            .Where(status => status.Id == request.StatusId)
+            .Select(status => status.Code)
+            .FirstOrDefaultAsync(ct);
+        var action = RozWorkflowAccess.StatusAction(statusCode);
+        if (action != null)
+        {
+            var pin = await ProcessWorkflowPinRules.CheckAsync(
+                _db, _tenant.RequiredTenantId, UserId(), "RECEIPT_ROZ", action, request.PinCode, $"Receipt Roz {action}", ct);
+            if (!pin.Allowed)
+                return StatusCode(pin.StatusCode, new { success = false, message = pin.Message });
+        }
 
         var ok = await _billing.UpdateStatusAsync(_tenant.RequiredTenantId, id, request.StatusId, request.Remarks, UserId(), ct);
         return ok ? Ok(new { success = true, message = "Status updated." }) : NotFound(new { success = false, message = "Entry was not found." });

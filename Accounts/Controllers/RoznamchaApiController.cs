@@ -66,15 +66,31 @@ public sealed class RoznamchaApiController(IRoznamchaService service, ILibrarySe
             if (action == null) return BadRequest(ApiResponse<object?>.Fail("Invalid workflow status."));
         }
         if (!await CanChangeStatus(id, action, ct)) return Forbid();
+        var pinError = await GuardPinAsync(id, action, request.PinCode, ct);
+        if (pinError != null) return pinError;
         return await Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.UpdateStatusAsync(id, request, ct), "Transaction status updated successfully."));
     }
 
     [HttpPost("{id:long}/approve")]
     [Idempotent]
-    public async Task<IActionResult> Approve(long id, CancellationToken ct)
+    public async Task<IActionResult> Approve(long id, [FromBody] UpdateRoznamchaStatusRequest? request, CancellationToken ct)
     {
         if (!await CanChangeStatus(id, "APPROVE", ct)) return Forbid();
+        var pinError = await GuardPinAsync(id, "APPROVE", request?.PinCode, ct);
+        if (pinError != null) return pinError;
         return await Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.ApproveAsync(id, ct), "Transaction approved successfully."));
+    }
+
+    private async Task<IActionResult?> GuardPinAsync(long id, string action, string? pinCode, CancellationToken ct)
+    {
+        var type = await db.RoznamchaEntries.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted)
+            .Select(x => x.RoznamchaTypeId).SingleOrDefaultAsync(ct);
+        var module = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, type, ct);
+        if (module == null) return null;
+        var pin = await ProcessWorkflowPinRules.CheckAsync(
+            db, tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier),
+            ProcessWorkflowPinRules.RozProcessCode(module), action, pinCode, $"{module} Roz {action}", ct);
+        return pin.Allowed ? null : StatusCode(pin.StatusCode, ApiResponse<object?>.Fail(pin.Message ?? "PIN verification failed."));
     }
 
     private async Task<bool> CanChangeStatus(long id, string action, CancellationToken ct)

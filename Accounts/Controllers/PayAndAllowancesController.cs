@@ -453,6 +453,7 @@ public sealed class PayAndAllowancesController(
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
         var authorityDenied = await GuardPayrollAuthority("CREATE", ct); if (authorityDenied != null) return authorityDenied;
+        var pinDenied = await GuardPayrollPin("CREATE", dto.PinCode, ct); if (pinDenied != null) return pinDenied;
         var error = await ValidatePayrollAsync(dto, ct); if (error != null) return BadRequest(new { message = error });
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier); if (string.IsNullOrWhiteSpace(userId)) return Forbid();
         try
@@ -469,6 +470,7 @@ public sealed class PayAndAllowancesController(
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
         var authorityDenied = await GuardPayrollAuthority("CREATE", ct); if (authorityDenied != null) return authorityDenied;
+        var pinDenied = await GuardPayrollPin("CREATE", dto.PinCode, ct); if (pinDenied != null) return pinDenied;
         var row = await db.PayrollRuns.SingleOrDefaultAsync(x => x.Id == id, ct); if (row == null) return NotFound();
         if (!row.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase)) return Conflict(new { message = "Only a Draft payroll run can be edited." });
         var error = await ValidatePayrollAsync(dto, ct); if (error != null) return BadRequest(new { message = error });
@@ -821,10 +823,11 @@ public sealed class PayAndAllowancesController(
 
     [HttpPost("payroll-runs/{id:long}/process")]
     [Idempotent]
-    public async Task<IActionResult> ProcessPayroll(long id, CancellationToken ct)
+    public async Task<IActionResult> ProcessPayroll(long id, [FromBody] PayrollApprovalPinDto? dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
         var authorityDenied = await GuardPayrollAuthority("VERIFY", ct); if (authorityDenied != null) return authorityDenied;
+        var pinDenied = await GuardPayrollPin("VERIFY", dto?.PinCode, ct); if (pinDenied != null) return pinDenied;
         var run = await db.PayrollRuns.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, ct);
         if (run == null) return NotFound();
         if (!run.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase))
@@ -1051,10 +1054,11 @@ public sealed class PayAndAllowancesController(
     /// </summary>
     [HttpPost("payroll-runs/{id:long}/reopen-empty")]
     [Idempotent]
-    public async Task<IActionResult> ReopenEmptyPayroll(long id, CancellationToken ct)
+    public async Task<IActionResult> ReopenEmptyPayroll(long id, [FromBody] PayrollApprovalPinDto? dto, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "EDIT", ct); if (denied != null) return denied;
         var authorityDenied = await GuardPayrollAuthority("CREATE", ct); if (authorityDenied != null) return authorityDenied;
+        var pinDenied = await GuardPayrollPin("CREATE", dto?.PinCode, ct); if (pinDenied != null) return pinDenied;
         var run = await db.PayrollRuns.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, ct);
         if (run == null) return NotFound();
         if (run.Lines.Count > 0)
@@ -1929,7 +1933,7 @@ public sealed class PayAndAllowancesController(
 
     private async Task<IActionResult?> GuardPayrollPin(string actionCode, string? pinCode, CancellationToken ct)
     {
-        if (!ProcessWorkflowPinRules.PayrollRequiresPin(actionCode)) return null;
+        if (!await ProcessWorkflowPinRules.IsRequiredAsync(db, tenant.RequiredTenantId, "PAYROLL", actionCode, ct)) return null;
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (string.IsNullOrWhiteSpace(userId)) return Forbid();
         var staffId = await db.Persons.AsNoTracking()
