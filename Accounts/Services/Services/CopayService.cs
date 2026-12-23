@@ -19,7 +19,8 @@ public sealed class CopayService(
 {
     private const int LegacyCopayCategoryId = 54;
     private const int LegacyBillingCategoryId = 37;
-    private const int BillingMatchForwardDays = 15;
+    /// <summary>Legacy SettledCopayEntryWithBillingRoz searches billing TransDate up to 29 days before IMS date.</summary>
+    private const int BillingMatchBackwardDays = 29;
     private const int LegacyCopayHoldingAccountId = 1567;
     private const int LegacyCopayMerchantClearingAccountId = 1568;
     private const int LegacyCopayMerchantAccountId = 3608;
@@ -1361,25 +1362,25 @@ public sealed class CopayService(
 
         foreach (var entry in entries)
         {
-            var amount = entry.UsdAmount ?? entry.Amount ?? 0;
+            var amount = entry.UsdAmount ?? 0m;
             if (amount <= 0) continue;
 
             RoznamchaEntry? billingMatch = billingCandidates.FirstOrDefault(b =>
                 !b.IsMatchedCopay
                 && !b.IsSettled
-                && (b.UsdAmount ?? b.Amount ?? 0) == amount
+                && (b.UsdAmount ?? 0m) == amount
                 && b.TransDate == entry.TransDate);
 
             if (billingMatch == null)
             {
-                for (var dayOffset = 1; dayOffset < BillingMatchForwardDays; dayOffset++)
+                for (var dayOffset = 1; dayOffset < BillingMatchBackwardDays; dayOffset++)
                 {
-                    var forwardDate = entry.TransDate.AddDays(dayOffset);
+                    var billingDate = entry.TransDate.AddDays(-dayOffset);
                     billingMatch = billingCandidates.FirstOrDefault(b =>
                         !b.IsMatchedCopay
                         && !b.IsSettled
-                        && (b.UsdAmount ?? b.Amount ?? 0) == amount
-                        && b.TransDate == forwardDate);
+                        && (b.UsdAmount ?? 0m) == amount
+                        && b.TransDate == billingDate);
                     if (billingMatch != null) break;
                 }
             }
@@ -2945,7 +2946,7 @@ public sealed class CopayService(
                     .Select(x => (int?)x.Id).FirstOrDefaultAsync(ct),
             currencyId.Value,
             receiptTypeId.Value,
-            Math.Clamp(settings?.CopayMerchantMatchWindowDays ?? 14, 0, 60),
+            Math.Clamp(settings?.CopayMerchantMatchWindowDays ?? 15, 0, 60),
             Math.Clamp(settings?.CopayBankMatchWindowDays ?? 6, 0, 30));
     }
 

@@ -103,64 +103,31 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
         {
             await using var transaction = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
 
-            var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);
-            if (!billingCategoryId.HasValue)
-            {
-                return new RoznamchaBankSettlementResult
-                {
-                    Summary = "Billing category is not configured for this company."
-                };
-            }
-
+            // Legacy LTAccount BillingService.SettledBankEntry: all org receipt rows in range
+            // with UsdAmt > 0 (tenant-scoped here); no billing-category / approved / IsShow gate.
             var receiptTypeId = await _db.AccountsRoznamchaTypes.AsNoTracking()
                 .Where(x => x.Code == "RECEIPT")
                 .Select(x => (int?)x.Id)
                 .FirstOrDefaultAsync(ct) ?? 2;
 
-            var approvedStatusId = await RoznamchaStatusCatalog.Query(_db, "Receipt")
-                .Where(x => x.Code == "APPROVED" || x.Code == "APPROVE")
-                .Select(x => (int?)x.Id)
-                .FirstOrDefaultAsync(ct);
             const int settledStatusId = 20;
 
-            IQueryable<RoznamchaEntry> entryQuery = BillingCategoryResolver.ApplyBillingCategoryFilter(
-                _db.RoznamchaEntries.Where(x =>
-                    x.TenantId == tenantId
-                    && x.RoznamchaTypeId == receiptTypeId
-                    && x.IsShow
-                    && !x.IsDeleted
-                    && !x.IsSettled
-                    && x.TransDate >= dateFrom
-                    && x.TransDate <= dateTo
-                    && ((x.UsdAmount ?? 0m) > 0m || (x.Amount ?? 0m) > 0m)
-                    && (x.IsApproved
-                        || (approvedStatusId.HasValue && x.EnterStatusId == approvedStatusId))),
-                _db,
-                tenantId,
-                billingCategoryId.Value);
+            IQueryable<RoznamchaEntry> entryQuery = _db.RoznamchaEntries.Where(x =>
+                x.TenantId == tenantId
+                && x.RoznamchaTypeId == receiptTypeId
+                && !x.IsDeleted
+                && !x.IsSettled
+                && x.TransDate >= dateFrom
+                && x.TransDate <= dateTo
+                && (x.UsdAmount ?? 0m) > 0m);
 
             if (entryIds is { Count: > 0 })
                 entryQuery = entryQuery.Where(x => entryIds.Contains(x.Id));
 
+            // Old SettledBankEntry loads receipts with no explicit order; SQL returns key order.
             var entries = await entryQuery
-                .OrderBy(x => x.TransDate)
-                .ThenBy(x => x.Id)
+                .OrderBy(x => x.Id)
                 .ToListAsync(ct);
-
-            var pendingStaging = await _db.BillingRoznamchas
-                .Where(x => (x.TenantId == tenantId || x.OrganizationId == tenantId)
-                    && x.isSettled != true
-                    && x.Trans_Date >= dateFrom.ToDateTime(TimeOnly.MinValue)
-                    && x.Trans_Date <= dateTo.ToDateTime(TimeOnly.MaxValue))
-                .ToListAsync(ct);
-
-            // When Roz Excel has pending rows, only settle billing receipts tied to that batch.
-            if (pendingStaging.Count > 0)
-            {
-                entries = entries
-                    .Where(entry => pendingStaging.Any(staging => MatchesStagingRow(entry, staging)))
-                    .ToList();
-            }
 
             var bankRows = await _db.BankStatements
                 .Where(x => x.TenantId == tenantId && !x.IsSettled)
@@ -169,43 +136,11 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
 
             var now = DateTime.UtcNow;
             var matched = 0;
-            var matchedEntries = new List<RoznamchaEntry>();
 
             foreach (var entry in entries)
             {
-                var amount = entry.UsdAmount.GetValueOrDefault() > 0m
-                    ? entry.UsdAmount!.Value
-                    : entry.Amount.GetValueOrDefault();
-                BankStatement? bank = null;
-                // Billing receipts historically keep the cheque/EFT number in either
-                // InstrumentNo or EobCheckNo, depending on how the row was created.
-                var instrument = (entry.InstrumentNo ?? entry.EobCheckNo)?.Trim();
-
-                if (!string.IsNullOrWhiteSpace(instrument))
-                {
-                    bank = bankRows.FirstOrDefault(x =>
-                        !x.IsSettled
-                        && !string.IsNullOrWhiteSpace(x.InstrumentNo)
-                        && string.Equals(x.InstrumentNo.Trim(), instrument, StringComparison.OrdinalIgnoreCase));
-                }
-
-                bank ??= bankRows.FirstOrDefault(x =>
-                    !x.IsSettled
-                    && x.Credit == amount
-                    && x.PostingDate == entry.TransDate);
-
-                if (bank == null)
-                {
-                    for (var day = 1; day <= 29 && bank == null; day++)
-                    {
-                        var matchDate = entry.TransDate.AddDays(day);
-                        bank = bankRows.FirstOrDefault(x =>
-                            !x.IsSettled
-                            && x.Credit == amount
-                            && x.PostingDate == matchDate);
-                    }
-                }
-
+                var openBanks = bankRows.Where(x => !x.IsSettled).ToList();
+                var bank = LegacyAccountBankSettleMatch.PickBilling(entry, openBanks);
                 if (bank == null) continue;
 
                 var statementRef = bank.ReferenceNumber
@@ -219,8 +154,6 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                 entry.BankLtRef = statementRef;
                 entry.EnterStatusId = settledStatusId;
                 entry.IsSettled = true;
-                entry.IsApproved = true;
-                entry.IsLocked = true;
                 entry.IsClosed = false;
                 if (bank.ChartAccountId.HasValue)
                     entry.ToAccountId = bank.ChartAccountId.Value;
@@ -236,30 +169,7 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                     ProcessedByUserId = userId,
                     ProcessedOnUtc = now
                 });
-                matchedEntries.Add(entry);
                 matched++;
-            }
-
-            // The screen is backed by tblBillingRoznamcha, while reconciliation is
-            // performed against RoznamchaEntries. Reflect only confirmed matches in
-            // staging so the grid shows the real bank-settlement outcome after refresh.
-            if (matchedEntries.Count > 0)
-            {
-                var pendingStaged = await _db.BillingRoznamchas
-                    .Where(x => (x.TenantId == tenantId || x.OrganizationId == tenantId)
-                        && x.isSettled != true)
-                    .ToListAsync(ct);
-
-                foreach (var entry in matchedEntries)
-                {
-                    foreach (var stagedRow in pendingStaged.Where(s => s.isSettled != true && MatchesStagingRow(entry, s)))
-                    {
-                        stagedRow.isSettled = true;
-                        stagedRow.StatusId = 20;
-                        stagedRow.UpdatedBy = userId;
-                        stagedRow.UpdatedDate = now;
-                    }
-                }
             }
 
             await _db.SaveChangesAsync(ct);

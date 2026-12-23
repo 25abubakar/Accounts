@@ -103,9 +103,6 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         var settled = statuses.FirstOrDefault(status =>
             status.Name.Equals("Settled", StringComparison.OrdinalIgnoreCase));
 
-        var rowIds = rows.Select(row => row.Id).ToList();
-        // Match legacy Payment/Receipt (ROZ) grids: Settled display follows journal flags only (IsSettled),
-        // not whether a bank statement row is matched/settled. Bank linkage is separate workflow.
         var settledEntryIds = await db.RoznamchaEntries
             .AsNoTracking()
             .Where(entry => entry.TenantId == tenantId
@@ -119,7 +116,15 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
 
         foreach (var row in rows)
         {
-            if (settled is not null && settledEntryIds.Contains(row.Id))
+            // Deleted rows keep the Deleted display status from the list SP.
+            // Rewriting them to Approved made the Status header filter show deleted entries under Approved.
+            if (row.IsDeleted)
+                continue;
+
+            // Legacy grids follow roz isSettled / EnterStatusId; bank link is not required to display Settled.
+            var showSettled = settledEntryIds.Contains(row.Id);
+
+            if (settled is not null && showSettled)
             {
                 ApplyDisplayStatus(row, settled);
                 continue;

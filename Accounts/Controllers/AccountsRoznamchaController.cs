@@ -504,8 +504,8 @@ public sealed class AccountsRoznamchaController : ControllerBase
 
         return Ok(ApiResponse<object>.Ok(new
         {
-            canProcess = await HasPaymentRozWorkflowActionAsync("PROCESS", ct),
-            canSettle = await HasPaymentRozWorkflowActionAsync("SETTLE", ct)
+            canProcess = await HasActionAsync(PaymentRozRoute, "VIEW", ct),
+            canSettle = await HasActionAsync(PaymentRozRoute, "VIEW", ct)
         }));
     }
 
@@ -649,7 +649,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     public async Task<IActionResult> ProcessSelectedPayments([FromBody] ProcessReceiptRozRequest request, CancellationToken ct)
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue ||
-            !await HasPaymentRozWorkflowActionAsync("PROCESS", ct))
+            !await HasActionAsync(PaymentRozRoute, "VIEW", ct))
             return Forbid();
 
         var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
@@ -665,7 +665,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     public async Task<IActionResult> SettlePayments([FromBody] SettleReceiptRozRequest request, CancellationToken ct)
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue ||
-            !await HasPaymentRozWorkflowActionAsync("SETTLE", ct))
+            !await HasActionAsync(PaymentRozRoute, "VIEW", ct))
             return Forbid();
 
         var paymentTypeId = await ResolveRoznamchaTypeIdAsync("PAYMENT", ct);
@@ -994,7 +994,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public async Task<IActionResult> ProcessSelectedReceipts([FromBody] ProcessReceiptRozRequest request, CancellationToken ct)
     {
-        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "EDIT", ct))
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "VIEW", ct))
             return Forbid();
 
         var receiptTypeId = await ResolveRoznamchaTypeIdAsync("RECEIPT", ct);
@@ -1009,7 +1009,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public async Task<IActionResult> SettleReceipts([FromBody] SettleReceiptRozRequest request, CancellationToken ct)
     {
-        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "EDIT", ct))
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(ReceiptRozRoute, "VIEW", ct))
             return Forbid();
 
         var receiptTypeId = await ResolveRoznamchaTypeIdAsync("RECEIPT", ct);
@@ -1165,8 +1165,9 @@ public sealed class AccountsRoznamchaController : ControllerBase
             .Select(x => (int?)x.Id)
             .FirstOrDefaultAsync(ct);
 
+        var tenantId = _tenant.RequiredTenantId;
         var entries = await _db.RoznamchaEntries
-            .Where(x => ids.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == rozTypeId)
+            .Where(x => ids.Contains(x.Id) && !x.IsDeleted && x.RoznamchaTypeId == rozTypeId && x.TenantId == tenantId)
             .ToListAsync(ct);
         if (entries.Count == 0)
             return BadRequest(ApiResponse<object?>.Fail($"None of the selected {entryLabel}s could be processed (deleted or wrong type)."));
@@ -1325,59 +1326,6 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 return true;
         }
         return false;
-    }
-
-    private async Task<bool> HasPaymentRozWorkflowActionAsync(string action, CancellationToken ct)
-    {
-        var normalizedAction = action.Trim().ToUpperInvariant();
-        var menuId = await _db.Menus.AsNoTracking()
-            .Where(x => x.IsActive && x.Route == PaymentRozRoute)
-            .Select(x => (int?)x.Id)
-            .FirstOrDefaultAsync(ct);
-        if (!menuId.HasValue)
-            return await HasLegacyPaymentRozWorkflowAccessAsync(ct);
-
-        var dedicatedKey = $"MENU_{menuId.Value}_{normalizedAction}";
-        var hasDedicatedFeature = await _db.Features.AsNoTracking().AnyAsync(x => x.FeatureKey == dedicatedKey, ct);
-        if (!hasDedicatedFeature)
-            return await HasLegacyPaymentRozWorkflowAccessAsync(ct);
-
-        // PROCESS/SETTLE feature keys are global, but grants are per-tenant. Lal Technologies
-        // and other legacy tenants: anyone with Payment (ROZ) menu access may process, approve, settle.
-        if (!await TenantUsesDedicatedPaymentRozWorkflowAsync(menuId.Value, ct))
-            return await HasLegacyPaymentRozWorkflowAccessAsync(ct);
-
-        // Dedicated workflow permissions are staff-level authorities. Do not let
-        // the tenant-admin EDIT ceiling bypass a named PROCESS/SETTLE grant.
-        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-        if (string.IsNullOrWhiteSpace(userId)) return false;
-        var staffId = await _db.Persons.AsNoTracking()
-            .Where(person => person.IdentityUserId == userId && person.Staff != null)
-            .Select(person => (Guid?)person.Staff!.StaffId)
-            .FirstOrDefaultAsync(CancellationToken.None);
-        return staffId.HasValue && await _rbac.HasAccessAsync(staffId.Value, dedicatedKey);
-    }
-
-    private Task<bool> HasLegacyPaymentRozWorkflowAccessAsync(CancellationToken ct) =>
-        HasActionAsync(PaymentRozRoute, "VIEW", ct);
-
-    private async Task<bool> TenantUsesDedicatedPaymentRozWorkflowAsync(int menuId, CancellationToken ct)
-    {
-        if (!_tenant.TenantId.HasValue)
-            return false;
-
-        var tenantId = _tenant.TenantId.Value;
-        return await (
-            from access in _db.AccessFeatures.AsNoTracking()
-            join menuAccess in _db.StaffMenuAccesses.AsNoTracking() on access.StaffMenuAccessId equals menuAccess.Id
-            join staff in _db.StaffVacancies.AsNoTracking() on menuAccess.StaffId equals staff.StaffId
-            join feature in _db.Features.AsNoTracking() on access.PermissionId equals feature.PermissionId
-            where staff.TenantId == tenantId
-                  && menuAccess.MenuId == menuId
-                  && menuAccess.IsAllow
-                  && (feature.FeatureKey.EndsWith("_PROCESS") || feature.FeatureKey.EndsWith("_SETTLE"))
-            select access.Id
-        ).AnyAsync(ct);
     }
 
     private async Task<IActionResult?> GuardPaymentReverseAuthorityAsync(string? pinCode, CancellationToken ct)
