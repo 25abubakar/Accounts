@@ -1,8 +1,12 @@
+using System.Security.Claims;
+using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Idempotency;
 using Accounts.Services.Interfaces;
+using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 
 namespace Accounts.Controllers;
 
@@ -10,7 +14,8 @@ namespace Accounts.Controllers;
 [Authorize]
 [Produces("application/json")]
 [Route("api/roznamcha")]
-public sealed class RoznamchaApiController(IRoznamchaService service, ILibraryService library) : ControllerBase
+public sealed class RoznamchaApiController(IRoznamchaService service, ILibraryService library,
+    ApplicationDbContext db, ITenantService tenant, TenantPermissionService permissions) : ControllerBase
 {
     [HttpGet("payments")]
     public async Task<IActionResult> Payments([FromQuery] DateOnly? dateFrom, [FromQuery] DateOnly? dateTo, CancellationToken ct) =>
@@ -48,13 +53,42 @@ public sealed class RoznamchaApiController(IRoznamchaService service, ILibrarySe
     }
 
     [HttpPut("{id:long}/status")]
-    public Task<IActionResult> Status(long id, [FromBody] UpdateRoznamchaStatusRequest request, CancellationToken ct) =>
-        Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.UpdateStatusAsync(id, request, ct), "Transaction status updated successfully."));
+    public async Task<IActionResult> Status(long id, [FromBody] UpdateRoznamchaStatusRequest request, CancellationToken ct)
+    {
+        if (request.IsSettled.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Use the bank settlement workflow."));
+        var action = "PROCESS";
+        if (request.EntryStatusId.HasValue)
+        {
+            var code = await RoznamchaStatusCatalog.Query(db).Where(x => x.Id == request.EntryStatusId)
+                .Select(x => x.Code).FirstOrDefaultAsync(ct);
+            action = RozWorkflowAccess.StatusAction(code);
+            if (action == null) return BadRequest(ApiResponse<object?>.Fail("Invalid workflow status."));
+        }
+        if (!await CanChangeStatus(id, action, ct)) return Forbid();
+        return await Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.UpdateStatusAsync(id, request, ct), "Transaction status updated successfully."));
+    }
 
     [HttpPost("{id:long}/approve")]
     [Idempotent]
-    public Task<IActionResult> Approve(long id, CancellationToken ct) =>
-        Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.ApproveAsync(id, ct), "Transaction approved successfully."));
+    public async Task<IActionResult> Approve(long id, CancellationToken ct)
+    {
+        if (!await CanChangeStatus(id, "APPROVE", ct)) return Forbid();
+        return await Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.ApproveAsync(id, ct), "Transaction approved successfully."));
+    }
+
+    private async Task<bool> CanChangeStatus(long id, string action, CancellationToken ct)
+    {
+        if (tenant.IsSuperAdmin || !tenant.TenantId.HasValue) return false;
+        var type = await db.RoznamchaEntries.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted)
+            .Select(x => x.RoznamchaTypeId).SingleOrDefaultAsync(ct);
+        var module = await RoznamchaStatusCatalog.ProcessForEntryAsync(db, type, ct);
+        if (module == null) return false;
+        var route = module == "Payment" ? "/accounts/payment-roz" : "/accounts/receipt-roz";
+        return await permissions.HasMenuRouteAsync(User, [route], "VIEW", ct)
+            && await RozWorkflowAccess.Assigned(db, tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier), module)
+                .AnyAsync(row => row.ActionCode == action, ct);
+    }
 
     [HttpPost("{id:long}/attachments")]
     [Consumes("multipart/form-data")]
@@ -119,11 +153,20 @@ public sealed class RoznamchaApiController(IRoznamchaService service, ILibrarySe
     public Task<IActionResult> DeleteAttachment(long attachmentId, CancellationToken ct) =>
         Run(async () => { await service.DeleteAttachmentAsync(attachmentId, ct); return ApiResponse<object?>.Ok(null, "Attachment deleted successfully."); });
 
-    private Task<IActionResult> Create(int type, SaveRoznamchaEntryRequest request, CancellationToken ct) =>
-        Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.CreateAsync(type, request, ct), type == 1 ? "Payment added successfully." : "Receipt added successfully."));
+    private Task<IActionResult> Create(int type, SaveRoznamchaEntryRequest request, CancellationToken ct)
+    {
+        request.EntryStatusId = null;
+        request.IsSettled = false;
+        return Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.CreateAsync(type, request, ct), type == 1 ? "Payment added successfully." : "Receipt added successfully."));
+    }
 
-    private Task<IActionResult> Update(long id, int type, SaveRoznamchaEntryRequest request, CancellationToken ct) =>
-        Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.UpdateAsync(id, type, request, ct), "Transaction updated successfully."));
+    private async Task<IActionResult> Update(long id, int type, SaveRoznamchaEntryRequest request, CancellationToken ct)
+    {
+        request.EntryStatusId = await db.RoznamchaEntries.AsNoTracking().Where(x => x.Id == id)
+            .Select(x => x.EnterStatusId).SingleOrDefaultAsync(ct);
+        request.IsSettled = false;
+        return await Run(async () => ApiResponse<RoznamchaEntryDto>.Ok(await service.UpdateAsync(id, type, request, ct), "Transaction updated successfully."));
+    }
 
     private Task<IActionResult> Delete(long id, CancellationToken ct) =>
         Run(async () => { await service.SoftDeleteAsync(id, null, ct); return ApiResponse<object?>.Ok(null, "Transaction deleted successfully."); });

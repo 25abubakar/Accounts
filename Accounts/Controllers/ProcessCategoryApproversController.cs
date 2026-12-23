@@ -117,8 +117,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
                     CAST(CASE WHEN paa.PinHash IS NOT NULL THEN 1 ELSE 0 END AS bit) AS PinConfigured,
                     CAST(CASE WHEN per.IdentityUserId = @currentUserId THEN 1 ELSE 0 END AS bit) AS IsCurrentUser
                 FROM dbo.ProcessActionAuthorities paa
-                JOIN dbo.StaffVacancy sv ON sv.StaffId = paa.StaffId
-                JOIN dbo.Persons per ON per.PersonId = sv.PersonId
+                JOIN dbo.StaffVacancy sv ON sv.StaffId = paa.StaffId AND sv.TenantId = paa.TenantId
+                JOIN dbo.Persons per ON per.PersonId = sv.PersonId AND per.TenantId = paa.TenantId
                 LEFT JOIN dbo.Vacancies v ON v.VacancyId = sv.VacancyId
                 LEFT JOIN dbo.OrganizationTree org ON org.Id = v.OrganizationId AND org.Label = N'Department'
                 LEFT JOIN dbo.JobTitles jt ON jt.Id = v.JobTitleId
@@ -272,7 +272,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         if (!staffId.HasValue) return Ok(Array.Empty<string>());
 
         var actions = await _db.ProcessActionAuthorities.AsNoTracking()
-            .Where(authority => authority.ProcessCode == normalizedProcess && authority.StaffId == staffId.Value && authority.IsActive)
+            .Where(authority => authority.TenantId == _tenant.RequiredTenantId &&
+                authority.ProcessCode == normalizedProcess && authority.StaffId == staffId.Value && authority.IsActive)
             .Select(authority => authority.ActionCode)
             .Distinct()
             .OrderBy(action => action)
@@ -289,29 +290,47 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         var actionCode = NormalizeActionCode(dto.ActionCode);
         if (processCode == null || actionCode == null || !IsValidProcessAction(processCode, actionCode))
             return BadRequest(new { message = "Select a valid process and workflow stage." });
-        if (!await _db.StaffVacancies.AsNoTracking().AnyAsync(staff => staff.StaffId == dto.StaffId && staff.TenantId == _tenant.RequiredTenantId, ct))
-            return BadRequest(new { message = "Staff member not found in this tenant." });
+        var tenantId = _tenant.RequiredTenantId;
+        var staffIds = dto.StaffIds is { Count: > 0 } ? dto.StaffIds.Distinct().ToArray() : [dto.StaffId];
+        var isRoz = processCode is RozWorkflowAccess.Payment or RozWorkflowAccess.Receipt or RozWorkflowAccess.Reverse;
+        if (staffIds.Contains(Guid.Empty) || (!isRoz && staffIds.Length > 1))
+            return BadRequest(new { message = "Select a valid staff member." });
+        var validStaff = _db.StaffVacancies.AsNoTracking()
+            .Where(staff => staff.TenantId == tenantId && staffIds.Contains(staff.StaffId));
+        if (isRoz)
+            validStaff = validStaff.Where(staff => staff.Person != null && staff.Person.IsActive && staff.Person.TenantId == tenantId);
+        if (await validStaff.CountAsync(ct) != staffIds.Length)
+            return BadRequest(new { message = "One or more staff members are unavailable in this tenant. No assignments were saved." });
 
         var existing = await _db.ProcessActionAuthorities
-            .SingleOrDefaultAsync(authority => authority.ProcessCode == processCode && authority.ActionCode == actionCode && authority.StaffId == dto.StaffId, ct);
-        if (existing == null)
+            .Where(authority => authority.TenantId == tenantId && authority.ProcessCode == processCode &&
+                authority.ActionCode == actionCode && staffIds.Contains(authority.StaffId))
+            .ToDictionaryAsync(authority => authority.StaffId, ct);
+        foreach (var staffId in staffIds)
         {
+            if (existing.TryGetValue(staffId, out var assigned))
+            {
+                assigned.IsActive = true;
+                continue;
+            }
             _db.ProcessActionAuthorities.Add(new ProcessActionAuthority
             {
-                TenantId = _tenant.RequiredTenantId,
+                TenantId = tenantId,
                 ProcessCode = processCode,
                 ActionCode = actionCode,
-                StaffId = dto.StaffId,
+                StaffId = staffId,
                 IsActive = true,
                 CreatedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier)
             });
         }
-        else
+        try
         {
-            existing.IsActive = true;
+            await _db.SaveChangesAsync(ct);
         }
-
-        await _db.SaveChangesAsync(ct);
+        catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
+        {
+            return Conflict(new { message = "Another assignment was just saved. Refresh the matrix and try again." });
+        }
         return Ok(new { message = "Process authority assigned successfully." });
     }
 
@@ -320,7 +339,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     {
         var denied = await Guard("EDIT", ct); if (denied != null) return denied;
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue) return Forbid();
-        var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(item => item.Id == id, ct);
+        var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(item => item.Id == id && item.TenantId == _tenant.RequiredTenantId, ct);
         if (authority == null) return NotFound(new { message = "Process authority assignment not found." });
         _db.ProcessActionAuthorities.Remove(authority);
         await _db.SaveChangesAsync(ct);
@@ -341,7 +360,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         if (!staffId.HasValue) return Forbid();
 
         var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(row =>
-            row.Id == id && row.StaffId == staffId.Value && row.IsActive, ct);
+            row.Id == id && row.TenantId == _tenant.RequiredTenantId && row.StaffId == staffId.Value && row.IsActive, ct);
         if (authority == null)
             return NotFound(new { message = "This workflow authority is not assigned to your account." });
         if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
@@ -377,7 +396,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         if (!staffId.HasValue) return Forbid();
 
         var authority = await _db.ProcessActionAuthorities.AsNoTracking().SingleOrDefaultAsync(row =>
-            row.Id == id && row.StaffId == staffId.Value && row.IsActive, ct);
+            row.Id == id && row.TenantId == _tenant.RequiredTenantId && row.StaffId == staffId.Value && row.IsActive, ct);
         if (authority == null)
             return NotFound(new { message = "This workflow authority is not assigned to your account." });
         if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
@@ -399,7 +418,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         if (!IsValidPin(pin))
             return BadRequest(new { message = "PIN must contain 4 to 8 digits." });
 
-        var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(row => row.Id == id, ct);
+        var authority = await _db.ProcessActionAuthorities.SingleOrDefaultAsync(row => row.Id == id && row.TenantId == _tenant.RequiredTenantId, ct);
         if (authority == null) return NotFound(new { message = "Process authority assignment not found." });
         if (!ProcessWorkflowPinRules.RequiresPin(authority.ProcessCode, authority.ActionCode))
             return BadRequest(new { message = "This workflow stage does not require a security PIN." });
@@ -416,7 +435,9 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "PAYROLL" => "PAYROLL",
         "DEDUCTION" => "DEDUCTION",
         "ASSESSMENT" => "ASSESSMENT",
-        "PAYMENT_ROZ_REVERSE" => "PAYMENT_ROZ_REVERSE",
+        RozWorkflowAccess.Payment => RozWorkflowAccess.Payment,
+        RozWorkflowAccess.Receipt => RozWorkflowAccess.Receipt,
+        RozWorkflowAccess.Reverse => RozWorkflowAccess.Reverse,
         _ => null
     };
 
@@ -426,6 +447,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "VERIFY" => "VERIFY",
         "APPROVE" => "APPROVE",
         "PAY" => "PAY",
+        "PROCESS" => "PROCESS",
+        "SETTLE" => "SETTLE",
         "UNSETTLE" => "UNSETTLE",
         _ => null
     };
@@ -435,7 +458,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "PAYROLL" => actionCode is "CREATE" or "VERIFY" or "APPROVE" or "PAY",
         "DEDUCTION" => actionCode == "APPROVE",
         "ASSESSMENT" => actionCode == "PAY",
-        "PAYMENT_ROZ_REVERSE" => actionCode == "UNSETTLE",
+        RozWorkflowAccess.Payment or RozWorkflowAccess.Receipt => actionCode is "PROCESS" or "APPROVE" or "SETTLE",
+        RozWorkflowAccess.Reverse => actionCode == "UNSETTLE",
         _ => false
     };
 
@@ -587,6 +611,7 @@ public sealed class AssignActionAuthorityDto
     public string ProcessCode { get; set; } = string.Empty;
     public string ActionCode { get; set; } = string.Empty;
     public Guid StaffId { get; set; }
+    public List<Guid>? StaffIds { get; set; }
 }
 
 public sealed class UpdateAuthorityPinDto
