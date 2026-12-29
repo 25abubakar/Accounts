@@ -349,7 +349,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
             return BadRequest(new { message = "Select a valid process and workflow stage." });
         var tenantId = _tenant.RequiredTenantId;
         var staffIds = dto.StaffIds is { Count: > 0 } ? dto.StaffIds.Distinct().ToArray() : [dto.StaffId];
-        var isRoz = processCode is RozWorkflowAccess.Payment or RozWorkflowAccess.Receipt or RozWorkflowAccess.Reverse;
+        var isRoz = processCode is RozWorkflowAccess.Payment or RozWorkflowAccess.Receipt
+            or RozWorkflowAccess.Reverse or RozWorkflowAccess.ReceiptReverse;
         if (staffIds.Contains(Guid.Empty) || (!isRoz && staffIds.Length > 1))
             return BadRequest(new { message = "Select a valid staff member." });
         var validStaff = _db.StaffVacancies.AsNoTracking()
@@ -495,6 +496,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         RozWorkflowAccess.Payment => RozWorkflowAccess.Payment,
         RozWorkflowAccess.Receipt => RozWorkflowAccess.Receipt,
         RozWorkflowAccess.Reverse => RozWorkflowAccess.Reverse,
+        RozWorkflowAccess.ReceiptReverse => RozWorkflowAccess.ReceiptReverse,
         _ => null
     };
 
@@ -507,6 +509,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "PROCESS" => "PROCESS",
         "SETTLE" => "SETTLE",
         "UNSETTLE" => "UNSETTLE",
+        "DELETE" => "DELETE",
         _ => null
     };
 
@@ -515,8 +518,8 @@ public sealed class ProcessCategoryApproversController : ControllerBase
         "PAYROLL" => actionCode is "CREATE" or "VERIFY" or "APPROVE" or "PAY",
         "DEDUCTION" => actionCode == "APPROVE",
         "ASSESSMENT" => actionCode == "PAY",
-        RozWorkflowAccess.Payment or RozWorkflowAccess.Receipt => actionCode is "PROCESS" or "APPROVE" or "SETTLE",
-        RozWorkflowAccess.Reverse => actionCode == "UNSETTLE",
+        RozWorkflowAccess.Payment or RozWorkflowAccess.Receipt => actionCode is "PROCESS" or "APPROVE" or "SETTLE" or "DELETE",
+        RozWorkflowAccess.Reverse or RozWorkflowAccess.ReceiptReverse => actionCode == "UNSETTLE",
         _ => false
     };
 

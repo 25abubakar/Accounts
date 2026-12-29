@@ -25,6 +25,49 @@ internal static class RozBankSettlementParity
         return accountId.HasValue && statementAccountIds.Contains(accountId.Value);
     }
 
+    internal static void EnsureJournalMatchesBankSide(RoznamchaEntry entry, BankStatement bank)
+    {
+        var debit = bank.Debit.GetValueOrDefault() > 0 && bank.Credit.GetValueOrDefault() <= 0;
+        var credit = bank.Credit.GetValueOrDefault() > 0 && bank.Debit.GetValueOrDefault() <= 0;
+        var payment = entry.RoznamchaTypeId == 1;
+        if (payment)
+        {
+            if (!debit)
+                throw new InvalidOperationException(
+                    $"{entry.Ref ?? $"Entry #{entry.Id}"} is a payment and can settle only with a bank debit line.");
+            return;
+        }
+
+        if (credit)
+            return;
+
+        // Copay refunds are stored as negative receipts and settle to the bank debit that paid them out.
+        var amount = entry.UsdAmount ?? entry.Amount ?? 0;
+        if (amount < 0 && debit)
+            return;
+
+        throw new InvalidOperationException(
+            $"{entry.Ref ?? $"Entry #{entry.Id}"} is a receipt and can settle only with a bank credit line.");
+    }
+
+    internal static bool IsClaimedByAnotherJournal(BankStatement bank, string? entryRef)
+    {
+        var own = entryRef?.Trim();
+        return IsForeignJournalRef(bank.AccountNumber, own) || IsForeignJournalRef(bank.Remarks, own);
+    }
+
+    private static bool IsForeignJournalRef(string? value, string? ownRef)
+    {
+        var text = value?.Trim();
+        if (string.IsNullOrWhiteSpace(text) || !text.Contains('-', StringComparison.Ordinal))
+            return false;
+        if (!text.StartsWith("SACR-", StringComparison.OrdinalIgnoreCase)
+            && !text.StartsWith("SADB-", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return string.IsNullOrWhiteSpace(ownRef)
+            || !string.Equals(text, ownRef, StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static async Task<bool> HasBankSettlementLinkAsync(
         ApplicationDbContext db,
         RoznamchaEntry entry,

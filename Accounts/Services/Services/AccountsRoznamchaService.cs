@@ -78,10 +78,9 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
     }
 
     /// <summary>
-    /// Keeps the grid status aligned with the actual workflow flags. Legacy/imported rows can
-    /// retain an older EnterStatusId (for example Verified) after approval or settlement, so the
-    /// display status must follow the same precedence used by the workflow: Settled, Approved,
-    /// then EnterStatusId. This is intentionally read-only and does not alter journal data.
+    /// Grid status follows the latest stored workflow status. A settled bank match
+    /// displays Settled. An approved row keeps a later status such as Settled (IMS)
+    /// instead of being forced back to Approved.
     /// </summary>
     private async Task ApplyEffectiveWorkflowStatusAsync(
         int tenantId,
@@ -98,8 +97,6 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
             ? "Receipt"
             : "Payment";
         var statuses = await RoznamchaStatusCatalog.Query(db, processName).ToListAsync(ct);
-        var approved = statuses.FirstOrDefault(status =>
-            status.Name.Equals("Approved", StringComparison.OrdinalIgnoreCase));
         var settled = statuses.FirstOrDefault(status =>
             status.Name.Equals("Settled", StringComparison.OrdinalIgnoreCase));
 
@@ -117,24 +114,11 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         foreach (var row in rows)
         {
             // Deleted rows keep the Deleted display status from the list SP.
-            // Rewriting them to Approved made the Status header filter show deleted entries under Approved.
             if (row.IsDeleted)
                 continue;
 
-            // Legacy grids follow roz isSettled / EnterStatusId; bank link is not required to display Settled.
-            var showSettled = settledEntryIds.Contains(row.Id);
-
-            if (settled is not null && showSettled)
-            {
+            if (settled is not null && settledEntryIds.Contains(row.Id))
                 ApplyDisplayStatus(row, settled);
-                continue;
-            }
-
-            if (approved is not null &&
-                (row.IsApproved ||
-                 row.StatusId == approved.Id ||
-                 string.Equals(row.StatusName, approved.Name, StringComparison.OrdinalIgnoreCase)))
-                ApplyDisplayStatus(row, approved);
         }
     }
 
@@ -548,6 +532,9 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                         x => x.TenantId == tenantId && (x.ReferenceNumber == cleanedBankRef || x.BankRef == cleanedBankRef), cancellationToken);
                     if (bankStmt != null)
                     {
+                        if (bankStmt.Credit.GetValueOrDefault() <= 0 || bankStmt.Debit.GetValueOrDefault() > 0)
+                            throw new InvalidOperationException(
+                                $"{entry.Ref ?? $"Entry #{entry.Id}"} is a receipt and can settle only with a bank credit line.");
                         bankStmt.IsManual = true;
                         BankStatementRozSettlement.ApplySettledReceiptLink(
                             bankStmt, entry, userId, DateTime.UtcNow, SettledStatusId);

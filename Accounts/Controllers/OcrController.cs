@@ -16,15 +16,12 @@ namespace Accounts.Controllers;
 [Route("api/ocr")]
 [Authorize]
 [AutoValidateAntiforgeryToken]
-[RequestFormLimits(MultipartBodyLengthLimit = 262_144_000)]
-[RequestSizeLimit(262_144_000)]
+[DisableRequestSizeLimit]
+[RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue, ValueLengthLimit = int.MaxValue, MultipartHeadersLengthLimit = int.MaxValue)]
 public sealed class OcrController : ControllerBase
 {
     private const string MenuRoute = "/ocr/eob";
     private const string GroupCodesMenuRoute = "/billing-services/grp-codes";
-    private const long MaximumPdfBytes = 25L * 1024 * 1024;
-    private const long MaximumBatchBytes = 250L * 1024 * 1024;
-    private const int MaximumBatchFiles = 50;
     private readonly OcrPipelineCoordinator _coordinator;
     private readonly IOcrDocumentStore _store;
     private readonly ITenantService _tenantService;
@@ -262,13 +259,10 @@ public sealed class OcrController : ControllerBase
     {
         if (!HasTenant || !await HasActionAsync(action, ct)) return Forbid();
         if (files == null || files.Count == 0) return BadRequest("No files provided.");
-        if (files.Count > MaximumBatchFiles) return BadRequest($"Maximum of {MaximumBatchFiles} files allowed per upload.");
-        if (files.Sum(x => x.Length) > MaximumBatchBytes) return BadRequest("The upload batch exceeds the 250 MB limit.");
 
         foreach (var file in files)
         {
             if (file.Length <= 0) return BadRequest($"File '{Path.GetFileName(file.FileName)}' is empty.");
-            if (file.Length > MaximumPdfBytes) return BadRequest($"File '{Path.GetFileName(file.FileName)}' exceeds the 25 MB limit.");
             if (!string.Equals(Path.GetExtension(file.FileName), ".pdf", StringComparison.OrdinalIgnoreCase))
                 return BadRequest($"File '{Path.GetFileName(file.FileName)}' is not a PDF.");
         }

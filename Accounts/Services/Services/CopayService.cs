@@ -1103,7 +1103,8 @@ public sealed class CopayService(
             if (entry.InstrumentNo != null && entry.InstrumentNo.Contains("-ST-", StringComparison.OrdinalIgnoreCase))
             {
                 var bankMatch = bankStatements.FirstOrDefault(b =>
-                    !b.IsSettled && b.InstrumentNo == entry.InstrumentNo);
+                    !b.IsSettled && b.InstrumentNo == entry.InstrumentNo
+                    && b.Credit.GetValueOrDefault() > 0 && b.Debit.GetValueOrDefault() <= 0);
 
                 if (bankMatch != null)
                 {
@@ -1255,7 +1256,9 @@ public sealed class CopayService(
 
             var matchedBank = FindUniqueBankMatch(bankStatements, entry.TransDate, amount, tolerance);
 
-            if (matchedBank != null)
+            if (matchedBank != null
+                && matchedBank.Credit.GetValueOrDefault() > 0
+                && matchedBank.Debit.GetValueOrDefault() <= 0)
             {
                 matchedBank.IsSettled = true;
                 matchedBank.ReferenceNumber = entry.Ref;

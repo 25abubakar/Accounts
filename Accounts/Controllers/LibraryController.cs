@@ -496,7 +496,8 @@ public sealed class LibraryController : ControllerBase
     }
 
     [HttpPut("documents/{id:long}")]
-    [RequestSizeLimit(MaximumFileSize + 1024 * 1024)]
+    [RequestSizeLimit(MaximumBatchUploadSize + 1024 * 1024)]
+    [RequestFormLimits(MultipartBodyLengthLimit = MaximumBatchUploadSize)]
     public async Task<IActionResult> UpdateDocument(long id, [FromForm] SaveLibraryDocumentForm form, CancellationToken ct)
     {
         if (!_tenant.TenantId.HasValue || !await HasActionAsync(DocumentsRoute, "EDIT", ct)) return Forbid();
@@ -505,18 +506,52 @@ public sealed class LibraryController : ControllerBase
         var row = await _db.LibraryDocuments.Include(x => x.LibraryType).SingleOrDefaultAsync(x => x.Id == id && x.AssetKind == DocumentKind, ct);
         if (row == null) return NotFound(new { message = "Library document not found." });
 
+        var files = form.Files.Where(file => file is { Length: > 0 }).ToList();
+        if (files.Count == 0 && form.File is { Length: > 0 })
+            files.Add(form.File);
+        if (files.Count > MaximumBatchFileCount)
+            return BadRequest(new { message = $"A maximum of {MaximumBatchFileCount} files can be uploaded at once." });
+        if (files.Any(file => file.Length > MaximumFileSize))
+            return BadRequest(new { message = "Each selected file must be 50 MB or smaller." });
+        if (files.Sum(file => file.Length) > MaximumBatchUploadSize)
+            return BadRequest(new { message = "The combined upload must be 500 MB or smaller." });
+        if (files.Count > 1)
+        {
+            var unsupported = files
+                .Where(file => !IsMergeableDocument(file.FileName))
+                .Select(file => Path.GetFileName(file.FileName))
+                .ToList();
+            if (unsupported.Count > 0)
+                return BadRequest(new
+                {
+                    message = "Multiple-file merge supports PDF, DOC, DOCX, JPG, JPEG and PNG files. " +
+                              $"Upload other formats separately: {string.Join(", ", unsupported)}"
+                });
+        }
+
         string? newStoredFileName = null;
         var previousStoredFileName = row.StoredFileName;
         try
         {
-            if (form.File is { Length: > 0 })
+            if (files.Count == 1)
             {
-                newStoredFileName = await SaveFileAsync(form.File, ct);
-                row.OriginalFileName = Path.GetFileName(form.File.FileName);
+                var file = files[0];
+                newStoredFileName = await SaveFileAsync(file, ct);
+                row.OriginalFileName = Path.GetFileName(file.FileName);
                 row.StoredFileName = newStoredFileName;
-                row.ContentType = CleanContentType(form.File.ContentType);
-                row.FileExtension = SafeExtension(form.File.FileName);
-                row.FileSizeBytes = form.File.Length;
+                row.ContentType = CleanContentType(file.ContentType);
+                row.FileExtension = SafeExtension(file.FileName);
+                row.FileSizeBytes = file.Length;
+            }
+            else if (files.Count > 1)
+            {
+                var stored = await SaveFilesAsMergedPdfAsync(files, form.Title, ct);
+                newStoredFileName = stored.StoredFileName;
+                row.OriginalFileName = stored.OriginalFileName;
+                row.StoredFileName = stored.StoredFileName;
+                row.ContentType = stored.ContentType;
+                row.FileExtension = stored.FileExtension;
+                row.FileSizeBytes = stored.FileSizeBytes;
             }
             row.LibraryTypeId = form.LibraryTypeId;
             row.LibrarySubTypeId = form.LibrarySubTypeId;
@@ -1299,6 +1334,7 @@ public sealed class SaveLibraryDocumentForm
     public string? Description { get; set; }
     public bool IsActive { get; set; } = true;
     public IFormFile? File { get; set; }
+    public List<IFormFile> Files { get; set; } = [];
 }
 
 public sealed class SaveLibraryDocumentsForm

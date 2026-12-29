@@ -14,13 +14,11 @@ namespace Accounts.Controllers;
 [Route("api/ocr/healthnet")]
 [Authorize]
 [AutoValidateAntiforgeryToken]
-[RequestFormLimits(MultipartBodyLengthLimit = 262_144_000)]
-[RequestSizeLimit(262_144_000)]
+[DisableRequestSizeLimit]
+[RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue, ValueLengthLimit = int.MaxValue, MultipartHeadersLengthLimit = int.MaxValue)]
 public sealed class OcrHealthNetController : ControllerBase
 {
     private const string MenuRoute = "/ocr/eob";
-    private const long MaximumPdfBytes = 25L * 1024 * 1024;
-    private const long MaximumBatchBytes = 250L * 1024 * 1024;
     private readonly OcrPipelineCoordinator _coordinator;
     private readonly ITenantService _tenantService;
     private readonly ApplicationDbContext _db;
@@ -67,16 +65,6 @@ public sealed class OcrHealthNetController : ControllerBase
             return BadRequest("A PDF file is required.");
         }
 
-        // Rule: Health Net allows up to 50 files
-        if (fileList.Count > 50)
-        {
-            return BadRequest("Maximum of 50 files allowed per upload.");
-        }
-        if (fileList.Sum(x => x.Length) > MaximumBatchBytes)
-        {
-            return BadRequest("The upload batch exceeds the 250 MB limit.");
-        }
-
         // Rule: Reject any file that is not .pdf
         foreach (var f in fileList)
         {
@@ -86,7 +74,6 @@ public sealed class OcrHealthNetController : ControllerBase
                 return BadRequest($"File '{f.FileName}' is not a valid PDF. Only .pdf files are accepted.");
             }
             if (f.Length <= 0) return BadRequest($"File '{Path.GetFileName(f.FileName)}' is empty.");
-            if (f.Length > MaximumPdfBytes) return BadRequest($"File '{Path.GetFileName(f.FileName)}' exceeds the 25 MB limit.");
         }
 
         var results = new List<HealthNetFileResult>();

@@ -61,10 +61,13 @@ public sealed class EobClaimPostingService : IEobClaimPostingService
                     continue;
                 }
 
-                var patient = await ResolveUniquePatientAsync(p, tenantId, organizationId, ct);
+                var patientAlreadyExisted = await _db.BillingPatients.AnyAsync(x =>
+                    x.TenantId == tenantId && x.OrgId == organizationId && x.PatientNo == p.PatientNo, ct);
+                var patient = await OcrEobPatientResolver.ResolveOrCreateAsync(
+                    _db, p, tenantId, organizationId, userId, ct);
                 if (patient == null)
                 {
-                    result.Warnings.Add($"Patient account {p.PatientNo} was not found uniquely for its service date; line(s) were not posted.");
+                    result.Warnings.Add($"Patient account {p.PatientNo} could not be resolved; line(s) were not posted.");
                     result.SkippedCount += Math.Max(1, p.Procedures.Count);
                     continue;
                 }
@@ -74,7 +77,7 @@ public sealed class EobClaimPostingService : IEobClaimPostingService
                 {
                     var linePr = ResolveLinePatientResponsibility(proc, p, payer);
                     var postedCodeId = await PostProcedureLineAsync(parsed, p, proc, patient, carrierId, savedUploadId, linePr,
-                        payer, tenantId, organizationId, userId, result, consumedApptCodeIds, ct);
+                        payer, tenantId, organizationId, userId, result, consumedApptCodeIds, patientAlreadyExisted, ct);
                     if (postedCodeId.HasValue)
                         consumedApptCodeIds.Add(postedCodeId.Value);
                 }
@@ -93,47 +96,7 @@ public sealed class EobClaimPostingService : IEobClaimPostingService
         return result;
     }
 
-    private async Task<BillingPatient?> ResolveUniquePatientAsync(
-        ParsedPatient parsed,
-        int tenantId,
-        int orgId,
-        CancellationToken ct)
-    {
-        var candidates = await _db.BillingPatients.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.OrgId == orgId && x.PatientNo == parsed.PatientNo)
-            .ToListAsync(ct);
-        if (candidates.Count == 1)
-            return candidates[0];
-        if (candidates.Count == 0)
-            return null;
-
-        var serviceDates = parsed.Procedures
-            .Select(x => x.DateOfServiceParsed ?? ServiceDateParser.Parse(x.DateOfService))
-            .Where(x => x.HasValue)
-            .Select(x => x!.Value.Date)
-            .ToHashSet();
-        if (serviceDates.Count == 0)
-            return null;
-
-        var candidateIds = candidates.Select(x => x.PatientId).ToList();
-        var appointmentDates = await _db.BillingAppointments.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.OrgId == orgId && x.PatientId.HasValue
-                && candidateIds.Contains(x.PatientId.Value) && x.DOS.HasValue)
-            .Select(x => new { PatientId = x.PatientId!.Value, Dos = x.DOS!.Value })
-            .ToListAsync(ct);
-
-        var matchingIds = appointmentDates
-            .Where(x => serviceDates.Contains(x.Dos.Date))
-            .Select(x => x.PatientId)
-            .Distinct()
-            .ToList();
-
-        return matchingIds.Count == 1
-            ? candidates.Single(x => x.PatientId == matchingIds[0])
-            : null;
-    }
-
-  /// <summary>Per-line PR (legacy GRP PR* on each procedure), not one header value on every CPT.</summary>
+    /// <summary>Per-line PR (legacy GRP PR* on each procedure), not one header value on every CPT.</summary>
     private static decimal? ResolveLinePatientResponsibility(ParsedProcedure proc, ParsedPatient p, string payer)
     {
         var fromGrp = proc.GrpRows.LastOrDefault(g =>
@@ -228,26 +191,28 @@ public sealed class EobClaimPostingService : IEobClaimPostingService
         string? userId,
         PostingResult result,
         IReadOnlySet<int> consumedApptCodeIds,
+        bool patientAlreadyExisted,
         CancellationToken ct)
     {
         var dosStr = OcrEobPostingRules.FormatDosForMatch(
             proc.DateOfService, header.StatementDate, header.StatementDateParsed);
         var apptCode = await OcrLegacyApptMatcher.FindAppointmentCodeAsync(
             _db, tenantId, orgId, patient.PatientNo, proc.ProcedureCode, dosStr, p.MID, ct,
-            proc.Modifiers, consumedApptCodeIds);
+            proc.Modifiers, consumedApptCodeIds, proc.Billed, header.StatementDate);
 
-        if (apptCode == null)
+        if (apptCode == null && !patientAlreadyExisted)
         {
             apptCode = await OcrEobUnmatchedLineFactory.TryCreateFromEobAsync(
                 _db, patient, p, proc, header, carrierId, tenantId, orgId, userId,
                 consumedApptCodeIds, ct);
-            if (apptCode == null)
-            {
-                result.Warnings.Add(
-                    $"No billed line match for account {patient.PatientNo}, DOS {dosStr}, CPT {proc.ProcedureCode} (policy {p.MID ?? "n/a"}).");
-                result.SkippedCount++;
-                return null;
-            }
+        }
+
+        if (apptCode == null)
+        {
+            result.Warnings.Add(
+                $"No billed line match for account {patient.PatientNo}, DOS {dosStr}, CPT {proc.ProcedureCode} (policy {p.MID ?? "n/a"}).");
+            result.SkippedCount++;
+            return null;
         }
 
         var headerPaid = p.ProviderPaid ?? proc.ProviderPaid;

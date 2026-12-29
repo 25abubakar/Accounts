@@ -15,6 +15,20 @@ public sealed class LaSalleEobParser : ILaSalleEobParser
         var pages = _extractor.ExtractPages(pdfBytes);
         var result = new ParsedEobHeader { Source = "Lassale Docs", DocTitle = "EXPLANATION OF BENEFITS" };
         if (pages.Count == 0) return result;
+
+        // Many LaSalle payments arrive as Availity remittance notices, not the
+        // native MEMBER ID / EXPLANATION OF BENEFITS layout.
+        if (LooksLikeAvailityRemittance(pages))
+        {
+            var availity = new AvailityEobParser(_extractor).Parse(pdfBytes);
+            if (availity.Patients.Count > 0)
+            {
+                availity.Source = "Lassale Docs";
+                availity.DocTitle = "LASALLE AVAILITY REMITTANCE NOTICE";
+                return availity;
+            }
+        }
+
         ParseHeader(pages[0], result);
 
         ParsedPatient? patient = null;
@@ -86,6 +100,14 @@ public sealed class LaSalleEobParser : ILaSalleEobParser
             result.ProviderName ??= Clean(lines[providerIndex].Text);
             result.ProviderAddress = JoinLeftColumn(lines, providerIndex + 1, 2, 300);
         }
+    }
+
+    private static bool LooksLikeAvailityRemittance(IReadOnlyList<PdfPageLines> pages)
+    {
+        var text = string.Join("\n", pages.SelectMany(page => page.Lines).Select(line =>
+            line.Words.Count > 0 ? string.Join(" ", line.Words.Select(word => word.Text)) : line.Text));
+        return text.Contains("CHECK/EFT", StringComparison.OrdinalIgnoreCase)
+            && Regex.IsMatch(text, @"NAME\s+.+\s+MID\s*.+\s+ACNT\s+\S+\s+ICN\s+\S+", RegexOptions.IgnoreCase);
     }
 
     private static bool IsMemberRow(TextLine line)

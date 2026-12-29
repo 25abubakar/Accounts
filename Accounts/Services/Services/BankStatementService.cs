@@ -97,7 +97,12 @@ public sealed class BankStatementService(
             db.BankStatements.Add(row);
         }
 
-        ApplyRow(row, request, account.AccountReference ?? account.AccountNumber);
+        // Updates such as instrument edits must keep the stored Acct Ref.
+        // Reversal pairs store the counterpart Stat Ref in AccountNumber.
+        ApplyRow(
+            row,
+            request,
+            id.HasValue ? row.AccountNumber : account.AccountReference ?? account.AccountNumber);
         await db.SaveChangesAsync(ct);
 
         if (string.IsNullOrWhiteSpace(row.ReferenceNumber))
@@ -108,6 +113,62 @@ public sealed class BankStatementService(
         }
 
         return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Saved bank statement could not be reloaded.");
+    }
+
+    public async Task<IReadOnlyList<BankStatementDto>> PairReversalAsync(
+        PairBankStatementReversalRequest request,
+        CancellationToken ct = default)
+    {
+        if (request.FirstId <= 0 || request.SecondId <= 0 || request.FirstId == request.SecondId)
+            throw new InvalidOperationException("Select exactly two different bank statement lines.");
+
+        async Task<IReadOnlyList<BankStatementDto>> Work()
+        {
+            var rows = await db.BankStatements
+                .Where(x => x.Id == request.FirstId || x.Id == request.SecondId)
+                .ToListAsync(ct);
+            if (rows.Count != 2)
+                throw new KeyNotFoundException("One or both bank statement lines were not found.");
+
+            var first = rows.Single(x => x.Id == request.FirstId);
+            var second = rows.Single(x => x.Id == request.SecondId);
+            await EnsurePairableAsync(first, ct);
+            await EnsurePairableAsync(second, ct);
+            ValidateOppositePair(first, second);
+
+            var firstRef = Clean(first.ReferenceNumber, 80)
+                ?? throw new InvalidOperationException("Both bank lines need a Stat Ref before they can be paired.");
+            var secondRef = Clean(second.ReferenceNumber, 80)
+                ?? throw new InvalidOperationException("Both bank lines need a Stat Ref before they can be paired.");
+
+            if (AlreadyPaired(first, secondRef) && AlreadyPaired(second, firstRef))
+                return await LoadPairedRowsAsync(first.Id, second.Id, ct);
+
+            await ReleaseSettleHoldsForBankLinesAsync([first.Id, second.Id], ct);
+            ApplyReversalPair(first, secondRef);
+            ApplyReversalPair(second, firstRef);
+            try
+            {
+                await db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException ex)
+            {
+                throw new InvalidOperationException(PairSaveError(ex), ex);
+            }
+
+            return await LoadPairedRowsAsync(first.Id, second.Id, ct);
+        }
+
+        if (!db.Database.IsRelational() || db.Database.CurrentTransaction != null)
+            return await Work();
+
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var result = await Work();
+            await transaction.CommitAsync(ct);
+            return result;
+        });
     }
 
     public async Task DeleteAsync(long id, CancellationToken ct = default)
@@ -449,6 +510,110 @@ public sealed class BankStatementService(
     {
         if (debit < 0 || credit < 0) throw new InvalidOperationException("Debit and credit cannot be negative.");
         if (debit > 0 && credit > 0) throw new InvalidOperationException("A statement row cannot contain both debit and credit.");
+    }
+
+    private async Task EnsurePairableAsync(BankStatement row, CancellationToken ct)
+    {
+        if (!row.IsSettled && !row.IsMatched && row.MatchedRoznamchaEntryId is null)
+            return;
+
+        string? rozRef = null;
+        if (row.MatchedRoznamchaEntryId is long entryId)
+        {
+            rozRef = await db.RoznamchaEntries.AsNoTracking()
+                .Where(x => x.Id == entryId)
+                .Select(x => x.Ref)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        rozRef ??= LooksLikeRozRef(row.AccountNumber) ? row.AccountNumber!.Trim() : null;
+        var target = string.IsNullOrWhiteSpace(rozRef) ? "a receipt or payment" : rozRef.Trim();
+        throw new InvalidOperationException(
+            $"{row.ReferenceNumber} is settled to {target}. Unsettle that entry first, then pair these two bank lines.");
+    }
+
+    private static void ValidateOppositePair(BankStatement first, BankStatement second)
+    {
+        if (first.ChartAccountId is null || first.ChartAccountId != second.ChartAccountId)
+            throw new InvalidOperationException("Both lines must belong to the same bank account.");
+
+        var firstDate = first.PostingDate ?? first.ValueDate;
+        var secondDate = second.PostingDate ?? second.ValueDate;
+        if (firstDate is null || firstDate != secondDate)
+            throw new InvalidOperationException("Both lines must have the same posting date.");
+
+        var firstDebit = decimal.Round(first.Debit ?? 0, 2);
+        var firstCredit = decimal.Round(first.Credit ?? 0, 2);
+        var secondDebit = decimal.Round(second.Debit ?? 0, 2);
+        var secondCredit = decimal.Round(second.Credit ?? 0, 2);
+        var firstIsDebit = firstDebit > 0 && firstCredit == 0;
+        var firstIsCredit = firstCredit > 0 && firstDebit == 0;
+        var secondIsDebit = secondDebit > 0 && secondCredit == 0;
+        var secondIsCredit = secondCredit > 0 && secondDebit == 0;
+        if (!((firstIsDebit && secondIsCredit) || (firstIsCredit && secondIsDebit)))
+            throw new InvalidOperationException("Select one debit line and one credit line.");
+
+        var firstAmount = firstIsDebit ? firstDebit : firstCredit;
+        var secondAmount = secondIsDebit ? secondDebit : secondCredit;
+        if (firstAmount != secondAmount)
+            throw new InvalidOperationException("Both lines must have the same amount.");
+    }
+
+    private static bool AlreadyPaired(BankStatement row, string counterpartRef) =>
+        row.IsReversal
+        && string.Equals(row.AccountNumber?.Trim(), counterpartRef, StringComparison.OrdinalIgnoreCase);
+
+    private void ApplyReversalPair(BankStatement row, string counterpartRef)
+    {
+        row.AccountNumber = Clean(counterpartRef, 50);
+        row.IsReversal = true;
+        row.IsSettled = false;
+        row.IsMatched = false;
+        row.MatchedRoznamchaEntryId = null;
+        row.IsManual = false;
+        row.StatusId = null;
+        row.Remarks = null;
+        row.UpdatedByUserId = current.UserId;
+        row.UpdatedOnUtc = DateTime.UtcNow;
+    }
+
+    private async Task ReleaseSettleHoldsForBankLinesAsync(IReadOnlyCollection<long> bankStatementIds, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlServer() || bankStatementIds.Count == 0)
+            return;
+
+        foreach (var bankStatementId in bankStatementIds)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM dbo.BankSettleHold WHERE TenantId = {current.TenantId} AND BankStatementId = {bankStatementId}",
+                ct);
+        }
+    }
+
+    private async Task<IReadOnlyList<BankStatementDto>> LoadPairedRowsAsync(long firstId, long secondId, CancellationToken ct)
+    {
+        var first = await GetAsync(firstId, ct)
+            ?? throw new InvalidOperationException("Paired bank statement could not be reloaded.");
+        var second = await GetAsync(secondId, ct)
+            ?? throw new InvalidOperationException("Paired bank statement could not be reloaded.");
+        return [first, second];
+    }
+
+    private static bool LooksLikeRozRef(string? value)
+    {
+        var text = value?.Trim();
+        return !string.IsNullOrWhiteSpace(text)
+            && text.Contains('-', StringComparison.Ordinal)
+            && (text.StartsWith("SACR-", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("SADB-", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string PairSaveError(DbUpdateException ex)
+    {
+        var message = ex.InnerException?.Message ?? ex.Message;
+        return message.Contains("held", StringComparison.OrdinalIgnoreCase)
+            ? "This bank entry is held and cannot be changed until the settle hold is released. Unsettle the linked receipt or payment first, then pair the two bank lines."
+            : message;
     }
 
     private static void ApplyRow(BankStatement row, SaveBankStatementRequest request, string? accountRef)

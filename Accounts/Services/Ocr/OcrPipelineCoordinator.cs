@@ -57,12 +57,8 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "Availity");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+            var (uploadId, isAlreadyExist) = await ResolveOcrUploadAsync(
                 pdfBytes, fileName, parsed, checkNo, "AVAILITY Docs", orgId, userId, ct);
-            if (duplicateBlocked)
-            {
-                return DuplicateUploadResult(fileName, checkNo);
-            }
 
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
             if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
@@ -101,7 +97,7 @@ public sealed class OcrPipelineCoordinator
             {
                 Success = false,
                 FileName = fileName,
-                Error = ex.Message
+                Error = DescribeUploadError(ex, fileName)
             };
         }
     }
@@ -119,12 +115,8 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "CCA");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+            var (uploadId, isAlreadyExist) = await ResolveOcrUploadAsync(
                 pdfBytes, fileName, parsed, checkNo, "CCA Docs", orgId, userId, ct);
-            if (duplicateBlocked)
-            {
-                return DuplicateUploadResult(fileName, checkNo);
-            }
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
             if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
             {
@@ -162,7 +154,7 @@ public sealed class OcrPipelineCoordinator
             {
                 Success = false,
                 FileName = fileName,
-                Error = ex.Message
+                Error = DescribeUploadError(ex, fileName)
             };
         }
     }
@@ -180,12 +172,8 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "LaSalle");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+            var (uploadId, isAlreadyExist) = await ResolveOcrUploadAsync(
                 pdfBytes, fileName, parsed, checkNo, "Lassale Docs", orgId, userId, ct);
-            if (duplicateBlocked)
-            {
-                return DuplicateUploadResult(fileName, checkNo);
-            }
 
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
             if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
@@ -224,7 +212,7 @@ public sealed class OcrPipelineCoordinator
             {
                 Success = false,
                 FileName = fileName,
-                Error = ex.Message
+                Error = DescribeUploadError(ex, fileName)
             };
         }
     }
@@ -253,7 +241,7 @@ public sealed class OcrPipelineCoordinator
             {
                 Success = false,
                 FileName = fileName,
-                Error = ex.Message
+                Error = DescribeUploadError(ex, fileName)
             });
         }
     }
@@ -271,12 +259,8 @@ public sealed class OcrPipelineCoordinator
             EnsureStructuredResult(parsed, fileName, "Zelis");
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
-            var (uploadId, isAlreadyExist, duplicateBlocked) = await ResolveOcrUploadAsync(
+            var (uploadId, isAlreadyExist) = await ResolveOcrUploadAsync(
                 pdfBytes, fileName, parsed, checkNo, "Zelis Docs", orgId, userId, ct);
-            if (duplicateBlocked)
-            {
-                return DuplicateUploadResult(fileName, checkNo);
-            }
 
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
             if (amount > 0 && !string.IsNullOrWhiteSpace(checkNo))
@@ -315,7 +299,7 @@ public sealed class OcrPipelineCoordinator
             {
                 Success = false,
                 FileName = fileName,
-                Error = ex.Message
+                Error = DescribeUploadError(ex, fileName)
             };
         }
     }
@@ -334,17 +318,8 @@ public sealed class OcrPipelineCoordinator
             EnsureCheckIdentity(parsed, fileName);
             var checkNo = parsed.CheckEFT ?? "";
 
-            var (uploadId, _, duplicateBlocked) = await ResolveOcrUploadAsync(
+            var (uploadId, _) = await ResolveOcrUploadAsync(
                 pdfBytes, fileName, parsed, checkNo, "HEALTH NET Docs", orgId, userId, ct);
-            if (duplicateBlocked)
-            {
-                return new HealthNetFileResult
-                {
-                    FileName = fileName,
-                    Status = "Failed",
-                    Error = OcrEobDuplicatePolicy.DuplicateUploadMessage
-                };
-            }
 
             // Receipt
             var amount = parsed.DocumentTotals?.ProviderPaid ?? parsed.DocumentTotals?.CheckAmount ?? 0;
@@ -390,12 +365,12 @@ public sealed class OcrPipelineCoordinator
             {
                 FileName = fileName,
                 Status = "Failed",
-                Error = ex.Message
+                Error = DescribeUploadError(ex, fileName)
             };
         }
     }
 
-    private async Task<(int UploadId, bool IsCorrection, bool DuplicateBlocked)> ResolveOcrUploadAsync(
+    private async Task<(int UploadId, bool IsAlreadyExist)> ResolveOcrUploadAsync(
         byte[] pdfBytes,
         string fileName,
         ParsedEobHeader parsed,
@@ -409,25 +384,18 @@ public sealed class OcrPipelineCoordinator
         if (existing == null)
         {
             var uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
-            return (uploadId, false, false);
-        }
-
-        var incomingAmount = OcrEobDuplicatePolicy.GetDocumentAmount(parsed);
-        if (OcrEobDuplicatePolicy.IsExactDuplicate(
-                existing.EobDate, existing.TotPaidAmt, parsed.StatementDate, incomingAmount))
-        {
-            return (0, true, true);
+            return (uploadId, false);
         }
 
         if (existing.UploadId <= 0)
         {
             var uploadId = await _store.SaveNewDocumentAsync(pdfBytes, fileName, parsed, orgId, userId, ct);
-            return (uploadId, false, false);
+            return (uploadId, false);
         }
 
         var updatedId = await _store.UpsertDocumentAsync(
             pdfBytes, fileName, parsed, existing.HeaderId, existing.UploadId, orgId, userId, ct);
-        return (updatedId, true, false);
+        return (updatedId, true);
     }
 
     private static void AppendNoPostWarning(PostingResult postResult)
@@ -447,30 +415,41 @@ public sealed class OcrPipelineCoordinator
         return postResult.SkippedCount > 0 ? "Partial" : "Successful";
     }
 
-    private static OcrUploadResult DuplicateUploadResult(string fileName, string checkNo) => new()
-    {
-        Success = false,
-        IsAlreadyExist = true,
-        FileName = fileName,
-        CheckEFT = checkNo,
-        Error = OcrEobDuplicatePolicy.DuplicateUploadMessage
-    };
-
     private static void EnsureCheckIdentity(ParsedEobHeader parsed, string fileName)
     {
         if (string.IsNullOrWhiteSpace(parsed.CheckEFT))
             throw new InvalidDataException($"The payer check/EFT number could not be read from '{Path.GetFileName(fileName)}'. No data was saved.");
     }
 
+    private static string DescribeUploadError(Exception ex, string fileName)
+    {
+        if (ex is InvalidDataException or InvalidOperationException)
+            return ex.Message;
+
+        var name = Path.GetFileName(fileName);
+        if (ex.GetType().Name.Contains("Pdf", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("startxref", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("PDF", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"PDF '{name}' could not be opened. No data was saved or posted.";
+        }
+
+        return ex.Message;
+    }
+
     private static void EnsureStructuredResult(ParsedEobHeader parsed, string fileName, string payer)
     {
         var safeName = Path.GetFileName(fileName);
         if (parsed.Patients.Count == 0)
-            throw new InvalidDataException($"{payer} PDF '{safeName}' contains no readable claims. No data was saved or posted.");
-        if (!parsed.Patients.SelectMany(x => x.Procedures).Any())
-            throw new InvalidDataException($"{payer} PDF '{safeName}' contains no readable service lines. No data was saved or posted.");
-        if (parsed.DocumentTotals == null)
-            throw new InvalidDataException($"{payer} PDF '{safeName}' contains no readable document totals. No data was saved or posted.");
+        {
+            var scanned = parsed.Warnings.Any(warning =>
+                warning.Contains("no extractable text", StringComparison.OrdinalIgnoreCase)
+                || warning.Contains("scanned image", StringComparison.OrdinalIgnoreCase));
+            throw new InvalidDataException(scanned
+                ? $"{payer} PDF '{safeName}' is a scanned image with no extractable text. No data was saved or posted."
+                : $"{payer} PDF '{safeName}' contains no readable claims. No data was saved or posted.");
+        }
+        // Legacy LT OCR saved the remittance even when some service lines or totals were incomplete.
     }
 }
 

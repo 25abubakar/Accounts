@@ -45,7 +45,7 @@ internal static class LegacyAccountBankSettleMatch
         BankStatement? bank = null;
         if (entry.InstrumentNo != null)
         {
-            bank = First(unsettledStatements, row => row.InstrumentNo == entry.InstrumentNo);
+            bank = First(unsettledStatements, row => row.Credit > 0 && row.InstrumentNo == entry.InstrumentNo);
             bank ??= First(unsettledStatements, row => row.Credit == amount && row.PostingDate == entry.TransDate);
         }
         else

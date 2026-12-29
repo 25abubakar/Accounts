@@ -21,6 +21,8 @@ public sealed class AvailityEobParser : IAvailityEobParser
         var pages = _extractor.ExtractPages(pdfBytes, yTolerance: 3.5, xGap: 0.75);
         var header = new ParsedEobHeader { Source = "AVAILITY Docs" };
         if (pages.Count == 0) return header;
+        if (pages.All(page => page.WordCount == 0))
+            header.Warnings.Add("This PDF has no extractable text. Scanned image remittances cannot be read from text.");
 
         ParseHeader(pages[0], header);
         ParsedPatient? patient = null;
@@ -31,7 +33,7 @@ public sealed class AvailityEobParser : IAvailityEobParser
             for (var index = 0; index < page.Lines.Count; index++)
             {
                 var line = page.Lines[index];
-                var text = Normalize(line.Text);
+                var text = LineText(line);
 
                 if (IsPatientHeader(text))
                 {
@@ -81,12 +83,10 @@ public sealed class AvailityEobParser : IAvailityEobParser
                 .SelectMany(p => p.Procedures)
                 .Sum(p => p.ProviderDiscount ?? 0m);
 
-        if (header.Patients.Count == 0 || header.Patients.All(patient => patient.Procedures.Count == 0))
-        {
-            header.Patients.Clear();
-            ParseCompactTextLayout(pages, header);
-        }
+        PreferCompactLayoutWhenRicher(pages, header);
 
+        if (header.DocumentTotals == null)
+            header.DocumentTotals = BuildTotalsFromPatients(header);
         if (header.DocumentTotals == null) header.Warnings.Add("Availity document totals could not be read.");
         if (header.Patients.Count == 0) header.Warnings.Add("Availity patient claims could not be read.");
         return header;
@@ -100,7 +100,7 @@ public sealed class AvailityEobParser : IAvailityEobParser
     {
         var lines = pages
             .SelectMany(page => page.Lines)
-            .Select(line => Normalize(line.Text))
+            .Select(LineText)
             .Where(line => !string.IsNullOrWhiteSpace(line))
             .TakeWhile(line => !line.StartsWith("GLOSSARY", StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -434,7 +434,7 @@ public sealed class AvailityEobParser : IAvailityEobParser
         Regex.IsMatch(text, @"^NAME\s+.*\bMID\b.*\bACNT\b.*\bICN\b", RegexOptions.IgnoreCase);
 
     private static ParsedPatient? ParsePatient(TextLine line) =>
-        ParseCompactPatientHeader(Normalize(line.Text));
+        ParseCompactPatientHeader(LineText(line));
 
     private static bool TryParseProcedure(TextLine line, out ParsedProcedure procedure)
     {
@@ -571,6 +571,62 @@ public sealed class AvailityEobParser : IAvailityEobParser
         for (var index = 0; index < lines.Count; index++) if (predicate(lines[index])) return index;
         return -1;
     }
+
+    /// <summary>
+    /// Keep the compact token parse when it reads more claim lines than the X-position path.
+    /// Coordinate parsing can accept a partial Availity row and then skip the legacy fallback.
+    /// </summary>
+    private static void PreferCompactLayoutWhenRicher(IReadOnlyList<PdfPageLines> pages, ParsedEobHeader header)
+    {
+        var coordinatePatients = header.Patients.ToList();
+        var coordinateTotals = header.DocumentTotals;
+        var coordinateProcedures = coordinatePatients.Sum(patient => patient.Procedures.Count);
+
+        header.Patients.Clear();
+        header.DocumentTotals = null;
+        ParseCompactTextLayout(pages, header);
+
+        var compactProcedures = header.Patients.Sum(patient => patient.Procedures.Count);
+        var compactPatients = header.Patients.Count;
+        var useCompact = compactPatients > coordinatePatients.Count
+            || compactProcedures > coordinateProcedures
+            || (compactProcedures == coordinateProcedures && compactPatients > 0 && coordinateProcedures == 0);
+
+        if (!useCompact)
+        {
+            header.Patients.Clear();
+            header.Patients.AddRange(coordinatePatients);
+            header.DocumentTotals = coordinateTotals ?? header.DocumentTotals;
+        }
+        else if (header.DocumentTotals == null)
+        {
+            header.DocumentTotals = coordinateTotals;
+        }
+    }
+
+    private static ParsedDocumentTotals? BuildTotalsFromPatients(ParsedEobHeader header)
+    {
+        if (header.Patients.Count == 0) return null;
+        var procedures = header.Patients.SelectMany(patient => patient.Procedures).ToList();
+        if (procedures.Count == 0 && header.Patients.All(patient => patient.ProviderPaid == null && patient.Billed == null))
+            return null;
+
+        return new ParsedDocumentTotals
+        {
+            ClaimCount = header.Patients.Count,
+            Billed = header.Patients.Sum(patient => patient.Billed ?? patient.Procedures.Sum(proc => proc.Billed ?? 0m)),
+            Allowed = header.Patients.Sum(patient => patient.Allowed ?? patient.Procedures.Sum(proc => proc.Allowed ?? 0m)),
+            Deductible = header.Patients.Sum(patient => patient.Deductible ?? 0m),
+            CoInsurance = header.Patients.Sum(patient => patient.CoInsurance ?? 0m),
+            ProviderPaid = header.Patients.Sum(patient => patient.ProviderPaid ?? patient.Procedures.Sum(proc => proc.ProviderPaid ?? 0m)),
+            CheckAmount = header.Patients.Sum(patient => patient.Net ?? patient.ProviderPaid ?? 0m)
+        };
+    }
+
+    private static string LineText(TextLine line) =>
+        Normalize(line.Words.Count > 0
+            ? string.Join(" ", line.Words.Select(word => word.Text))
+            : line.Text);
 
     private static string Normalize(string value) => Regex.Replace(value.Trim(), @"\s+", " ");
     private static string? NullIfEmpty(string value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

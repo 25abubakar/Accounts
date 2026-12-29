@@ -484,6 +484,7 @@ public sealed class RoznamchaProcessLogDto
 public sealed class DeleteRoznamchaRequest
 {
     public string? Remarks { get; set; }
+    public string? PinCode { get; set; }
 }
 
 public sealed class BulkRoznamchaStatusRequest
@@ -1006,6 +1007,12 @@ public sealed class BankStatementDto
     public string? StatusName { get; set; }
     public string? ColorCode { get; set; }
     public string? FontColor { get; set; }
+}
+
+public sealed class PairBankStatementReversalRequest
+{
+    public long FirstId { get; set; }
+    public long SecondId { get; set; }
 }
 
 public sealed class SaveBankStatementRequest

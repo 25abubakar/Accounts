@@ -158,7 +158,7 @@ public sealed class HealthNetClaimPostingService
             proc.DateOfService, header.StatementDate, header.StatementDateParsed);
         var bestMatch = await OcrLegacyApptMatcher.FindAppointmentCodeAsync(
             _db, tenantId, orgId, patient.PatientNo, proc.ProcedureCode, dosStr, p.MID, ct,
-            proc.Modifiers, consumedApptCodeIds);
+            proc.Modifiers, consumedApptCodeIds, billedAmount: null, statementDate: header.StatementDate);
 
         if (bestMatch == null)
         {

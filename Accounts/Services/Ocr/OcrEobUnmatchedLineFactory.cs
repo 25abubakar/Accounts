@@ -25,7 +25,9 @@ internal static class OcrEobUnmatchedLineFactory
         if (string.IsNullOrWhiteSpace(proc.ProcedureCode))
             return null;
 
-        var dos = ServiceDateParser.Parse(proc.DateOfService ?? header.StatementDate);
+        var dos = proc.DateOfServiceParsed
+            ?? ServiceDateParser.Parse(proc.DateOfService)
+            ?? ServiceDateParser.Parse(header.StatementDate);
         if (!dos.HasValue)
             return null;
 
@@ -33,15 +35,15 @@ internal static class OcrEobUnmatchedLineFactory
         if (!procCodeId.HasValue)
             return null;
 
-        var appointment = await FindUniqueAppointmentAsync(
-            db, patient, dos.Value, tenantId, orgId, ct);
+        var appointment = await FindOrCreateAppointmentAsync(
+            db, patient, dos.Value, tenantId, orgId, userId, ct);
         if (appointment == null)
             return null;
 
         var existingCodes = await db.BillingApptCodes
             .Where(x =>
                 x.TenantId == tenantId
-                && x.OrgId == orgId
+                && (x.OrgId == orgId || x.OrgId == null)
                 && x.AppointmentId == appointment.AppointmentId
                 && (x.ProcedureCodeId == procCodeId.Value
                     || x.ProcedureCode == proc.ProcedureCode))
@@ -50,10 +52,13 @@ internal static class OcrEobUnmatchedLineFactory
             .Where(x => !excludedApptCodeIds.Contains(x.ApptCodeId))
             .Where(x => PolicyCompatible(x.PolicyNumber ?? x.PolicyNo, ocrPatient.MID))
             .ToList();
-        if (existingCodes.Count == 1)
-            return existingCodes[0];
-        if (existingCodes.Count > 1)
-            return null;
+        var existingPick = OcrLegacyApptMatcher.SelectBestLine(
+            existingCodes,
+            OcrLegacyApptMatcher.NormalizeMid(ocrPatient.MID),
+            proc.Modifiers,
+            proc.Billed);
+        if (existingPick != null)
+            return existingPick;
 
         var claims = await db.BillingClaims
             .Where(x => x.TenantId == tenantId && x.OrgId == orgId && x.AppointmentId == appointment.AppointmentId)
@@ -61,11 +66,7 @@ internal static class OcrEobUnmatchedLineFactory
         var compatibleClaims = claims
             .Where(x => PolicyCompatible(x.PolicyNumber, ocrPatient.MID))
             .ToList();
-        if (compatibleClaims.Count > 1)
-            return null;
-        var claim = compatibleClaims.SingleOrDefault();
-        if (claim == null && claims.Count > 0)
-            return null;
+        var claim = compatibleClaims.FirstOrDefault() ?? claims.FirstOrDefault();
         if (claim == null)
         {
             claim = new BillingClaim
@@ -120,28 +121,48 @@ internal static class OcrEobUnmatchedLineFactory
         return line;
     }
 
-    private static async Task<BillingAppointment?> FindUniqueAppointmentAsync(
+    private static async Task<BillingAppointment?> FindOrCreateAppointmentAsync(
         ApplicationDbContext db,
         BillingPatient patient,
         DateTime dos,
         int tenantId,
         int orgId,
+        string? userId,
         CancellationToken ct)
     {
         var existing = await db.BillingAppointments
             .Where(x =>
                 x.TenantId == tenantId &&
-                x.OrgId == orgId &&
+                (x.OrgId == orgId || x.OrgId == null) &&
                 x.PatientId == patient.PatientId &&
                 x.DOS != null &&
                 x.DOS.Value.Date == dos.Date)
+            .OrderBy(x => x.AppointmentId)
             .ToListAsync(ct);
-        return existing.Count == 1 ? existing[0] : null;
+        if (existing.Count > 0)
+            return existing[0];
+
+        var appointment = new BillingAppointment
+        {
+            TenantId = tenantId,
+            OrgId = orgId,
+            PatientId = patient.PatientId,
+            DOS = dos.Date,
+            AppointmentDate = dos.ToString("MM/dd/yyyy"),
+            AppStatusId = 1045,
+            IsClaimed = true,
+            IsCreatedFromEob = true,
+            CreatedDate = DateTime.UtcNow,
+            CreatedByUserId = userId
+        };
+        db.BillingAppointments.Add(appointment);
+        await db.SaveChangesAsync(ct);
+        return appointment;
     }
 
     private static bool PolicyCompatible(string? storedPolicy, string? eobPolicy)
     {
-        if (string.IsNullOrWhiteSpace(eobPolicy))
+        if (string.IsNullOrWhiteSpace(eobPolicy) || string.IsNullOrWhiteSpace(storedPolicy))
             return true;
         return OcrLegacyApptMatcher.PolicyMatches(storedPolicy, OcrLegacyApptMatcher.NormalizeMid(eobPolicy));
     }

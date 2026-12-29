@@ -10,9 +10,15 @@ internal static class RozApprovalSettlement
     internal static async Task<bool> TryMatchAsync(
         ApplicationDbContext db, RoznamchaEntry entry, string? process, string? userId, CancellationToken ct)
     {
-        if (process is not ("Payment" or "Receipt") || !entry.IsApproved || entry.IsDeleted || !entry.IsShow ||
+        if (process is not ("Payment" or "Receipt") || !entry.IsApproved || entry.IsDeleted ||
             entry.IsSettled || entry.IsMatchedCopay || !string.IsNullOrWhiteSpace(entry.BankLtRef))
             return false;
+        if (!entry.IsShow)
+        {
+            var cardIds = await RozInternalTransferRules.LoadCreditCardStatementAccountIdsAsync(db, entry.TenantId, ct);
+            if (!RozInternalTransferRules.IsHiddenCardTransferReceipt(entry, cardIds))
+                return false;
+        }
 
         var billing = process == "Receipt" && await IsBillingReceiptAsync(db, entry, ct);
         BankStatement? bank;
@@ -35,6 +41,7 @@ internal static class RozApprovalSettlement
                 ? candidates.Where(b => b.PostingDate == entry.TransDate)
                 : candidates.Where(b => b.InstrumentNo == entry.InstrumentNo);
             var matches = await candidates.Take(2).ToListAsync(ct);
+            matches.RemoveAll(b => RozBankSettlementParity.IsClaimedByAnotherJournal(b, entry.Ref));
             bank = matches.Count == 1 ? matches[0] : null;
         }
 
@@ -66,7 +73,7 @@ internal static class RozApprovalSettlement
         var instrument = !string.IsNullOrWhiteSpace(entry.InstrumentNo);
         var last = entry.TransDate.AddDays(29);
         var candidates = await OpenLines(db, entry)
-            .Where(b => b.ChartAccountId != null && ((instrument && b.InstrumentNo == entry.InstrumentNo) ||
+            .Where(b => b.ChartAccountId != null && b.Credit > 0 && ((instrument && b.InstrumentNo == entry.InstrumentNo) ||
                 (b.Credit == entry.UsdAmount && b.PostingDate >= entry.TransDate && b.PostingDate <= last)))
             .OrderBy(b => b.Id).ToListAsync(ct);
         candidates.RemoveAll(b => b.IsSettled || b.IsMatched || b.MatchedRoznamchaEntryId.HasValue);
@@ -86,6 +93,7 @@ internal static class RozApprovalSettlement
     {
         var now = DateTime.UtcNow;
         var reference = bank.ReferenceNumber ?? bank.BankRef ?? bank.TransactionReferenceNumber ?? $"LT-ST-{bank.Id}";
+        RozBankSettlementParity.EnsureJournalMatchesBankSide(entry, bank);
         if (billing)
         {
             BankStatementRozSettlement.ApplySettledReceiptLink(bank, entry, userId, now, statusId);
@@ -94,6 +102,13 @@ internal static class RozApprovalSettlement
         }
         else
         {
+            var expectedAccount = RozBankSettlementParity.StatementChartAccountId(entry);
+            var payment = entry.RoznamchaTypeId == 1;
+            var correctSide = payment ? bank.Debit.GetValueOrDefault() > 0 : bank.Credit.GetValueOrDefault() > 0;
+            if (expectedAccount != bank.ChartAccountId || !correctSide)
+                throw new InvalidOperationException(
+                    $"{entry.Ref ?? $"Entry #{entry.Id}"} can settle only with its own {(payment ? "From-account debit" : "To-account credit")} bank line.");
+
             bank.IsSettled = true;
             bank.IsMatched = true;
             bank.MatchedRoznamchaEntryId = entry.Id;

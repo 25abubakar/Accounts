@@ -11,16 +11,18 @@ public static class ProcessWorkflowPinRules
         ("PAYROLL", "CREATE"), ("PAYROLL", "VERIFY"), ("PAYROLL", "APPROVE"), ("PAYROLL", "PAY"),
         ("DEDUCTION", "APPROVE"),
         ("ASSESSMENT", "PAY"),
-        ("PAYMENT_ROZ", "PROCESS"), ("PAYMENT_ROZ", "APPROVE"), ("PAYMENT_ROZ", "SETTLE"),
-        ("RECEIPT_ROZ", "PROCESS"), ("RECEIPT_ROZ", "APPROVE"), ("RECEIPT_ROZ", "SETTLE"),
-        ("PAYMENT_ROZ_REVERSE", "UNSETTLE")
+        ("PAYMENT_ROZ", "PROCESS"), ("PAYMENT_ROZ", "APPROVE"), ("PAYMENT_ROZ", "SETTLE"), ("PAYMENT_ROZ", "DELETE"),
+        ("RECEIPT_ROZ", "PROCESS"), ("RECEIPT_ROZ", "APPROVE"), ("RECEIPT_ROZ", "SETTLE"), ("RECEIPT_ROZ", "DELETE"),
+        ("PAYMENT_ROZ_REVERSE", "UNSETTLE"),
+        ("RECEIPT_ROZ_REVERSE", "UNSETTLE")
     ];
 
     public static bool RequiresPin(string processCode, string actionCode) =>
         (processCode == "PAYROLL" && actionCode is "APPROVE" or "PAY") ||
         (processCode == "DEDUCTION" && actionCode == "APPROVE") ||
         (processCode == "ASSESSMENT" && actionCode == "PAY") ||
-        (processCode == "PAYMENT_ROZ_REVERSE" && actionCode == "UNSETTLE");
+        ((processCode == "PAYMENT_ROZ_REVERSE" || processCode == "RECEIPT_ROZ_REVERSE") && actionCode == "UNSETTLE") ||
+        ((processCode == "PAYMENT_ROZ" || processCode == "RECEIPT_ROZ") && actionCode == "DELETE");
 
     public static bool PayrollRequiresPin(string actionCode) =>
         actionCode is "APPROVE" or "PAY";

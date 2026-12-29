@@ -256,7 +256,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [Idempotent]
     public Task<IActionResult> DeleteRoznamchaUpdate(
         long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
-        DeleteRozEntry(id, "RECEIPT", RoznamchaUpdateRoute, request?.Remarks, ct);
+        DeleteRozEntry(id, "RECEIPT", RoznamchaUpdateRoute, request, ct);
 
     [HttpGet("roznamcha-update/{id:long}/attachments")]
     public async Task<IActionResult> RoznamchaUpdateAttachments(long id, CancellationToken ct)
@@ -520,11 +520,13 @@ public sealed class AccountsRoznamchaController : ControllerBase
             canApprove = actions.Contains("APPROVE"),
             canSettle = actions.Contains("SETTLE"),
             canUnsettle = actions.Contains("UNSETTLE") && await HasActionAsync(route, "EDIT", ct),
+            canDelete = actions.Contains("DELETE") && await HasActionAsync(route, "DELETE", ct),
             pinProcess = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "PROCESS", ct),
             pinApprove = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "APPROVE", ct),
             pinSettle = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "SETTLE", ct),
-            pinUnsettle = processName == "Payment" &&
-                await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, "PAYMENT_ROZ_REVERSE", "UNSETTLE", ct)
+            pinUnsettle = await ProcessWorkflowPinRules.IsRequiredAsync(
+                _db, tenantId, RozWorkflowAccess.ReverseModule(processName), "UNSETTLE", ct),
+            pinDelete = await ProcessWorkflowPinRules.IsRequiredAsync(_db, tenantId, processCode, "DELETE", ct)
         }));
     }
 
@@ -636,7 +638,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [HttpDelete("payment-roz/{id:long}")]
     [Idempotent]
     public Task<IActionResult> DeletePaymentRoz(long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
-        DeleteRozEntry(id, "PAYMENT", PaymentRozRoute, request?.Remarks, ct);
+        DeleteRozEntry(id, "PAYMENT", PaymentRozRoute, request, ct);
 
     [HttpPost("payment-roz/{id:long}/restore")]
     [Idempotent]
@@ -703,7 +705,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
             !await HasActionAsync(PaymentRozRoute, "VIEW", ct) || !await HasActionAsync(PaymentRozRoute, "EDIT", ct))
             return Forbid();
 
-        var authorityError = await GuardPaymentReverseAuthorityAsync(request.PinCode, ct);
+        var authorityError = await GuardRozReverseAuthorityAsync("Payment", request.PinCode, ct);
         if (authorityError != null) return authorityError;
         if (string.IsNullOrWhiteSpace(request.Reason))
             return BadRequest(ApiResponse<object?>.Fail("A reversal reason is required."));
@@ -721,6 +723,10 @@ public sealed class AccountsRoznamchaController : ControllerBase
         catch (InvalidOperationException ex)
         {
             return BadRequest(ApiResponse<object?>.Fail(ex.Message));
+        }
+        catch (DbUpdateException ex)
+        {
+            return BadRequest(ApiResponse<object?>.Fail(UnsettleSaveError(ex)));
         }
     }
 
@@ -761,7 +767,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     [HttpDelete("receipt-roz/{id:long}")]
     [Idempotent]
     public Task<IActionResult> DeleteReceiptRoz(long id, [FromBody] DeleteRoznamchaRequest? request, CancellationToken ct) =>
-        DeleteRozEntry(id, "RECEIPT", ReceiptRozRoute, request?.Remarks, ct);
+        DeleteRozEntry(id, "RECEIPT", ReceiptRozRoute, request, ct);
 
     [HttpPost("receipt-roz/{id:long}/restore")]
     [Idempotent]
@@ -1060,6 +1066,47 @@ public sealed class AccountsRoznamchaController : ControllerBase
         return await SettleRozEntriesAsync(request, receiptTypeId.Value, "Receipt", "receipt", ct);
     }
 
+    [HttpPost("receipt-roz/unsettle")]
+    [Idempotent]
+    public async Task<IActionResult> UnsettleReceipts([FromBody] UnsettlePaymentRozRequest request, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue ||
+            !await HasActionAsync(ReceiptRozRoute, "VIEW", ct) || !await HasActionAsync(ReceiptRozRoute, "EDIT", ct))
+            return Forbid();
+
+        var authorityError = await GuardRozReverseAuthorityAsync("Receipt", request.PinCode, ct);
+        if (authorityError != null) return authorityError;
+        if (string.IsNullOrWhiteSpace(request.Reason))
+            return BadRequest(ApiResponse<object?>.Fail("A reversal reason is required."));
+
+        var receiptTypeId = await ResolveRoznamchaTypeIdAsync("RECEIPT", ct);
+        if (!receiptTypeId.HasValue)
+            return BadRequest(ApiResponse<object?>.Fail("Receipt type configuration is missing."));
+
+        try
+        {
+            var count = await _transactions.ReversePaymentSettlementAsync(receiptTypeId.Value, request.Ids, request.Reason.Trim(), ct);
+            return Ok(ApiResponse<object>.Ok(new { unsettledCount = count },
+                $"{count} receipt(s) reversed to Approved and removed from bank settlement."));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(ApiResponse<object?>.Fail(ex.Message));
+        }
+        catch (DbUpdateException ex)
+        {
+            return BadRequest(ApiResponse<object?>.Fail(UnsettleSaveError(ex)));
+        }
+    }
+
+    private static string UnsettleSaveError(DbUpdateException ex)
+    {
+        var message = ex.InnerException?.Message ?? ex.Message;
+        return message.Contains("held", StringComparison.OrdinalIgnoreCase)
+            ? "This bank entry is held and cannot be changed until the settle hold is released. Unsettle again. If it still fails, the hold is still blocking the bank line."
+            : message;
+    }
+
     private Task<int?> ResolveRoznamchaTypeIdAsync(string code, CancellationToken ct) =>
         _db.AccountsRoznamchaTypes.AsNoTracking().Where(x => x.IsActive && x.Code == code)
             .Select(x => (int?)x.Id).FirstOrDefaultAsync(ct);
@@ -1113,17 +1160,26 @@ public sealed class AccountsRoznamchaController : ControllerBase
         catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
     }
 
-    private async Task<IActionResult> DeleteRozEntry(long id, string typeCode, string route, string? remarks, CancellationToken ct)
+    private async Task<IActionResult> DeleteRozEntry(long id, string typeCode, string route, DeleteRoznamchaRequest? request, CancellationToken ct)
     {
         if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync(route, "DELETE", ct))
             return Forbid();
+        var authorizedRozDelete = route is PaymentRozRoute or ReceiptRozRoute;
+        if (authorizedRozDelete)
+        {
+            var processName = typeCode == "RECEIPT" ? "Receipt" : "Payment";
+            var authorityError = await GuardRozDeleteAuthorityAsync(processName, request?.PinCode, ct);
+            if (authorityError != null) return authorityError;
+            if (string.IsNullOrWhiteSpace(request?.Remarks))
+                return BadRequest(ApiResponse<object?>.Fail("A deletion reason is required."));
+        }
         try
         {
             var typeId = await ResolveRoznamchaTypeIdAsync(typeCode, ct);
             if (!typeId.HasValue || !await _db.RoznamchaEntries.AsNoTracking()
                     .AnyAsync(x => x.Id == id && x.RoznamchaTypeId == typeId.Value && !x.IsDeleted, ct))
                 return NotFound(ApiResponse<object?>.Fail("Transaction was not found."));
-            await _transactions.SoftDeleteAsync(id, remarks, ct);
+            await _transactions.SoftDeleteAsync(id, request?.Remarks, ct);
             return Ok(ApiResponse<object?>.Ok(null, "Transaction deleted successfully."));
         }
         catch (DbUpdateConcurrencyException) { return Conflict(ApiResponse<object?>.Fail("This transaction or its linked transfer changed. Reload before deleting again.")); }
@@ -1395,17 +1451,31 @@ public sealed class AccountsRoznamchaController : ControllerBase
         return false;
     }
 
-    private async Task<IActionResult?> GuardPaymentReverseAuthorityAsync(string? pinCode, CancellationToken ct)
+    private async Task<IActionResult?> GuardRozDeleteAuthorityAsync(string processName, string? pinCode, CancellationToken ct)
     {
-        var authority = await MyRozAuthorities("Payment").SingleOrDefaultAsync(row => row.ActionCode == "UNSETTLE", ct);
+        var authority = await MyRozAuthorities(processName).SingleOrDefaultAsync(row => row.ActionCode == "DELETE", ct);
         if (authority == null)
             return StatusCode(StatusCodes.Status403Forbidden, new
             {
-                message = "Unsettle is not assigned to you in Workflow Authorities > Payment Roz > Unsettle."
+                message = $"Delete is not assigned to you in Workflow Authorities > {processName} Roz > Delete."
             });
         var pin = await ProcessWorkflowPinRules.CheckAsync(
             _db, _tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier),
-            "PAYMENT_ROZ_REVERSE", "UNSETTLE", pinCode, "Payment Roz Reverse", ct);
+            RozWorkflowAccess.Module(processName), "DELETE", pinCode, $"{processName} Roz Delete", ct);
+        return pin.Allowed ? null : StatusCode(pin.StatusCode, new { message = pin.Message });
+    }
+
+    private async Task<IActionResult?> GuardRozReverseAuthorityAsync(string processName, string? pinCode, CancellationToken ct)
+    {
+        var authority = await MyRozAuthorities(processName).SingleOrDefaultAsync(row => row.ActionCode == "UNSETTLE", ct);
+        if (authority == null)
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                message = $"Unsettle is not assigned to you in Workflow Authorities > {processName} Roz > Unsettle."
+            });
+        var pin = await ProcessWorkflowPinRules.CheckAsync(
+            _db, _tenant.RequiredTenantId, User.FindFirstValue(ClaimTypes.NameIdentifier),
+            RozWorkflowAccess.ReverseModule(processName), "UNSETTLE", pinCode, $"{processName} Roz Reverse", ct);
         return pin.Allowed ? null : StatusCode(pin.StatusCode, new { message = pin.Message });
     }
 

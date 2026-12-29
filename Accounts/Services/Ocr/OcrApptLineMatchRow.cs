@@ -9,5 +9,6 @@ internal sealed class OcrApptLineMatchRow
     public string? ProcedureCode { get; init; }
     public string? PolicyNo { get; init; }
     public DateTime? Dos { get; init; }
+    public DateTime? CreatedDate { get; init; }
     public bool? IsUpload { get; init; }
 }

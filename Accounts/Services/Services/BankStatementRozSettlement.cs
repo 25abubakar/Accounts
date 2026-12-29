@@ -23,6 +23,7 @@ internal static class BankStatementRozSettlement
         DateTime utcNow,
         int settledStatusId = 20)
     {
+        RozBankSettlementParity.EnsureJournalMatchesBankSide(entry, bank);
         bank.IsSettled = true;
         bank.IsMatched = true;
         bank.MatchedRoznamchaEntryId = entry.Id;

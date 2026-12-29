@@ -119,6 +119,12 @@ public sealed class BankStatementsController(
             };
     }
 
+    [HttpPost("pair-reversal")]
+    public Task<IActionResult> PairReversal([FromBody] PairBankStatementReversalRequest request, CancellationToken ct) =>
+        Run(async () => ApiResponse<IReadOnlyList<BankStatementDto>>.Ok(
+            await service.PairReversalAsync(request, ct),
+            "The two bank lines are now settled against each other."));
+
     [HttpPost]
     public Task<IActionResult> Create([FromBody] SaveBankStatementRequest request, CancellationToken ct) =>
         Run(async () => ApiResponse<BankStatementDto>.Ok(await service.SaveAsync(null, request, ct), "Bank statement added successfully."));

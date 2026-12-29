@@ -3,6 +3,7 @@ using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Idempotency;
 using Accounts.Models;
+using Accounts.Services;
 using Accounts.Services.Interfaces;
 using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -426,8 +427,7 @@ public sealed class RemindersController : ControllerBase
         CancellationToken ct,
         bool payable = false)
     {
-        if (dto.Amount < 0)
-            return "Amount cannot be negative.";
+        dto.Amount = ReminderAmount.Posting(dto.Amount);
 
         if (dto.RemindDay is < 0 or > 3650)
             return "Remind Day must be between 0 and 3650.";
@@ -560,7 +560,7 @@ public sealed class RemindersController : ControllerBase
         row.ReceivedOn = dto.ReceivedOn;
         row.LastPaidDate = dto.LastPaidDate;
         row.PaidOn = dto.PaidOn;
-        row.Amount = decimal.Round(dto.Amount, 2, MidpointRounding.AwayFromZero);
+        row.Amount = ReminderAmount.Store(dto.Amount);
         row.CurrencyId = dto.CurrencyId;
         row.FrequencyTypeId = dto.FrequencyTypeId;
         row.InvoiceType = Clean(dto.InvoiceType, 120);
@@ -589,7 +589,7 @@ public sealed class RemindersController : ControllerBase
         row.ReceivedOn = dto.ReceivedOn;
         row.LastPaidDate = dto.LastPaidDate;
         row.PaidOn = dto.PaidOn;
-        row.Amount = decimal.Round(dto.Amount, 2, MidpointRounding.AwayFromZero);
+        row.Amount = ReminderAmount.Store(dto.Amount);
         row.CurrencyId = dto.CurrencyId;
         row.FrequencyTypeId = dto.FrequencyTypeId;
         row.InvoiceType = Clean(dto.InvoiceType, 120);

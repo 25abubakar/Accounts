@@ -2,6 +2,7 @@ using System.Globalization;
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Models;
+using Accounts.Services;
 using Accounts.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 
@@ -110,7 +111,7 @@ public sealed class PayableReceivableService(
         if (currentRow.IsInactive) throw new InvalidOperationException("Inactive recurring entry cannot be settled.");
         if (currentRow.PaidOn.HasValue)
             throw new InvalidOperationException("This recurring entry is already paid. It cannot be posted twice.");
-        var amount = request.Amount ?? currentRow.Amount;
+        var amount = ReminderAmount.Posting(request.Amount ?? currentRow.Amount);
         var fromAccountId = request.FromAccountId ?? currentRow.FromAccountId;
         var toAccountId = request.ToAccountId ?? currentRow.ToAccountId;
         var categoryId = request.CategoryId ?? currentRow.CategoryId;
@@ -162,7 +163,7 @@ public sealed class PayableReceivableService(
             row.ToAccountId = toAccountId;
             row.TransTypeId = transactionTypeId;
             row.CurrencyId = currencyId;
-            row.Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
+            row.Amount = ReminderAmount.Store(amount);
             row.LastPaidDate = settledOn;
             row.PaidOn = settledOn;
             row.Remarks = remarksAtSettle;
@@ -180,7 +181,7 @@ public sealed class PayableReceivableService(
             row.ToAccountId = toAccountId;
             row.TransTypeId = transactionTypeId;
             row.CurrencyId = currencyId;
-            row.Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
+            row.Amount = ReminderAmount.Store(amount);
             row.LastPaidDate = settledOn;
             row.PaidOn = settledOn;
             row.Remarks = remarksAtSettle;
@@ -243,7 +244,7 @@ public sealed class PayableReceivableService(
         var months = await ResolveFrequencyMonthsAsync(source, ct);
         var nextDue = source.DueDate.Value.AddMonths(months);
         var asBilled = await IsAsBilledInvoiceTypeAsync(source.InvoiceTypeId, ct);
-        var nextAmount = asBilled ? 0m : source.Amount;
+        var nextAmount = asBilled ? 0m : ReminderAmount.Store(source.Amount);
         var remarksBasis = !string.IsNullOrWhiteSpace(remarksAtSettle) ? remarksAtSettle : source.Remarks;
         var nextRemarks = RollPeriodText(remarksBasis, source.DueDate.Value, nextDue);
 
@@ -362,7 +363,7 @@ public sealed class PayableReceivableService(
 
     private async Task ValidateAsync(CreateRecurringTransactionRequest request, CancellationToken ct)
     {
-        if (request.Amount < 0) throw new InvalidOperationException("Amount cannot be negative.");
+        request.Amount = ReminderAmount.Posting(request.Amount);
         if (request.ReminderDays is < 0 or > 3650) throw new InvalidOperationException("Reminder days must be between 0 and 3650.");
         var ids = new[] { request.FromAccountId, request.ToAccountId }.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToList();
         if (ids.Count > 0 && await db.AccountsChartAccounts.AsNoTracking().CountAsync(x => ids.Contains(x.Id) && x.IsActive, ct) != ids.Count)
@@ -437,7 +438,7 @@ public sealed class PayableReceivableService(
         row.RemindDay = request.ReminderDays;
         row.RemindDate = request.DueDate?.AddDays(-request.ReminderDays);
         row.StatusId = request.StatusId;
-        row.Amount = decimal.Round(request.Amount, 2);
+        row.Amount = ReminderAmount.Store(request.Amount);
         row.CurrencyId = request.CurrencyId;
         row.Attachment = Clean(request.Attachment, 500);
         row.Remarks = Clean(request.Remarks, 2000);
@@ -465,7 +466,7 @@ public sealed class PayableReceivableService(
         row.RemindDay = request.ReminderDays;
         row.RemindDate = request.DueDate?.AddDays(-request.ReminderDays);
         row.StatusId = request.StatusId;
-        row.Amount = decimal.Round(request.Amount, 2);
+        row.Amount = ReminderAmount.Store(request.Amount);
         row.CurrencyId = request.CurrencyId;
         row.Attachment = Clean(request.Attachment, 500);
         row.Remarks = Clean(request.Remarks, 2000);
