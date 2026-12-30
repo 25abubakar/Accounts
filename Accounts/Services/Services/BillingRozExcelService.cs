@@ -111,6 +111,7 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                 .FirstOrDefaultAsync(ct) ?? 2;
 
             const int settledStatusId = 20;
+            var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(_db, "Receipt", ct) ?? 1066;
 
             IQueryable<RoznamchaEntry> entryQuery = _db.RoznamchaEntries.Where(x =>
                 x.TenantId == tenantId
@@ -152,7 +153,7 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                     bank, entry, userId, now, settledStatusId);
 
                 entry.BankLtRef = statementRef;
-                entry.EnterStatusId = settledStatusId;
+                entry.EnterStatusId = entry.IsManual ? manualSettleStatusId : settledStatusId;
                 entry.IsSettled = true;
                 entry.IsClosed = false;
                 if (bank.ChartAccountId.HasValue)
@@ -163,9 +164,9 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                 {
                     TenantId = tenantId,
                     RoznamchaEntryId = entry.Id,
-                    Action = "SettledBank",
-                    Notes = $"Settled with bank statement reference {statementRef}",
-                    StatusId = settledStatusId,
+                    Action = "AutoSettledBank",
+                    Notes = $"Auto settled with bank statement reference {statementRef}",
+                    StatusId = entry.EnterStatusId,
                     ProcessedByUserId = userId,
                     ProcessedOnUtc = now
                 });

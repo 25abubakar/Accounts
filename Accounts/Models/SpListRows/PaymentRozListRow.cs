@@ -43,6 +43,8 @@ public class PaymentRozSpListRow
     public bool IsDeleted { get; set; }
     public bool IsApproved { get; set; }
     public bool IsLocked { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsSettled { get; set; }
     public string? Attachment { get; set; }
     public string? Image { get; set; }
     public string? LibRef { get; set; }

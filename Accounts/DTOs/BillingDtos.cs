@@ -110,6 +110,12 @@ public sealed class BillingProcessLogRequest
     public string? CheckNo { get; set; }
 }
 
+public sealed class BillingBankRefUpdateRequest
+{
+    public string? BankLtRef { get; set; }
+    public string? Comments { get; set; }
+}
+
 public sealed class BillingStatusUpdateRequest
 {
     public int StatusId { get; set; }

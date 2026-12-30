@@ -174,7 +174,7 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
             x.Ref, x.Descriptions, x.SNo, x.OldRef, x.TransTypeId, x.TransModeId,
             x.CreatedOnUtc, x.CreatedByUserId, x.InstrumentNo, x.TaxTypeId, x.TaxRate, x.TaxAmt,
             x.Adjustment, x.Qty, x.Rate, x.EnterStatusId, x.Attachment, x.ImagePath, x.Remarks,
-            x.IsDeleted
+            x.IsDeleted, x.IsManual, x.IsSettled
         }).ToListAsync(ct);
 
         var entryIds = entries.Select(x => x.Id).ToArray();
@@ -311,11 +311,13 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 Attachment = ResolveReportAttachmentRef(entry.Ref, entry.OldRef, hasAttachment),
                 Remarks = entry.Remarks,
                 Description = entry.Descriptions,
-                Status = entry.EnterStatusId.HasValue ? statuses.GetValueOrDefault(entry.EnterStatusId.Value) : null,
-                StatusId = entry.EnterStatusId,
+                Status = ResolveReportStatusName(entry.IsManual, entry.IsSettled, entry.EnterStatusId, statuses),
+                StatusId = ResolveReportStatusId(entry.IsManual, entry.IsSettled, entry.EnterStatusId, statuses),
                 EnterStatusId = entry.EnterStatusId,
-                StatusColorCode = style?.ColorCode,
-                StatusFontColor = style?.FontColor,
+                StatusColorCode = ResolveReportStatusColor(entry.IsManual, entry.IsSettled, entry.EnterStatusId, style?.ColorCode),
+                StatusFontColor = ResolveReportStatusFont(entry.IsManual, entry.IsSettled, entry.EnterStatusId, style?.FontColor),
+                IsManual = entry.IsManual,
+                IsSettled = entry.IsSettled,
 
                 FromAccountId = entry.FromAccountId,
                 FromAccount = fromAcct?.AccountName,
@@ -391,7 +393,7 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                     from toAcct in toRows.DefaultIfEmpty()
                     join toCat in db.AccountsCategories.AsNoTracking() on toAcct.CategoryId equals toCat.Id into toCatRows
                     from toCat in toCatRows.DefaultIfEmpty()
-                    join st in db.AccountsEntryStatuses.AsNoTracking() on e.EnterStatusId equals st.Id into stRows
+                    join st in db.PlatformSettingStatuses.AsNoTracking() on e.EnterStatusId equals st.Id into stRows
                     from st in stRows.DefaultIfEmpty()
                     join u in db.Users.AsNoTracking() on e.CreatedByUserId equals u.Id into uRows
                     from u in uRows.DefaultIfEmpty()
@@ -430,15 +432,27 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                         Remarks = e.Remarks,
                         EnterStatusId = e.EnterStatusId,
                         Status = st != null ? st.Name : null,
-                        StatusColorCode = st != null ? st.ColorCode : null,
-                        StatusFontColor = st != null ? st.FontColor : null,
+                        StatusColorCode = null,
+                        StatusFontColor = null,
+                        IsManual = e.IsManual,
+                        IsSettled = e.IsSettled,
                         Attachment = e.Attachment ?? e.ImagePath,
                         IsDeleted = e.IsDeleted,
                         UpdatedBy = uu != null ? (uu.UserName ?? uu.Email ?? e.UpdatedByUserId) : e.UpdatedByUserId,
                         UpdatedOnUtc = e.UpdatedOnUtc
                     };
 
-        return await query.ToListAsync(ct);
+        var rows = await query.ToListAsync(ct);
+        foreach (var row in rows)
+        {
+            if (!RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
+                && !RozManualSettleStatus.IsManualSettleName(row.Status))
+                continue;
+            row.Status = RozManualSettleStatus.Name;
+            row.StatusColorCode = RozManualSettleStatus.ColorCode;
+            row.StatusFontColor = RozManualSettleStatus.FontColor;
+        }
+        return rows;
     }
 
     public async Task<IReadOnlyList<ReportRowDto>> BankAccountAsync(
@@ -1217,6 +1231,37 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
         public string? ReferenceNo { get; set; }
         public string? Description { get; set; }
     }
+
+    private static bool UseManualSettleDisplay(bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses) =>
+        RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId)
+        || (statusId is int id && statuses.TryGetValue(id, out var name) && RozManualSettleStatus.IsManualSettleName(name));
+
+    private static string? ResolveReportStatusName(
+        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses)
+    {
+        if (UseManualSettleDisplay(isManual, isSettled, statusId, statuses))
+            return RozManualSettleStatus.Name;
+        return statusId.HasValue ? statuses.GetValueOrDefault(statusId.Value) : null;
+    }
+
+    private static int? ResolveReportStatusId(
+        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses)
+    {
+        if (!UseManualSettleDisplay(isManual, isSettled, statusId, statuses))
+            return statusId;
+        var manual = statuses.FirstOrDefault(x => RozManualSettleStatus.IsManualSettleName(x.Value));
+        return manual.Key != 0 ? manual.Key : statusId;
+    }
+
+    private static string? ResolveReportStatusColor(bool isManual, bool isSettled, int? statusId, string? current) =>
+        RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId) || statusId == 1103
+            ? RozManualSettleStatus.ColorCode
+            : current;
+
+    private static string? ResolveReportStatusFont(bool isManual, bool isSettled, int? statusId, string? current) =>
+        RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId) || statusId == 1103
+            ? RozManualSettleStatus.FontColor
+            : current;
 }
 
 public sealed class ProjectCostService(ApplicationDbContext db, ICurrentUserService current, IReportService reports) : IProjectCostService

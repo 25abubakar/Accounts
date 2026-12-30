@@ -41,7 +41,7 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     }
 
     [HttpGet]
-    public async Task<IActionResult> GetAll(CancellationToken ct)
+    public async Task<IActionResult> GetAll(CancellationToken ct, [FromQuery] bool includeStaff = false)
     {
         try
         {
@@ -150,6 +150,13 @@ public sealed class ProcessCategoryApproversController : ControllerBase
                 }, ct);
 
         var pinPolicies = await ProcessWorkflowPinRules.ListAsync(_db, tenantId, ct);
+        if (includeStaff)
+        {
+            // Both reads require the same tenant and VIEW permission. Run them
+            // sequentially on this request's DbContext after a single guard.
+            var staff = await ReadStaffAsync(tenantId, ct);
+            return Ok(new { categories, assignments, actionAuthorities, pinPolicies, staff });
+        }
         return Ok(new { categories, assignments, actionAuthorities, pinPolicies });
         }
         catch (Exception ex) when (IsCanceledRequest(ex, ct))
@@ -203,13 +210,19 @@ public sealed class ProcessCategoryApproversController : ControllerBase
     {
         try
         {
-        var denied = await Guard("VIEW", ct); if (denied != null) return denied;
-        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue)
-            return Forbid();
+            var denied = await Guard("VIEW", ct); if (denied != null) return denied;
+            if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue)
+                return Forbid();
+            return Ok(await ReadStaffAsync(_tenant.TenantId.Value, ct));
+        }
+        catch (Exception ex) when (IsCanceledRequest(ex, ct))
+        {
+            return StatusCode(499);
+        }
+    }
 
-        var tenantId = _tenant.TenantId.Value;
-
-        var rows = await QueryAsync(
+    private Task<List<StaffPickerRow>> ReadStaffAsync(int tenantId, CancellationToken ct) =>
+        QueryAsync(
                 """
                 SELECT
                     sv.StaffId,
@@ -236,14 +249,6 @@ public sealed class ProcessCategoryApproversController : ControllerBase
                     Department = GetNullableString(reader, "Department"),
                     Designation = GetNullableString(reader, "Designation")
                 }, ct);
-
-        return Ok(rows);
-        }
-        catch (Exception ex) when (IsCanceledRequest(ex, ct))
-        {
-            return StatusCode(499);
-        }
-    }
 
     [HttpPost]
     public async Task<IActionResult> Assign([FromBody] AssignApproverDto dto, CancellationToken ct)
@@ -657,7 +662,7 @@ file sealed class AssignmentRow
     public string? ProfilePhotoUrl { get; set; }
 }
 
-file sealed class StaffPickerRow
+internal sealed class StaffPickerRow
 {
     public Guid StaffId { get; set; }
     public string FullName { get; set; } = string.Empty;

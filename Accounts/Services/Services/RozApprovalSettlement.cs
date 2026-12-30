@@ -36,10 +36,10 @@ internal static class RozApprovalSettlement
                 return false;
 
             var candidates = OpenLines(db, entry).Where(b => b.ChartAccountId == accountId &&
+                b.PostingDate == entry.TransDate &&
                 (payment ? b.Debit == amount : b.Credit == amount));
-            candidates = string.IsNullOrWhiteSpace(entry.InstrumentNo)
-                ? candidates.Where(b => b.PostingDate == entry.TransDate)
-                : candidates.Where(b => b.InstrumentNo == entry.InstrumentNo);
+            if (!string.IsNullOrWhiteSpace(entry.InstrumentNo))
+                candidates = candidates.Where(b => b.InstrumentNo == entry.InstrumentNo);
             var matches = await candidates.Take(2).ToListAsync(ct);
             matches.RemoveAll(b => RozBankSettlementParity.IsClaimedByAnotherJournal(b, entry.Ref));
             bank = matches.Count == 1 ? matches[0] : null;
@@ -51,7 +51,8 @@ internal static class RozApprovalSettlement
         var settledId = await RoznamchaStatusCatalog.Query(db, process)
             .Where(s => s.Code == "SETTLED").Select(s => (int?)s.Id).FirstOrDefaultAsync(ct);
         if (!settledId.HasValue) return false;
-        Apply(db, entry, bank, settledId.Value, userId, billing, null, automatic: true);
+        var manualSettleId = await RozManualSettleStatus.FindIdAsync(db, process, ct);
+        Apply(db, entry, bank, settledId.Value, userId, billing, null, automatic: true, manualSettleId);
         return true;
     }
 
@@ -89,11 +90,15 @@ internal static class RozApprovalSettlement
     }
 
     internal static void Apply(ApplicationDbContext db, RoznamchaEntry entry, BankStatement bank,
-        int statusId, string? userId, bool billing, string? comments, bool automatic)
+        int statusId, string? userId, bool billing, string? comments, bool automatic,
+        int? manualSettleStatusId = null)
     {
         var now = DateTime.UtcNow;
         var reference = bank.ReferenceNumber ?? bank.BankRef ?? bank.TransactionReferenceNumber ?? $"LT-ST-{bank.Id}";
-        RozBankSettlementParity.EnsureJournalMatchesBankSide(entry, bank);
+        if (billing)
+            RozBankSettlementParity.EnsureJournalMatchesBankSide(entry, bank);
+        else
+            RozBankSettlementParity.EnsureJournalMatchesBankLine(entry, bank);
         if (billing)
         {
             BankStatementRozSettlement.ApplySettledReceiptLink(bank, entry, userId, now, statusId);
@@ -122,14 +127,31 @@ internal static class RozApprovalSettlement
         entry.IsSettled = true;
         entry.IsApproved = true;
         entry.IsLocked = true;
+        var receipt = entry.RoznamchaTypeId == 2;
+        var manualStatusId = manualSettleStatusId ?? 1066;
+        if (!automatic)
+        {
+            entry.IsManual = true;
+            statusId = manualStatusId;
+        }
+        else if (receipt && entry.IsManual)
+            statusId = manualStatusId;
+        else if (receipt)
+            entry.IsManual = false;
         entry.EnterStatusId = statusId;
         entry.UpdatedByUserId = userId;
         entry.UpdatedOnUtc = now;
+        var notes = receipt
+            ? automatic
+                ? $"Auto settled with bank statement {reference}"
+                : $"Manual settled with bank statement {reference}. {comments}".Trim()
+            : automatic ? $"Auto-settled on approval with bank statement {reference}"
+                : comments ?? $"Matched bank statement {reference}";
         db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
         {
-            TenantId = entry.TenantId, RoznamchaEntryId = entry.Id, Action = "SettledBank",
-            Notes = automatic ? $"Auto-settled on approval with bank statement {reference}"
-                : comments ?? $"Matched bank statement {reference}",
+            TenantId = entry.TenantId, RoznamchaEntryId = entry.Id,
+            Action = receipt ? (automatic ? "AutoSettledBank" : "ManualSettledBank") : "SettledBank",
+            Notes = notes,
             StatusId = statusId, ProcessedByUserId = userId, ProcessedOnUtc = now
         });
     }

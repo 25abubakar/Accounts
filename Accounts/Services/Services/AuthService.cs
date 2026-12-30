@@ -171,9 +171,11 @@ namespace Accounts.Services.Services
                 // Login must remain read-only after credential validation.
                 // Rewriting AspNetUserClaims here caused concurrent sign-ins for
                 // the same account to race on Identity's ConcurrencyStamp: one
-                // login succeeded while the other returned HTTP 500. JWT claims
-                // are assembled from the current user/staff rows by JwtTokenService.
+                // login succeeded while the other returned HTTP 500. The Identity
+                // cookie carries the current tenant and staff claims.
                 var tokenWatch = Stopwatch.StartNew();
+                await _signInManager.SignInAsync(user, isPersistent: false);
+                WriteLoginSession(user);
                 var tokenPair = await _tokens.IssueAsync(user, dto.RememberMe);
                 tokenWatch.Stop();
                 RequestTrace.AddStage(_httpContextAccessor.HttpContext, "token", tokenWatch.ElapsedMilliseconds);
@@ -434,8 +436,8 @@ namespace Accounts.Services.Services
             if (!string.IsNullOrWhiteSpace(refreshToken))
                 await _tokens.RevokeAsync(refreshToken, "User logout");
 
-            // Remove a legacy Identity cookie if an older deployment left one.
             await _signInManager.SignOutAsync();
+            _httpContextAccessor.HttpContext?.Session.Clear();
             logoutWatch.Stop();
             RequestTrace.AddStage(_httpContextAccessor.HttpContext, "logout", logoutWatch.ElapsedMilliseconds);
         }
@@ -552,6 +554,18 @@ namespace Accounts.Services.Services
                 fresh.Add(new Claim(AccountClaimTypes.StaffId, staffId.Value.ToString()));
 
             await _userManager.AddClaimsAsync(user, fresh);
+        }
+
+        private void WriteLoginSession(ApplicationUser user)
+        {
+            var session = _httpContextAccessor.HttpContext?.Session;
+            if (session == null) return;
+
+            // Old LTAccount stores the signed-in organization on the server session.
+            if (user.TenantId.HasValue)
+                session.SetInt32("TenantId", user.TenantId.Value);
+            else
+                session.Remove("TenantId");
         }
 
         private async Task OpenApplicationLoginSessionAsync(ApplicationUser user)

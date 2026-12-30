@@ -175,6 +175,11 @@ public sealed class ManualSettleRequestDto
     public long? TargetId { get; set; }
 }
 
+public sealed class CopayBankRefUpdateDto
+{
+    public string? BankLtRef { get; set; }
+}
+
 public sealed class UnsettleRequestDto
 {
     public long? RoznamchaEntryId { get; set; }

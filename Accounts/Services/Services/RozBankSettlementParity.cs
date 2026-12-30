@@ -25,6 +25,37 @@ internal static class RozBankSettlementParity
         return accountId.HasValue && statementAccountIds.Contains(accountId.Value);
     }
 
+    internal static void EnsureJournalMatchesBankLine(RoznamchaEntry entry, BankStatement bank)
+    {
+        EnsureJournalMatchesBankSide(entry, bank);
+
+        var expectedAccount = StatementChartAccountId(entry);
+        if (expectedAccount != bank.ChartAccountId)
+            throw new InvalidOperationException(
+                $"{entry.Ref ?? $"Entry #{entry.Id}"} can settle only with a bank line on its own statement account.");
+
+        if (bank.PostingDate != entry.TransDate)
+            throw new InvalidOperationException(
+                $"{entry.Ref ?? $"Entry #{entry.Id}"} can settle only with a bank line on the same date.");
+
+        var signedAmount = (entry.CurrencyId == 2 ? entry.UsdAmount : entry.Amount).GetValueOrDefault();
+        var amount = Math.Abs(signedAmount);
+        var usesDebit = entry.RoznamchaTypeId == 1 || signedAmount < 0;
+        var bankAmount = usesDebit ? bank.Debit.GetValueOrDefault() : bank.Credit.GetValueOrDefault();
+
+        if (amount == 0 || bankAmount != amount)
+            throw new InvalidOperationException(
+                $"{entry.Ref ?? $"Entry #{entry.Id}"} can settle only with a bank line of the same amount.");
+
+        if (bank.IsSettled && bank.MatchedRoznamchaEntryId != entry.Id)
+            throw new InvalidOperationException(
+                $"{entry.Ref ?? $"Entry #{entry.Id}"} cannot settle with a bank line that is already settled to another entry.");
+
+        if (bank.MatchedRoznamchaEntryId is long matchedId && matchedId != entry.Id)
+            throw new InvalidOperationException(
+                $"{entry.Ref ?? $"Entry #{entry.Id}"} cannot settle with a bank line that is already linked to another entry.");
+    }
+
     internal static void EnsureJournalMatchesBankSide(RoznamchaEntry entry, BankStatement bank)
     {
         var debit = bank.Debit.GetValueOrDefault() > 0 && bank.Credit.GetValueOrDefault() <= 0;

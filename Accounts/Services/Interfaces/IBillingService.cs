@@ -11,5 +11,6 @@ public interface IBillingService
     Task<bool> UpdateStatusAsync(int tenantId, long id, int statusId, string? remarks, string? userId, CancellationToken ct = default);
     Task<bool> TransferAccountAsync(int tenantId, long id, int transferAccountId, string? userId, CancellationToken ct = default);
     Task<bool> AddProcessLogAsync(int tenantId, BillingProcessLogRequest request, string? userId, CancellationToken ct = default);
+    Task<bool> UpdateBankRefAsync(int tenantId, long id, string? bankLtRef, string? comments, string? userId, CancellationToken ct = default);
 }
 

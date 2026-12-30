@@ -30,6 +30,7 @@ public interface ICopayService
     Task<bool> UnsettleCopayReceiptAsync(long roznamchaEntryId, CancellationToken ct = default);
     Task<bool> UnsettleImsManualAsync(ManualSettleRequestDto request, CancellationToken ct = default);
     Task<bool> UnsettleMerchantStatementsManualAsync(ManualSettleRequestDto request, CancellationToken ct = default);
+    Task<bool> UpdateImsBankRefAsync(long entryId, string? bankLtRef, CancellationToken ct = default);
 
     // ── Lookups ────────────────────────────────────────────────────────────────
     Task<CopayLookupsDto> GetLookupsAsync(CancellationToken ct = default);

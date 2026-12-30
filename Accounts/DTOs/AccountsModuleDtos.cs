@@ -235,6 +235,8 @@ public sealed class AccountLedgerDto
     public string? StatusName { get; set; }
     public string? StatusColorCode { get; set; }
     public string? StatusFontColor { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsSettled { get; set; }
     public bool IsDeleted { get; set; }
     public decimal? Quantity { get; set; }
     public decimal? Rate { get; set; }
@@ -554,6 +556,7 @@ public sealed class UpdateRozGridInlineRequest
     public string? Remarks { get; set; }
     public string? InstrumentNo { get; set; }
     public string? BankLtRef { get; set; }
+    public string? Comments { get; set; }
     public decimal? Adjustment { get; set; }
     public decimal? Amount { get; set; }
     public decimal? UsdAmount { get; set; }
@@ -789,6 +792,8 @@ public sealed class ReportRowDto
     public int? EnterStatusId { get; set; }
     public string? StatusColorCode { get; set; }
     public string? StatusFontColor { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsSettled { get; set; }
     public string? Attachment { get; set; }
     public string? Remarks { get; set; }
     public DateOnly Date { get; set; }
@@ -862,6 +867,8 @@ public sealed class AccountsDailyUpdateDto
     public string? Status { get; set; }
     public string? StatusColorCode { get; set; }
     public string? StatusFontColor { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsSettled { get; set; }
     public string? Attachment { get; set; }
     public bool IsDeleted { get; set; }
     public string? UpdatedBy { get; set; }
@@ -935,6 +942,8 @@ public sealed class AccountsRecordRowDto
     public decimal Amount { get; set; }
     public decimal UsdAmount { get; set; }
     public string? Status { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsSettled { get; set; }
     public string? Description { get; set; }
     public string? Remarks { get; set; }
     public bool IsHidden { get; set; }

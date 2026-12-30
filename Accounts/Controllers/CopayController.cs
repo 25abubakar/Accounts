@@ -276,6 +276,17 @@ public sealed class CopayController(
     /// <summary>
     /// Rolls back manual Link settlement by target type (legacy UnSettledIMSEntryManuallyData).
     /// </summary>
+    [HttpPatch("ims-receipts/{id:long}/bank-ref")]
+    [Idempotent]
+    public async Task<IActionResult> UpdateImsBankRef(long id, [FromBody] CopayBankRefUpdateDto request, CancellationToken ct)
+    {
+        if (!await HasActionAsync(ImsExcelRoute, "EDIT", ct)) return Forbid();
+        var success = await copayService.UpdateImsBankRefAsync(id, request.BankLtRef, ct);
+        return success
+            ? Ok(ApiResponse<bool>.Ok(true, "Copay bank reference updated."))
+            : NotFound(ApiResponse<bool>.Fail("Copay IMS entry was not found."));
+    }
+
     [HttpPost("unsettle-ims-manual")]
     [Idempotent]
     public async Task<IActionResult> UnsettleImsManual([FromBody] ManualSettleRequestDto request, CancellationToken ct)

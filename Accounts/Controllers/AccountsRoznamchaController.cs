@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Accounts.Data;
 using Accounts.DTOs;
 using Accounts.Idempotency;
+using Accounts.Models;
 using Accounts.Services.Interfaces;
 using Accounts.Services.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -32,6 +33,7 @@ public sealed class AccountsRoznamchaController : ControllerBase
     private readonly IMemoryCache _cache;
 
     private static readonly TimeSpan RozLookupsCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly string[] DefaultRozProjectNames = ["Med Svc", "E Marketing"];
 
     public AccountsRoznamchaController(
         ApplicationDbContext db,
@@ -319,8 +321,18 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 ToAccount = toAccount == null ? null : toAccount.AccountName,
                 Amount = (entry.Amount ?? 0) + (entry.Adjustment ?? 0), UsdAmount = entry.UsdAmount ?? 0,
                 Status = status == null ? null : status.Name, Description = entry.Descriptions,
-                Remarks = entry.Remarks, IsHidden = !entry.IsShow, IsDeleted = entry.IsDeleted
+                Remarks = entry.Remarks, IsHidden = !entry.IsShow, IsDeleted = entry.IsDeleted,
+                IsManual = entry.IsManual, IsSettled = entry.IsSettled
             }).ToListAsync(ct);
+        foreach (var row in rows)
+        {
+            if (RozManualSettleStatus.IsManualSettleName(row.Status)
+                || RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, null) &&
+                   (string.Equals(row.Status, "Settled", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(row.Status, "Manual", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(row.Status, "Settled (IMS)", StringComparison.OrdinalIgnoreCase)))
+                row.Status = RozManualSettleStatus.Name;
+        }
         return Ok(rows);
     }
 
@@ -417,10 +429,59 @@ public sealed class AccountsRoznamchaController : ControllerBase
         catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object?>.Fail(ex.Message)); }
     }
 
+    private async Task EnsureDefaultRozProjectsAsync(CancellationToken ct)
+    {
+        var tenantId = _tenant.TenantId;
+        if (tenantId is null or <= 0) return;
+
+        var existing = await _db.AccountsProjects.ToListAsync(ct);
+        var changed = false;
+        foreach (var name in DefaultRozProjectNames)
+        {
+            var row = existing.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (row == null)
+            {
+                _db.AccountsProjects.Add(new AccountsProject
+                {
+                    TenantId = tenantId.Value,
+                    Name = name,
+                    IsActive = true
+                });
+                changed = true;
+                continue;
+            }
+
+            if (!row.IsActive)
+            {
+                row.IsActive = true;
+                changed = true;
+            }
+        }
+
+        if (!changed) return;
+
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            foreach (var entry in _db.ChangeTracker.Entries<AccountsProject>().Where(x => x.State != EntityState.Unchanged))
+                entry.State = EntityState.Detached;
+        }
+
+        _cache.Remove($"roz-lookups:v1:{tenantId}:Payment");
+        _cache.Remove($"roz-lookups:v1:{tenantId}:Receipt");
+        _cache.Remove($"roz-lookups:v2:{tenantId}:Payment");
+        _cache.Remove($"roz-lookups:v2:{tenantId}:Receipt");
+    }
+
     private async Task<object> LoadRoznamchaLookupsAsync(CancellationToken ct, string processName)
     {
+        await EnsureDefaultRozProjectsAsync(ct);
+
         var tenantId = _tenant.TenantId ?? 0;
-        var cacheKey = $"roz-lookups:v1:{tenantId}:{processName}";
+        var cacheKey = $"roz-lookups:v2:{tenantId}:{processName}";
         if (_cache.TryGetValue(cacheKey, out object? cached) && cached != null)
             return cached;
 
@@ -473,11 +534,14 @@ public sealed class AccountsRoznamchaController : ControllerBase
             }).ToListAsync(ct);
 
         var payload = new { categories, accounts, transactionTypes, projects, currencies, transactionModes, taxTypes, statuses, libraryDocuments, products };
-        _cache.Set(cacheKey, payload, new MemoryCacheEntryOptions
+        if (projects.Count > 0)
         {
-            AbsoluteExpirationRelativeToNow = RozLookupsCacheTtl,
-            Size = 1
-        });
+            _cache.Set(cacheKey, payload, new MemoryCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = RozLookupsCacheTtl,
+                Size = 1
+            });
+        }
         return payload;
     }
 

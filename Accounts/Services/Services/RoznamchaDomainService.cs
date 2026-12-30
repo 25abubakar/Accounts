@@ -167,8 +167,9 @@ public sealed class RoznamchaService(
             }
             if (inventoryPurchase != null)
                 await SynchronizeInventoryPurchaseAsync(inventoryPurchase, request, isUsd, ct);
+            string? documentChanges = null;
             if (request.LibraryDocumentIds != null)
-                await ReconcileLibraryDocumentsAsync(row, request.LibraryDocumentIds, ct);
+                documentChanges = await ReconcileLibraryDocumentsAsync(row, request.LibraryDocumentIds, ct);
             else
                 row.IsFromLibrary = !string.IsNullOrWhiteSpace(row.LibRef) ||
                     await db.RoznamchaLibraryDocuments.AnyAsync(x => x.RoznamchaEntryId == row.Id, ct);
@@ -179,7 +180,7 @@ public sealed class RoznamchaService(
                     await ReconcileLibraryDocumentsAsync(counterpart, request.LibraryDocumentIds, ct);
                 await AddProcessLogAsync(counterpart.Id, "Updated", $"Internal transfer linked to {row.Ref} (entry {row.Id}).", ct);
             }
-            await AddProcessLogAsync(row.Id, "Updated", null, ct);
+            await AddProcessLogAsync(row.Id, "Updated", documentChanges, ct);
         }, ct);
         return await GetAsync(row.Id, ct) ?? throw new InvalidOperationException("Updated transaction could not be reloaded.");
     }
@@ -391,6 +392,7 @@ public sealed class RoznamchaService(
             .Where(x => x.Code == "SETTLED")
             .Select(x => (int?)x.Id)
             .FirstOrDefaultAsync(ct) ?? 20;
+        var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(db, processName, ct);
         // Live old SettledAccountsEntryAsync: statement accounts with a bank account number,
         // ledger rows for that account, approved, not deleted.
         var statementAccountIds = await db.AccountsChartAccounts.AsNoTracking()
@@ -454,26 +456,36 @@ public sealed class RoznamchaService(
             // Payment settles only on the From-account debit line. Receipt settles only
             // on the To-account credit line. An internal transfer therefore keeps two
             // bank refs: one debit ref and one credit ref.
-            var billing = billingIds.Contains(entry.Id);
-            BankStatement? bankMatch = billing
-                ? await RozApprovalSettlement.FindBillingMatchAsync(db, entry, automatic: false, ct) : null;
-            if (!billing)
+            BankStatement? bankMatch = null;
+            try
             {
-                var accountId = RozBankSettlementParity.StatementChartAccountId(entry);
-                if (accountId.HasValue && statementAccountIds.Contains(accountId.Value))
-                    bankMatch = await FindBankStatementMatchAsync(entry, accountId.Value, consumedBankIds, ct);
+                var billing = billingIds.Contains(entry.Id);
+                bankMatch = billing
+                    ? await RozApprovalSettlement.FindBillingMatchAsync(db, entry, automatic: false, ct) : null;
+                if (!billing)
+                {
+                    var accountId = RozBankSettlementParity.StatementChartAccountId(entry);
+                    if (accountId.HasValue && statementAccountIds.Contains(accountId.Value))
+                        bankMatch = await FindBankStatementMatchAsync(entry, accountId.Value, consumedBankIds, ct);
+                }
+
+                // A legacy instrument lookup can also return a line already linked to another journal.
+                if (bankMatch == null || bankMatch.IsSettled || consumedBankIds.Contains(bankMatch.Id) ||
+                    (bankMatch.MatchedRoznamchaEntryId.HasValue && bankMatch.MatchedRoznamchaEntryId != entry.Id) ||
+                    RozBankSettlementParity.IsClaimedByAnotherJournal(bankMatch, entry.Ref))
+                {
+                    continue;
+                }
+
+                RozApprovalSettlement.Apply(db, entry, bankMatch, settledStatusId, current.UserId, billing,
+                    Clean(comments, 2000), automatic: processName == "Receipt", manualSettleStatusId);
+                consumedBankIds.Add(bankMatch.Id);
+                matched++;
             }
-
-            // A legacy instrument lookup can also return a line already linked to another journal.
-            if (bankMatch == null || bankMatch.IsSettled || consumedBankIds.Contains(bankMatch.Id) ||
-                (bankMatch.MatchedRoznamchaEntryId.HasValue && bankMatch.MatchedRoznamchaEntryId != entry.Id) ||
-                RozBankSettlementParity.IsClaimedByAnotherJournal(bankMatch, entry.Ref))
-                continue;
-
-            RozApprovalSettlement.Apply(db, entry, bankMatch, settledStatusId, current.UserId, billing,
-                Clean(comments, 2000), automatic: false);
-            consumedBankIds.Add(bankMatch.Id);
-            matched++;
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                await RevertUnsavedSettleAsync(entry, bankMatch, ct);
+            }
         }
 
         // Both sides and the audit log are tracked together. A second reconciliation
@@ -482,11 +494,14 @@ public sealed class RoznamchaService(
             await db.SaveChangesAsync(ct);
 
         var unmatched = entries.Count - matched;
+        var skippedSelected = entryIds is { Count: > 0 }
+            ? Math.Max(0, entryIds.Distinct().Count() - entries.Count)
+            : 0;
         var summary = matched > 0
             ? $"{matched} entr(y/ies) matched to bank statement and settled."
             : "No matching bank statement line was found. Old settle matches instrument number, or the same posting date and amount.";
-        if (unmatched > 0 && matched > 0)
-            summary += $" {unmatched} approved entr(y/ies) had no bank match.";
+        if (matched > 0 && (unmatched > 0 || skippedSelected > 0))
+            summary += $" {unmatched + skippedSelected} selected entr(y/ies) were skipped.";
 
         return new RoznamchaBankSettlementResult
         {
@@ -534,6 +549,7 @@ public sealed class RoznamchaService(
 
                 entry.BankLtRef = null;
                 entry.IsSettled = false;
+                entry.IsManual = false;
                 entry.IsApproved = true;
                 entry.IsLocked = false;
                 entry.EnterStatusId = approvedStatusId;
@@ -568,6 +584,28 @@ public sealed class RoznamchaService(
             }
         }, ct);
         return entries.Count;
+    }
+
+    private async Task RevertUnsavedSettleAsync(
+        RoznamchaEntry entry,
+        BankStatement? bankMatch,
+        CancellationToken ct)
+    {
+        foreach (var log in db.ChangeTracker.Entries<RoznamchaEntryProcessLog>()
+            .Where(item => item.State == EntityState.Added && item.Entity.RoznamchaEntryId == entry.Id)
+            .ToList())
+            log.State = EntityState.Detached;
+
+        var entryState = db.Entry(entry);
+        if (entryState.State != EntityState.Detached)
+            await entryState.ReloadAsync(ct);
+
+        if (bankMatch != null)
+        {
+            var bankState = db.Entry(bankMatch);
+            if (bankState.State != EntityState.Detached)
+                await bankState.ReloadAsync(ct);
+        }
     }
 
     private async Task ReleaseSettleHoldsAsync(
@@ -685,10 +723,13 @@ public sealed class RoznamchaService(
                     && !x.IsSettled && !x.IsMatched && !x.IsReversal && x.MatchedRoznamchaEntryId == null
                     && !consumedBankIds.Contains(x.Id)
                     && x.InstrumentNo == entry.InstrumentNo
+                    && x.PostingDate == entry.TransDate
                     && (payment ? x.Debit > 0 : x.Credit > 0))
                 .OrderBy(x => x.Id)
                 .ToListAsync(ct);
+            var amount = Math.Abs((entry.CurrencyId == 2 ? entry.UsdAmount : entry.Amount).GetValueOrDefault());
             return instrumentMatches.FirstOrDefault(x =>
+                (payment ? x.Debit == amount : x.Credit == amount) &&
                 !RozBankSettlementParity.IsClaimedByAnotherJournal(x, entry.Ref));
         }
 
@@ -1102,10 +1143,12 @@ public sealed class RoznamchaService(
         {
             var existing = await db.RoznamchaLibraryDocuments.Where(x => x.RoznamchaEntryId == id)
                 .Select(x => x.LibraryDocumentId).ToListAsync(ct);
-            foreach (var documentId in requested.Except(existing))
+            var added = requested.Except(existing).ToArray();
+            if (added.Length == 0) return;
+            foreach (var documentId in added)
                 db.RoznamchaLibraryDocuments.Add(NewLibraryLink(id, documentId));
-            await SyncEntryLibraryMetadataAsync(entry, ct);
-            await db.SaveChangesAsync(ct);
+            await SyncEntryLibraryMetadataAsync(entry, existing.Concat(added).ToList(), ct);
+            await AddProcessLogAsync(id, "Updated", LibraryChangeNotes(added, []), ct);
         }, ct);
         return await LinkedLibraryDocumentsQuery(id).ToListAsync(ct);
     }
@@ -1120,8 +1163,11 @@ public sealed class RoznamchaService(
         await ExecuteInTransactionAsync(async () =>
         {
             db.RoznamchaLibraryDocuments.Remove(link);
-            await SyncEntryLibraryMetadataAsync(entry, ct);
-            await db.SaveChangesAsync(ct);
+            var remaining = await db.RoznamchaLibraryDocuments.AsNoTracking()
+                .Where(x => x.RoznamchaEntryId == id && x.LibraryDocumentId != documentId)
+                .OrderBy(x => x.Id).Select(x => x.LibraryDocumentId).ToListAsync(ct);
+            await SyncEntryLibraryMetadataAsync(entry, remaining, ct);
+            await AddProcessLogAsync(id, "Updated", LibraryChangeNotes([], [documentId]), ct);
         }, ct);
     }
 
@@ -1194,25 +1240,33 @@ public sealed class RoznamchaService(
             throw new InvalidOperationException("One or more library documents were not found, inactive, or outside this tenant.");
     }
 
-    private async Task ReconcileLibraryDocumentsAsync(
-        RoznamchaEntry entry, IEnumerable<long> documentIds, CancellationToken ct)
+    private static string? LibraryChangeNotes(long[] added, long[] removed)
     {
-        var requested = documentIds.Where(x => x > 0).Distinct().ToHashSet();
-        var existing = await db.RoznamchaLibraryDocuments
-            .Where(x => x.RoznamchaEntryId == entry.Id).ToListAsync(ct);
-        db.RoznamchaLibraryDocuments.RemoveRange(existing.Where(x => !requested.Contains(x.LibraryDocumentId)));
-        foreach (var documentId in requested.Except(existing.Select(x => x.LibraryDocumentId)))
-            db.RoznamchaLibraryDocuments.Add(NewLibraryLink(entry.Id, documentId));
-        await SyncEntryLibraryMetadataAsync(entry, ct);
+        if (added.Length == 0 && removed.Length == 0) return null;
+        var changes = new List<string>();
+        if (added.Length > 0) changes.Add($"Linked library document IDs: {string.Join(", ", added)}");
+        if (removed.Length > 0) changes.Add($"Unlinked library document IDs: {string.Join(", ", removed)}");
+        return string.Join(". ", changes);
     }
 
-    private async Task SyncEntryLibraryMetadataAsync(RoznamchaEntry entry, CancellationToken ct)
+    private async Task<string?> ReconcileLibraryDocumentsAsync(
+        RoznamchaEntry entry, IEnumerable<long> documentIds, CancellationToken ct)
     {
-        var documentIds = await db.RoznamchaLibraryDocuments.AsNoTracking()
-            .Where(x => x.RoznamchaEntryId == entry.Id)
-            .OrderBy(x => x.Id)
-            .Select(x => x.LibraryDocumentId)
-            .ToListAsync(ct);
+        var requested = documentIds.Where(x => x > 0).Distinct().ToList();
+        var existing = await db.RoznamchaLibraryDocuments
+            .Where(x => x.RoznamchaEntryId == entry.Id).ToListAsync(ct);
+        var removed = existing.Where(x => !requested.Contains(x.LibraryDocumentId)).ToArray();
+        var added = requested.Except(existing.Select(x => x.LibraryDocumentId)).ToArray();
+        db.RoznamchaLibraryDocuments.RemoveRange(removed);
+        foreach (var documentId in added)
+            db.RoznamchaLibraryDocuments.Add(NewLibraryLink(entry.Id, documentId));
+        // A database query cannot see pending link changes until SaveChanges.
+        await SyncEntryLibraryMetadataAsync(entry, requested, ct);
+        return LibraryChangeNotes(added, removed.Select(x => x.LibraryDocumentId).ToArray());
+    }
+
+    private async Task SyncEntryLibraryMetadataAsync(RoznamchaEntry entry, List<long> documentIds, CancellationToken ct)
+    {
         if (documentIds.Count == 0)
         {
             entry.LibRef = null;
@@ -2120,8 +2174,11 @@ public sealed class RoznamchaService(
         }
         if (request.BankLtRef != null)
         {
-            entry.BankLtRef = Clean(request.BankLtRef, 100);
+            var cleanedBankRef = Clean(request.BankLtRef, 100);
+            entry.BankLtRef = cleanedBankRef;
             touched = true;
+            if (entry.RoznamchaTypeId == 2 && !string.IsNullOrWhiteSpace(cleanedBankRef))
+                await ApplyReceiptManualBankRefAsync(entry, cleanedBankRef, request.Comments, ct);
         }
         if (request.Adjustment.HasValue)
         {
@@ -2165,6 +2222,70 @@ public sealed class RoznamchaService(
         entry.UpdatedOnUtc = DateTime.UtcNow;
         entry.UpdatedByUserId = current.UserId;
         await db.SaveChangesAsync(ct);
+    }
+
+    private async Task ApplyReceiptManualBankRefAsync(
+        RoznamchaEntry entry, string cleanedBankRef, string? comments, CancellationToken ct)
+    {
+        var comment = Clean(comments, 2000);
+        if (string.IsNullOrWhiteSpace(comment))
+            throw new InvalidOperationException("A comment is required for manual settlement.");
+
+        var now = DateTime.UtcNow;
+        var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(db, "Receipt", ct) ?? 1066;
+        if (cleanedBankRef.Contains("SA-CO-", StringComparison.OrdinalIgnoreCase))
+        {
+            var copay = await db.CopayStatements.FirstOrDefaultAsync(
+                x => x.TenantId == current.TenantId && x.Ref == cleanedBankRef, ct)
+                ?? throw new InvalidOperationException($"Copay reference {cleanedBankRef} was not found.");
+            copay.IsSettled = true;
+            copay.IsManual = true;
+            copay.StatusId = 1083;
+            copay.CopayRef = entry.Ref;
+            copay.MatchedRoznamchaEntryId = entry.Id;
+            copay.UpdatedByUserId = current.UserId;
+            copay.UpdatedOnUtc = now;
+            entry.IsSettled = true;
+            entry.IsManual = true;
+            entry.IsApproved = true;
+            entry.IsLocked = true;
+            entry.EnterStatusId = 1084;
+            db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+            {
+                TenantId = current.TenantId,
+                RoznamchaEntryId = entry.Id,
+                Action = "ManualSettledCopay",
+                Notes = $"Manual settled with copay reference {cleanedBankRef}. {comment}",
+                StatusId = 1084,
+                ProcessedByUserId = current.UserId,
+                ProcessedOnUtc = now
+            });
+            return;
+        }
+
+        var bank = await db.BankStatements.FirstOrDefaultAsync(x =>
+            x.TenantId == current.TenantId &&
+            (x.ReferenceNumber == cleanedBankRef || x.BankRef == cleanedBankRef), ct)
+            ?? throw new InvalidOperationException($"Bank statement reference {cleanedBankRef} was not found.");
+        if (bank.IsSettled && bank.MatchedRoznamchaEntryId != entry.Id)
+            throw new InvalidOperationException($"Bank statement {cleanedBankRef} is already settled.");
+        bank.IsManual = true;
+        BankStatementRozSettlement.ApplySettledReceiptLink(bank, entry, current.UserId, now, manualSettleStatusId);
+        entry.IsSettled = true;
+        entry.IsManual = true;
+        entry.IsApproved = true;
+        entry.IsLocked = true;
+        entry.EnterStatusId = manualSettleStatusId;
+        db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+        {
+            TenantId = current.TenantId,
+            RoznamchaEntryId = entry.Id,
+            Action = "ManualSettledBank",
+            Notes = $"Manual settled with bank statement reference {cleanedBankRef}. {comment}",
+            StatusId = manualSettleStatusId,
+            ProcessedByUserId = current.UserId,
+            ProcessedOnUtc = now
+        });
     }
 
     public Task<(Stream Stream, string ContentType, string FileName)?> OpenLegacyEntryFileAsync(long id, CancellationToken ct = default) =>

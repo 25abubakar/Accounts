@@ -222,6 +222,87 @@ public sealed class BillingService : IBillingService
         return true;
     }
 
+    public async Task<bool> UpdateBankRefAsync(int tenantId, long id, string? bankLtRef, string? comments, string? userId, CancellationToken ct = default)
+    {
+        if (!await IsBillingScopedEntryAsync(tenantId, id, ct))
+            return false;
+
+        var entry = await _db.RoznamchaEntries.FirstOrDefaultAsync(x =>
+            x.TenantId == tenantId && x.Id == id && !x.IsDeleted, ct);
+        if (entry == null) return false;
+
+        var cleaned = (bankLtRef ?? string.Empty).Replace("\t", "").Replace(" ", "").Trim();
+        if (cleaned.Length > 100) cleaned = cleaned[..100];
+        var comment = string.IsNullOrWhiteSpace(comments) ? null : comments.Trim();
+        if (!string.IsNullOrWhiteSpace(cleaned) && string.IsNullOrWhiteSpace(comment))
+            throw new InvalidOperationException("A comment is required for manual settlement.");
+
+        entry.BankLtRef = string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
+        entry.UpdatedByUserId = userId;
+        entry.UpdatedOnUtc = DateTime.UtcNow;
+
+        if (!string.IsNullOrWhiteSpace(cleaned) && cleaned.Contains("SA-CO-", StringComparison.OrdinalIgnoreCase))
+        {
+            var copay = await _db.CopayStatements.FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Ref == cleaned, ct);
+            if (copay != null)
+            {
+                copay.IsSettled = true;
+                copay.IsManual = true;
+                copay.StatusId = 1083;
+                copay.CopayRef = entry.Ref;
+                copay.MatchedRoznamchaEntryId = entry.Id;
+                copay.UpdatedByUserId = userId;
+                copay.UpdatedOnUtc = DateTime.UtcNow;
+            }
+
+            entry.IsSettled = true;
+            entry.IsManual = true;
+            entry.EnterStatusId = 1084;
+            _db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+            {
+                TenantId = tenantId,
+                RoznamchaEntryId = entry.Id,
+                Action = "ManualSettledCopay",
+                Notes = $"Manual settled with copay reference {cleaned}. {comment}",
+                StatusId = 1084,
+                ProcessedByUserId = userId,
+                ProcessedOnUtc = DateTime.UtcNow
+            });
+        }
+        else if (!string.IsNullOrWhiteSpace(cleaned))
+        {
+            var bank = await _db.BankStatements.FirstOrDefaultAsync(x =>
+                x.TenantId == tenantId && (x.ReferenceNumber == cleaned || x.BankRef == cleaned), ct);
+            if (bank != null)
+            {
+                bank.IsSettled = true;
+                bank.IsManual = true;
+                bank.AccountNumber = entry.Ref;
+                bank.MatchedRoznamchaEntryId = entry.Id;
+                bank.UpdatedByUserId = userId;
+                bank.UpdatedOnUtc = DateTime.UtcNow;
+                var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(_db, "Receipt", ct) ?? 1066;
+                entry.IsSettled = true;
+                entry.EnterStatusId = manualSettleStatusId;
+                _db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+                {
+                    TenantId = tenantId,
+                    RoznamchaEntryId = entry.Id,
+                    Action = "ManualSettledBank",
+                    Notes = $"Manual settled with bank statement reference {cleaned}. {comment}",
+                    StatusId = manualSettleStatusId,
+                    ProcessedByUserId = userId,
+                    ProcessedOnUtc = DateTime.UtcNow
+                });
+            }
+
+            entry.IsManual = true;
+        }
+
+        await _db.SaveChangesAsync(ct);
+        return true;
+    }
+
     private async Task<bool> IsBillingScopedEntryAsync(int tenantId, long entryId, CancellationToken ct)
     {
         var billingCategoryId = await BillingCategoryResolver.ResolveBillingCategoryIdAsync(_db, tenantId, ct);

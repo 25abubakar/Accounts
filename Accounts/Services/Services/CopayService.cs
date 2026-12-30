@@ -21,6 +21,8 @@ public sealed class CopayService(
     private const int LegacyBillingCategoryId = 37;
     /// <summary>Legacy SettledCopayEntryWithBillingRoz searches billing TransDate up to 29 days before IMS date.</summary>
     private const int BillingMatchBackwardDays = 29;
+    /// <summary>Legacy IMS machine/bank auto match looks forward 14 days after the same day.</summary>
+    private const int LegacyImsAutoForwardDays = 14;
     private const int LegacyCopayHoldingAccountId = 1567;
     private const int LegacyCopayMerchantClearingAccountId = 1568;
     private const int LegacyCopayMerchantAccountId = 3608;
@@ -364,11 +366,15 @@ public sealed class CopayService(
             .Where(x => x.TenantId == tenantId && accountIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.AccountName, ct);
         var statusIds = rows.Where(x => x.StatusId.HasValue).Select(x => x.StatusId!.Value).Distinct().ToList();
+        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(ct);
+        if (manualSettleStatusId.HasValue)
+            statusIds.Add(manualSettleStatusId.Value);
         var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
 
         var items = rows.Select(r =>
         {
             statuses.TryGetValue(r.StatusId ?? 0, out var status);
+            status = ResolveManualSettleStyle(r.IsManual, r.IsSettled, r.StatusId, status, statuses);
             return new MerchantStatementItemDto
             {
             Id = r.Id,
@@ -391,7 +397,7 @@ public sealed class CopayService(
             Attachment = r.Attachment,
             Remarks = r.Remarks,
             IsSettled = r.IsSettled,
-            StatusId = r.StatusId,
+            StatusId = status.Id > 0 ? status.Id : r.StatusId,
             StatusName = status.Name,
             StatusColor = status.ColorCode,
             StatusFontColor = status.FontColor,
@@ -610,6 +616,7 @@ public sealed class CopayService(
         var now = DateTime.UtcNow;
         var description = dto.PatientDescription?.Trim();
         var remarks = dto.Remarks?.Trim();
+        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(ct);
 
         var entry = new RoznamchaEntry
         {
@@ -630,7 +637,7 @@ public sealed class CopayService(
             EnterStatusId = statusId,
             Attachment = attachmentPath,
             IsShow = true,
-            IsSettled = statusId == StatusSettled,
+            IsSettled = statusId == StatusSettled || statusId == manualSettleStatusId,
             IsManual = true,
             CreatedByUserId = current.UserId,
             CreatedOnUtc = now
@@ -668,8 +675,11 @@ public sealed class CopayService(
         var query = db.RoznamchaEntries.AsNoTracking()
             .Where(x => x.TenantId == tenantId
                 && x.CategoryId == config.CategoryId
-                && x.IsShow == !merchantBatch
                 && !x.IsDeleted);
+
+        // Legacy Copay/Index listed every category 54 receipt. IMS Excel stays on visible rows only.
+        if (!merchantBatch)
+            query = query.Where(x => x.IsShow);
 
         if (merchantBatch)
             query = query.Where(x => x.RoznamchaTypeId == config.ReceiptTypeId);
@@ -714,6 +724,9 @@ public sealed class CopayService(
             .ToListAsync(ct);
 
         var statusIds = rows.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToList();
+        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(ct);
+        if (manualSettleStatusId.HasValue)
+            statusIds.Add(manualSettleStatusId.Value);
         if (merchantBatch)
         {
             statusIds.Add(StatusOpen);
@@ -752,7 +765,7 @@ public sealed class CopayService(
 
         var items = rows.Select(r =>
         {
-            var statusStyle = ResolveRozGridStatus(r, merchantBatch, statuses);
+            var statusStyle = ResolveRozGridStatus(r, merchantBatch, statuses, manualSettleStatusId);
             accounts.TryGetValue(r.FromAccountId ?? 0, out var fromAcc);
             accounts.TryGetValue(r.ToAccountId ?? 0, out var toAcc);
 
@@ -1042,7 +1055,7 @@ public sealed class CopayService(
     {
         var tenantId = current.TenantId;
         var config = await ResolveConfigAsync(tenantId, token);
-        var tolerance = Math.Clamp(dateRange.ToleranceDays ?? config.MerchantMatchWindowDays, 0, 60);
+        var tolerance = Math.Clamp(Math.Min(config.MerchantMatchWindowDays, LegacyImsAutoForwardDays), 0, LegacyImsAutoForwardDays);
 
         // Fetch unsettled patient copay collection entries (excluding Cash (CA), which never appears on a card terminal statement)
         var entries = await db.RoznamchaEntries
@@ -1074,19 +1087,14 @@ public sealed class CopayService(
         var statements = await db.CopayStatements
             .Where(s => s.TenantId == tenantId
                      && !s.IsSettled
-                     && s.StatusId != StatusMerchantFee
                      && s.PaymentDate != null
                      && s.PaymentDate >= dateRange.DateFrom
                      && s.PaymentDate <= maxStatementDate)
             .ToListAsync(token);
 
-        // Fetch candidate unsettled bank statements for direct -ST- instrument matches
+        // Legacy SettledCopayEntry matched -ST- instruments against any tenant bank line with that instrument.
         var bankStatements = await db.BankStatements
-            .Where(b => b.TenantId == tenantId
-                     && !b.IsSettled
-                     && b.PostingDate != null
-                     && b.PostingDate >= dateRange.DateFrom
-                     && b.PostingDate <= maxStatementDate)
+            .Where(b => b.TenantId == tenantId && b.InstrumentNo != null)
             .ToListAsync(token);
 
         var matchedCount = 0;
@@ -1103,22 +1111,26 @@ public sealed class CopayService(
             if (entry.InstrumentNo != null && entry.InstrumentNo.Contains("-ST-", StringComparison.OrdinalIgnoreCase))
             {
                 var bankMatch = bankStatements.FirstOrDefault(b =>
-                    !b.IsSettled && b.InstrumentNo == entry.InstrumentNo
-                    && b.Credit.GetValueOrDefault() > 0 && b.Debit.GetValueOrDefault() <= 0);
+                    string.Equals(b.InstrumentNo, entry.InstrumentNo, StringComparison.Ordinal));
 
                 if (bankMatch != null)
                 {
+                    var bankLtRef = ResolveBankStatementLtRef(bankMatch);
+                    var settledStatus = entry.IsManual
+                        ? await ResolveManualSettleStatusIdAsync(token) ?? StatusSettledManually
+                        : StatusSettled;
                     bankMatch.IsSettled = true;
-                    bankMatch.ReferenceNumber = entry.Ref;
-                    bankMatch.StatusId = StatusSettled;
+                    bankMatch.IsManual = true;
+                    StoreBankAcctRef(bankMatch, entry.Ref);
                     bankMatch.MatchedRoznamchaEntryId = entry.Id;
                     bankMatch.UpdatedByUserId = current.UserId;
                     bankMatch.UpdatedOnUtc = DateTime.UtcNow;
 
                     entry.IsSettled = true;
-                    entry.EnterStatusId = StatusSettled;
-                    entry.BankLtRef = bankMatch.BankRef ?? $"BANK-{bankMatch.Id}";
-                    entry.Reference = bankMatch.BankRef ?? $"BANK-{bankMatch.Id}";
+                    entry.IsManual = true;
+                    entry.IsShow = true;
+                    entry.EnterStatusId = settledStatus;
+                    entry.BankLtRef = bankLtRef;
                     entry.ToAccountId = bankMatch.ChartAccountId;
                     entry.UpdatedByUserId = current.UserId;
                     entry.UpdatedOnUtc = DateTime.UtcNow;
@@ -1135,7 +1147,7 @@ public sealed class CopayService(
                     db.CopaySettlementLinks.Add(NewSettlementLink(
                         tenantId, "IMS_TO_BANK", entry.Ref, bankMatch.BankRef ?? bankMatch.TransactionReferenceNumber,
                         sourceRoznamchaEntryId: entry.Id, targetBankStatementId: bankMatch.Id,
-                        statusId: StatusSettled, isManual: false));
+                        statusId: settledStatus, isManual: true));
 
                     matchedCount++;
                     totalSettled += amount;
@@ -1143,7 +1155,7 @@ public sealed class CopayService(
                 }
             }
 
-            var match = FindUniqueMerchantMatch(statements, entry.TransDate, amount, tolerance);
+            var match = FindFirstMerchantMatch(statements, entry.TransDate, amount, tolerance);
 
             if (match != null)
             {
@@ -1160,6 +1172,8 @@ public sealed class CopayService(
                 entry.EnterStatusId = StatusSettled;
                 entry.Reference = match.Ref;
                 entry.BankLtRef = match.Ref;
+                entry.ToAccountId = match.AcctId ?? entry.ToAccountId;
+                entry.IsShow = true;
                 entry.UpdatedByUserId = current.UserId;
                 entry.UpdatedOnUtc = DateTime.UtcNow;
 
@@ -1203,7 +1217,7 @@ public sealed class CopayService(
     {
         var tenantId = current.TenantId;
         var config = await ResolveConfigAsync(tenantId, token);
-        var tolerance = Math.Clamp(dateRange.ToleranceDays ?? config.BankMatchWindowDays, 0, 30);
+        var tolerance = Math.Clamp(Math.Min(config.MerchantMatchWindowDays, LegacyImsAutoForwardDays), 0, LegacyImsAutoForwardDays);
 
         // Fetch unsettled collection entries (Cheques, direct payments, etc.)
         var entries = await db.RoznamchaEntries
@@ -1254,7 +1268,7 @@ public sealed class CopayService(
             var amount = entry.UsdAmount ?? entry.Amount ?? 0;
             if (amount <= 0) continue;
 
-            var matchedBank = FindUniqueBankMatch(bankStatements, entry.TransDate, amount, tolerance);
+            var matchedBank = FindFirstBankCreditMatch(bankStatements, entry.TransDate, amount, tolerance);
 
             if (matchedBank != null
                 && matchedBank.Credit.GetValueOrDefault() > 0
@@ -1277,7 +1291,8 @@ public sealed class CopayService(
 
                 maxReceiptSequence++;
                 var summary = NewBankSettlementSummary(
-                    tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", entry, matchedBank, amount);
+                    tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", entry, matchedBank, amount,
+                    await ResolveManualSettleStatusIdAsync(ct));
                 db.RoznamchaEntries.Add(summary);
 
                 db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
@@ -1384,7 +1399,7 @@ public sealed class CopayService(
 
             if (billingMatch == null)
             {
-                for (var dayOffset = 1; dayOffset < BillingMatchBackwardDays; dayOffset++)
+                for (var dayOffset = 1; dayOffset <= BillingMatchBackwardDays; dayOffset++)
                 {
                     var billingDate = entry.TransDate.AddDays(-dayOffset);
                     billingMatch = billingCandidates.FirstOrDefault(b =>
@@ -1511,7 +1526,8 @@ public sealed class CopayService(
             maxReceiptSequence++;
             var anchor = entries[0];
             bankSummary = NewBankSettlementSummary(
-                tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", anchor, bankTarget, calAmount);
+                tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", anchor, bankTarget, calAmount,
+                await ResolveManualSettleStatusIdAsync(token));
             bankSummary.UsdAmount = calAmount;
             bankSummary.Remarks = request.Remarks;
             bankSummary.IsManual = true;
@@ -1576,7 +1592,7 @@ public sealed class CopayService(
 
             statementTarget.IsSettled = true;
             statementTarget.IsManual = true;
-            statementTarget.StatusId = StatusTargetSettled;
+            statementTarget.StatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusTargetSettled;
             statementTarget.UpdatedByUserId = current.UserId;
             statementTarget.UpdatedOnUtc = now;
         }
@@ -1595,28 +1611,31 @@ public sealed class CopayService(
             billingTarget.UpdatedOnUtc = now;
             await db.SaveChangesAsync(token);
 
+            var billingClosed = false;
             foreach (var entry in entries)
             {
-                var linkRef = request.TargetRef!;
                 if (entry.EnterStatusId is StatusImsWithBank or StatusWithMachine)
                 {
+                    billingClosed = true;
                     billingTarget.BankLtRef = AppendReferences(billingTarget.BankLtRef, new[] { entry.Ref });
                 }
 
-                ApplyImsManualLinkToEntry(entry, linkRef, StatusWithBilling, request.Remarks, now);
-                AddImsManualProcessLog(tenantId, entry, linkRef, StatusWithBilling, request.Remarks, now);
+                AddImsManualProcessLog(tenantId, entry, request.TargetRef!, entry.EnterStatusId ?? StatusOpen, request.Remarks, now);
                 db.CopaySettlementLinks.Add(NewSettlementLink(
-                    tenantId, "IMS_TO_BILLING", entry.Ref, linkRef,
+                    tenantId, "IMS_TO_BILLING", entry.Ref, request.TargetRef,
                     sourceRoznamchaEntryId: entry.Id, targetRoznamchaEntryId: billingTarget.Id,
-                    statusId: StatusWithBilling, isManual: true, remarks: request.Remarks));
+                    statusId: entry.EnterStatusId, isManual: true, remarks: request.Remarks));
             }
 
-            billingTarget.IsSettled = true;
-            billingTarget.IsManual = true;
-            billingTarget.IsClosed = true;
-            billingTarget.EnterStatusId = StatusTargetSettled;
-            billingTarget.UpdatedByUserId = current.UserId;
-            billingTarget.UpdatedOnUtc = now;
+            if (billingClosed)
+            {
+                billingTarget.IsSettled = true;
+                billingTarget.IsManual = true;
+                billingTarget.IsClosed = true;
+                billingTarget.EnterStatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusTargetSettled;
+                billingTarget.UpdatedByUserId = current.UserId;
+                billingTarget.UpdatedOnUtc = now;
+            }
         }
 
         await db.SaveChangesAsync(token);
@@ -1701,13 +1720,14 @@ public sealed class CopayService(
             "COPAY_EXCEL" => StatusWithCopayExcel,
             _ => StatusWithBilling
         };
+        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusSettledManually;
 
         foreach (var entry in entries)
         {
                 entry.CopayRef = linkedTargetDisplayRef;
             entry.IsSettled = true;
             entry.IsManual = true;
-            entry.StatusId = sourceStatus;
+            entry.StatusId = manualSettleStatusId;
             entry.UpdatedByUserId = current.UserId;
             entry.UpdatedOnUtc = now;
             db.CopaySettlementLinks.Add(NewSettlementLink(
@@ -1725,7 +1745,7 @@ public sealed class CopayService(
                 bankTarget.IsMatched = true;
             bankTarget.IsManual = true;
             bankTarget.StatusId = StatusTargetSettled;
-                bankTarget.Remarks = AppendReferences(bankTarget.Remarks, entries.Select(x => x.Ref));
+                StoreBankAcctRef(bankTarget, AppendReferences(bankTarget.Remarks ?? bankTarget.AccountNumber, entries.Select(x => x.Ref)));
             bankTarget.UpdatedByUserId = current.UserId;
             bankTarget.UpdatedOnUtc = now;
         }
@@ -1734,7 +1754,7 @@ public sealed class CopayService(
             statementTarget.CopayRef = AppendReferences(statementTarget.CopayRef, entries.Select(x => x.Ref));
             statementTarget.IsSettled = true;
             statementTarget.IsManual = true;
-            statementTarget.StatusId = StatusTargetSettled;
+            statementTarget.StatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusTargetSettled;
             statementTarget.UpdatedByUserId = current.UserId;
             statementTarget.UpdatedOnUtc = now;
         }
@@ -1805,6 +1825,7 @@ public sealed class CopayService(
                     bank.MatchedRoznamchaEntryId = null;
                     bank.StatusId = StatusOpen;
                     bank.Remarks = null;
+                    bank.AccountNumber = null;
                     bank.UpdatedByUserId = current.UserId;
                     bank.UpdatedOnUtc = now;
                 }
@@ -2098,6 +2119,80 @@ public sealed class CopayService(
     }
 
     // ── Lookups & Dropdowns for React UI ───────────────────────────────────────
+
+    public async Task<bool> UpdateImsBankRefAsync(long entryId, string? bankLtRef, CancellationToken ct = default)
+    {
+        var tenantId = current.TenantId;
+        var config = await ResolveConfigAsync(tenantId, ct);
+        var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(x =>
+            x.TenantId == tenantId
+            && x.Id == entryId
+            && x.CategoryId == config.CategoryId
+            && x.IsShow
+            && !x.IsDeleted, ct);
+        if (entry == null) return false;
+
+        var cleaned = CleanReference(bankLtRef);
+        entry.BankLtRef = cleaned;
+        entry.IsManual = true;
+        entry.UpdatedByUserId = current.UserId;
+        entry.UpdatedOnUtc = DateTime.UtcNow;
+
+        if (!string.IsNullOrWhiteSpace(cleaned) && cleaned.Contains("SA-ST-", StringComparison.OrdinalIgnoreCase))
+        {
+            var bank = await db.BankStatements.FirstOrDefaultAsync(x =>
+                x.TenantId == tenantId && (x.ReferenceNumber == cleaned || x.BankRef == cleaned), ct);
+            if (bank != null)
+            {
+                if (!bank.IsSettled)
+                {
+                    StoreBankAcctRef(bank, entry.Ref);
+                    bank.IsSettled = true;
+                    bank.IsManual = true;
+                    bank.StatusId = StatusTargetSettled;
+                    bank.MatchedRoznamchaEntryId = entry.Id;
+                    bank.UpdatedByUserId = current.UserId;
+                    bank.UpdatedOnUtc = DateTime.UtcNow;
+                }
+
+                entry.IsSettled = true;
+                entry.EnterStatusId = StatusImsWithBank;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(cleaned) && cleaned.Contains("SA-CO-", StringComparison.OrdinalIgnoreCase))
+        {
+            var machine = await db.CopayStatements.FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Ref == cleaned, ct);
+            if (machine != null)
+            {
+                if (!machine.IsSettled)
+                {
+                    machine.IsSettled = true;
+                    machine.CopayRef = entry.Ref;
+                    machine.IsManual = true;
+                    machine.StatusId = await ResolveManualSettleStatusIdAsync(ct) ?? StatusTargetSettled;
+                    machine.MatchedRoznamchaEntryId = entry.Id;
+                    machine.UpdatedByUserId = current.UserId;
+                    machine.UpdatedOnUtc = DateTime.UtcNow;
+                }
+
+                entry.IsSettled = true;
+                entry.EnterStatusId = StatusWithMachine;
+            }
+        }
+
+        db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
+        {
+            TenantId = tenantId,
+            RoznamchaEntryId = entry.Id,
+            Action = "UpdatedImsBankRef",
+            Notes = string.IsNullOrWhiteSpace(cleaned) ? "Bank ref cleared." : $"Bank ref set to {cleaned}.",
+            StatusId = entry.EnterStatusId,
+            ProcessedByUserId = current.UserId,
+            ProcessedOnUtc = DateTime.UtcNow
+        });
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
 
     public async Task<CopayLookupsDto> GetLookupsAsync(CancellationToken ct = default)
     {
@@ -2420,7 +2515,8 @@ public sealed class CopayService(
         string reference,
         RoznamchaEntry source,
         BankStatement bank,
-        decimal amount) => new()
+        decimal amount,
+        int? manualSettleStatusId = null) => new()
     {
         TenantId = tenantId,
         Ref = reference,
@@ -2435,7 +2531,7 @@ public sealed class CopayService(
         CurrencyId = source.CurrencyId,
         Amount = 0,
         UsdAmount = amount,
-        EnterStatusId = StatusSettled,
+        EnterStatusId = source.IsManual ? manualSettleStatusId ?? StatusSettledManually : StatusSettled,
         BankLtRef = bank.BankRef ?? bank.TransactionReferenceNumber ?? $"BANK-{bank.Id}",
         TransDate = bank.PostingDate ?? source.TransDate,
         IsShow = false,
@@ -2458,6 +2554,14 @@ public sealed class CopayService(
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         return refs.Count == 0 ? null : string.Join(',', refs);
+    }
+
+    /// <summary>Legacy tblBankStatment.Acct_Ref. Tenant bank rows keep that link in Remarks, and AccountNumber holds the first 50 characters.</summary>
+    private static void StoreBankAcctRef(BankStatement bank, string? acctRef)
+    {
+        var text = string.IsNullOrWhiteSpace(acctRef) ? null : acctRef.Trim();
+        bank.Remarks = text;
+        bank.AccountNumber = text == null ? null : text.Length <= 50 ? text : text[..50];
     }
 
     private static string ResolveBankStatementLtRef(BankStatement bank) =>
@@ -2559,30 +2663,26 @@ public sealed class CopayService(
         return null;
     }
 
-    private static BankStatement? FindUniqueBankMatch(
+    private static BankStatement? FindFirstBankCreditMatch(
         IEnumerable<BankStatement> candidates, DateOnly sourceDate, decimal amount, int toleranceDays)
     {
         for (var offset = 0; offset <= toleranceDays; offset++)
         {
             var date = sourceDate.AddDays(offset);
-            var matches = candidates.Where(x => !x.IsSettled && x.PostingDate == date &&
-                (amount >= 0 ? x.Credit == amount : x.Debit == Math.Abs(amount))).Take(2).ToList();
-            if (matches.Count == 1) return matches[0];
-            if (matches.Count > 1) return null;
+            var match = candidates.FirstOrDefault(x => !x.IsSettled && x.PostingDate == date && x.Credit == amount);
+            if (match != null) return match;
         }
         return null;
     }
 
-    private static CopayStatement? FindUniqueMerchantMatch(
+    private static CopayStatement? FindFirstMerchantMatch(
         IEnumerable<CopayStatement> candidates, DateOnly sourceDate, decimal amount, int toleranceDays)
     {
         for (var offset = 0; offset <= toleranceDays; offset++)
         {
             var date = sourceDate.AddDays(offset);
-            var matches = candidates.Where(x => !x.IsSettled && x.PaymentDate == date && x.TransactionAmount == amount)
-                .Take(2).ToList();
-            if (matches.Count == 1) return matches[0];
-            if (matches.Count > 1) return null;
+            var match = candidates.FirstOrDefault(x => !x.IsSettled && x.PaymentDate == date && x.TransactionAmount == amount);
+            if (match != null) return match;
         }
         return null;
     }
@@ -2626,18 +2726,48 @@ public sealed class CopayService(
         return map;
     }
 
+    private async Task<int?> ResolveManualSettleStatusIdAsync(CancellationToken ct) =>
+        await RozManualSettleStatus.FindIdAsync(db, "Copay", ct)
+        ?? await RozManualSettleStatus.FindIdAsync(db, "Receipt", ct)
+        ?? await RozManualSettleStatus.FindIdAsync(db, "Payment", ct);
+
+    private static CopayStatusStyle ResolveManualSettleStyle(
+        bool isManual,
+        bool isSettled,
+        int? statusId,
+        CopayStatusStyle current,
+        IReadOnlyDictionary<int, CopayStatusStyle> statuses)
+    {
+        if (!RozManualSettleStatus.ShouldUseCopayManualSettle(isManual, isSettled, statusId))
+            return current;
+        var manual = statuses.Values.FirstOrDefault(x => RozManualSettleStatus.IsManualSettleName(x.Name));
+        return manual ?? current;
+    }
+
     private static CopayStatusStyle ResolveRozGridStatus(
         RoznamchaEntry row,
         bool merchantBatch,
-        IReadOnlyDictionary<int, CopayStatusStyle> statuses)
+        IReadOnlyDictionary<int, CopayStatusStyle> statuses,
+        int? manualSettleStatusId)
     {
-        if (merchantBatch)
+        if (merchantBatch && !row.IsShow)
         {
+            if (row.IsSettled && row.IsManual && manualSettleStatusId is int manualId
+                && statuses.TryGetValue(manualId, out var manualSettle))
+                return manualSettle;
             if (row.IsSettled && statuses.TryGetValue(StatusSettled, out var settled))
                 return settled;
             if (row.IsApproved && statuses.TryGetValue(18, out var approved))
                 return approved;
         }
+
+        var useManualSettle = merchantBatch
+            ? RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
+            : RozManualSettleStatus.ShouldUseCopayManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId);
+        if (useManualSettle
+            && manualSettleStatusId is int storedManualId
+            && statuses.TryGetValue(storedManualId, out var storedManualSettle))
+            return storedManualSettle;
 
         if (row.EnterStatusId is int statusId && statuses.TryGetValue(statusId, out var stored)
             && !string.Equals(stored.Name, "Unspecified", StringComparison.OrdinalIgnoreCase))

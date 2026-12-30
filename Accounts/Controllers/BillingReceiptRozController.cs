@@ -154,6 +154,24 @@ public sealed class BillingReceiptRozController : ControllerBase
         return Ok(new { success = true, count, message = $"{count} entry(ies) unsettled successfully." });
     }
 
+    [HttpPatch("{id:long}/bank-ref")]
+    [Idempotent]
+    public async Task<IActionResult> UpdateBankRef(long id, [FromBody] BillingBankRefUpdateRequest request, CancellationToken ct)
+    {
+        if (_tenant.IsSuperAdmin || !_tenant.TenantId.HasValue || !await HasActionAsync("EDIT", ct))
+            return Forbid();
+
+        try
+        {
+            var ok = await _billing.UpdateBankRefAsync(_tenant.RequiredTenantId, id, request.BankLtRef, request.Comments, UserId(), ct);
+            return ok ? Ok(new { success = true, message = "Bank reference updated." }) : NotFound(new { success = false, message = "Entry was not found." });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { success = false, message = ex.Message });
+        }
+    }
+
     [HttpPut("{id:long}/status")]
     public async Task<IActionResult> UpdateStatus(long id, [FromBody] BillingStatusUpdateRequest request, CancellationToken ct)
     {

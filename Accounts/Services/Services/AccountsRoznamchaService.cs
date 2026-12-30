@@ -99,8 +99,21 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         var statuses = await RoznamchaStatusCatalog.Query(db, processName).ToListAsync(ct);
         var settled = statuses.FirstOrDefault(status =>
             status.Name.Equals("Settled", StringComparison.OrdinalIgnoreCase));
+        var manualSettle = statuses.FirstOrDefault(status =>
+            RozManualSettleStatus.IsManualSettleName(status.Name));
+        var entered = statuses.FirstOrDefault(status =>
+            status.Name.Equals("Entered", StringComparison.OrdinalIgnoreCase));
+        var approved = statuses.FirstOrDefault(status =>
+            status.Name.Equals("Approved", StringComparison.OrdinalIgnoreCase)
+            || status.Name.Equals("Approve", StringComparison.OrdinalIgnoreCase));
+        var deleted = statuses.FirstOrDefault(status =>
+            status.Name.Equals("Deleted", StringComparison.OrdinalIgnoreCase));
+        var processStatusIds = statuses.Select(status => status.Id).ToHashSet();
+        var statusById = statuses
+            .GroupBy(status => status.Id)
+            .ToDictionary(group => group.Key, group => group.First());
 
-        var settledEntryIds = await db.RoznamchaEntries
+        var settledRows = await db.RoznamchaEntries
             .AsNoTracking()
             .Where(entry => entry.TenantId == tenantId
                 && entry.RoznamchaTypeId == typeId
@@ -108,8 +121,73 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                 && entry.TransDate <= dateTo
                 && !entry.IsDeleted
                 && entry.IsSettled)
-            .Select(entry => entry.Id)
-            .ToHashSetAsync(ct);
+            .Select(entry => new { entry.Id, entry.EnterStatusId, entry.IsManual })
+            .ToListAsync(ct);
+        var settledEntryIds = settledRows.Select(entry => entry.Id).ToHashSet();
+        var settledStatusById = settledRows.ToDictionary(entry => entry.Id, entry => entry);
+        var receiptSettleStatusIds = new HashSet<int> { 20, 1066, 1081, 1082, 1083, 1084, 1087 };
+        if (manualSettle is not null)
+            receiptSettleStatusIds.Add(manualSettle.Id);
+        var receiptList = typeCode.Equals("RECEIPT", StringComparison.OrdinalIgnoreCase);
+
+        var suspectIds = rows
+            .Where(row => !row.IsDeleted
+                && !settledEntryIds.Contains(row.Id)
+                && (string.IsNullOrWhiteSpace(row.StatusName)
+                    || row.StatusId is null
+                    || !processStatusIds.Contains(row.StatusId.Value)))
+            .Select(row => row.Id)
+            .ToList();
+
+        var storedById = new Dictionary<long, (int? EnterStatusId, bool IsApproved, bool IsSettled, bool IsDeleted)>();
+        var latestValidLogById = new Dictionary<long, int>();
+        var lastOpenLogById = new Dictionary<long, int>();
+        if (suspectIds.Count > 0)
+        {
+            var storedRows = await db.RoznamchaEntries
+                .AsNoTracking()
+                .Where(entry => entry.TenantId == tenantId
+                    && entry.RoznamchaTypeId == typeId
+                    && suspectIds.Contains(entry.Id))
+                .Select(entry => new
+                {
+                    entry.Id,
+                    entry.EnterStatusId,
+                    entry.IsApproved,
+                    entry.IsSettled,
+                    entry.IsDeleted
+                })
+                .ToListAsync(ct);
+            foreach (var entry in storedRows)
+                storedById[entry.Id] = (entry.EnterStatusId, entry.IsApproved, entry.IsSettled, entry.IsDeleted);
+
+            var logs = await db.RoznamchaEntryProcessLogs
+                .AsNoTracking()
+                .Where(log => log.RoznamchaEntryId != null
+                    && suspectIds.Contains(log.RoznamchaEntryId.Value)
+                    && log.StatusId != null
+                    && processStatusIds.Contains(log.StatusId.Value))
+                .Select(log => new
+                {
+                    EntryId = log.RoznamchaEntryId!.Value,
+                    StatusId = log.StatusId!.Value,
+                    log.ProcessedOnUtc,
+                    log.Id
+                })
+                .ToListAsync(ct);
+
+            foreach (var group in logs.GroupBy(log => log.EntryId))
+            {
+                var ordered = group
+                    .OrderByDescending(log => log.ProcessedOnUtc)
+                    .ThenByDescending(log => log.Id)
+                    .ToList();
+                latestValidLogById[group.Key] = ordered[0].StatusId;
+                var open = ordered.FirstOrDefault(log => settled is null || log.StatusId != settled.Id);
+                if (open is not null)
+                    lastOpenLogById[group.Key] = open.StatusId;
+            }
+        }
 
         foreach (var row in rows)
         {
@@ -118,7 +196,52 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                 continue;
 
             if (settled is not null && settledEntryIds.Contains(row.Id))
-                ApplyDisplayStatus(row, settled);
+            {
+                settledStatusById.TryGetValue(row.Id, out var storedSettle);
+                var storedStatusId = storedSettle?.EnterStatusId;
+                var manualSettledRow = manualSettle is not null
+                    && (storedStatusId == manualSettle.Id
+                        || (storedSettle?.IsManual == true && storedStatusId is 20 or 1066 or 1082 or null));
+                if (manualSettledRow && manualSettle is not null)
+                {
+                    ApplyDisplayStatus(row, manualSettle);
+                }
+                else if (receiptList
+                    && storedStatusId is int receiptStatusId
+                    && receiptSettleStatusIds.Contains(receiptStatusId)
+                    && statusById.TryGetValue(receiptStatusId, out var storedStatus))
+                {
+                    ApplyDisplayStatus(row, storedStatus);
+                }
+                else
+                {
+                    ApplyDisplayStatus(row, settled);
+                }
+
+                continue;
+            }
+
+            if (!storedById.TryGetValue(row.Id, out var stored))
+                continue;
+            if (entered is null || approved is null || settled is null || deleted is null)
+                continue;
+
+            latestValidLogById.TryGetValue(row.Id, out var latestLog);
+            lastOpenLogById.TryGetValue(row.Id, out var openLog);
+            var resolvedId = RozListStatusResolver.Resolve(
+                stored.IsDeleted,
+                stored.IsSettled,
+                stored.IsApproved,
+                stored.EnterStatusId,
+                processStatusIds,
+                latestValidLogById.ContainsKey(row.Id) ? latestLog : null,
+                lastOpenLogById.ContainsKey(row.Id) ? openLog : null,
+                entered.Id,
+                approved.Id,
+                settled.Id,
+                deleted.Id);
+            if (statusById.TryGetValue(resolvedId, out var resolved))
+                ApplyDisplayStatus(row, resolved);
         }
     }
 
@@ -171,6 +294,8 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         IsDeleted = sp.IsDeleted,
         IsApproved = sp.IsApproved,
         IsLocked = sp.IsLocked,
+        IsManual = sp.IsManual,
+        IsSettled = sp.IsSettled,
         Attachment = sp.Attachment,
         Image = sp.Image,
         LibRef = sp.LibRef,
@@ -468,13 +593,17 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
 
+        var cleanedPreview = request.BankLtRef?.Replace("\t", "").Replace(" ", "").Trim();
+        var copayInline = !string.IsNullOrEmpty(cleanedPreview)
+            && cleanedPreview.StartsWith("SA-CO-", StringComparison.OrdinalIgnoreCase);
+
         var entry = await db.RoznamchaEntries.FirstOrDefaultAsync(
             x => x.Id == entryId && x.TenantId == tenantId &&
                  x.RoznamchaTypeId == ReceiptRoznamchaTypeId &&
                  (x.CategoryId == BillingCategoryId || db.AccountsCategories.Any(category =>
                      category.Id == x.CategoryId &&
                      (category.Name == "Billing" || category.Code == "BILLING"))) &&
-                 x.IsClosed && x.EnterStatusId != SettledStatusId &&
+                 (copayInline || (x.IsClosed && x.EnterStatusId != SettledStatusId)) &&
                  !x.IsDeleted && x.IsShow,
             cancellationToken)
             ?? throw new KeyNotFoundException("Roznamcha entry was not found.");
@@ -518,8 +647,8 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                         {
                             TenantId = tenantId,
                             RoznamchaEntryId = entry.Id,
-                            Action = "SettledCopay",
-                            Notes = $"Settled with copay reference {cleanedBankRef}",
+                            Action = "ManualSettledCopay",
+                            Notes = $"Manual settled with copay reference {cleanedBankRef}",
                             StatusId = 1084,
                             ProcessedByUserId = userId,
                             ProcessedOnUtc = DateTime.UtcNow
@@ -535,21 +664,22 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                         if (bankStmt.Credit.GetValueOrDefault() <= 0 || bankStmt.Debit.GetValueOrDefault() > 0)
                             throw new InvalidOperationException(
                                 $"{entry.Ref ?? $"Entry #{entry.Id}"} is a receipt and can settle only with a bank credit line.");
+                        var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(db, "Receipt", cancellationToken) ?? 1066;
                         bankStmt.IsManual = true;
                         BankStatementRozSettlement.ApplySettledReceiptLink(
-                            bankStmt, entry, userId, DateTime.UtcNow, SettledStatusId);
+                            bankStmt, entry, userId, DateTime.UtcNow, manualSettleStatusId);
 
                         entry.IsSettled = true;
                         entry.IsManual = true;
-                        entry.EnterStatusId = SettledStatusId;
+                        entry.EnterStatusId = manualSettleStatusId;
 
                         db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
                         {
                             TenantId = tenantId,
                             RoznamchaEntryId = entry.Id,
-                            Action = "SettledBank",
-                            Notes = $"Settled with bank statement reference {cleanedBankRef}",
-                            StatusId = SettledStatusId,
+                            Action = "ManualSettledBank",
+                            Notes = $"Manual settled with bank statement reference {cleanedBankRef}",
+                            StatusId = manualSettleStatusId,
                             ProcessedByUserId = userId,
                             ProcessedOnUtc = DateTime.UtcNow
                         });

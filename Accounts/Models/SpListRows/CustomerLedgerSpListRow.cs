@@ -30,6 +30,8 @@ public sealed class CustomerLedgerSpListRow
     public string? Attachment { get; set; }
     public string? Remarks { get; set; }
     public string? StatusName { get; set; }
+    public bool IsManual { get; set; }
+    public bool IsSettled { get; set; }
     public bool IsDeleted { get; set; }
     public bool IsLedger { get; set; }
     public decimal? Quantity { get; set; }
