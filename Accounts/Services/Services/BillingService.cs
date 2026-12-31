@@ -281,7 +281,9 @@ public sealed class BillingService : IBillingService
                 bank.MatchedRoznamchaEntryId = entry.Id;
                 bank.UpdatedByUserId = userId;
                 bank.UpdatedOnUtc = DateTime.UtcNow;
-                var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(_db, "Receipt", ct) ?? 1066;
+                var manualSettleStatusId = await RozManualSettleStatus.ResolveWriteStatusIdAsync(
+                    _db, tenantId, "Receipt", RozManualSettleStatus.SettledStatusId, ct,
+                    entry.FromAccountId, entry.ToAccountId, bank.ChartAccountId);
                 entry.IsSettled = true;
                 entry.EnterStatusId = manualSettleStatusId;
                 _db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog

@@ -224,7 +224,7 @@ public sealed class PayrollCalculationService(
                 - line.EmployeeEobiAmount,
                 0,
                 MidpointRounding.AwayFromZero);
-        line.NetPay = net > 0 ? net : 0;
+        line.NetPay = net;
     }
 
     private async Task<IReadOnlyList<PayrollLine>> BuildLinesAsync(
@@ -235,6 +235,7 @@ public sealed class PayrollCalculationService(
     {
         var periodStart = new DateOnly(year, month, 1);
         var periodEnd = periodStart.AddMonths(1).AddDays(-1);
+        var businessToday = DateOnly.FromDateTime(DateTime.UtcNow.AddHours(5));
         var employees = await db.StaffDirectoryRows.AsNoTracking()
             .Where(x => x.IsPersonActive)
             .OrderBy(x => x.FullName)
@@ -246,18 +247,39 @@ public sealed class PayrollCalculationService(
             .ToDictionaryAsync(x => x.PersonId, cancellationToken);
         var periodAdjustmentsByPerson = (await db.PayrollPeriodAdjustments.AsNoTracking()
             .Where(x => personIds.Contains(x.PersonId) && x.IsActive &&
-                x.StartDate <= periodEnd && (x.EndDate == null || x.EndDate >= periodStart))
-            .OrderBy(x => x.StartDate)
-            .ThenBy(x => x.Id)
+                x.StartDate <= businessToday && (x.EndDate == null || x.EndDate >= businessToday))
+            .OrderByDescending(x => x.Id)
             .ToListAsync(cancellationToken))
             .GroupBy(x => x.PersonId)
             .ToDictionary(
                 group => group.Key,
-                group => new
+                group =>
                 {
-                    Amount = group.Sum(x => x.Amount),
-                    Remarks = string.Join("; ", group.Select(x => x.Remarks?.Trim()).Where(x => !string.IsNullOrWhiteSpace(x)))
+                    var current = group.First();
+                    return new
+                    {
+                        Amount = current.Amount,
+                        Remarks = current.Remarks
+                    };
                 });
+        var monthlyAdjustmentsByPerson = (await db.PayrollMonthlyAdjustments.AsNoTracking()
+            .Where(x => personIds.Contains(x.PersonId) && x.Year == year && x.Month == month)
+            .OrderByDescending(x => x.Id)
+            .ToListAsync(cancellationToken))
+            .GroupBy(x => x.PersonId)
+            .ToDictionary(group => group.Key, group => group.First());
+        var hourlyPaysByPerson = (await db.PayrollHourlyPays.AsNoTracking()
+            .Where(x => personIds.Contains(x.PersonId) && x.Year == year && x.Month == month)
+            .ToListAsync(cancellationToken))
+            .GroupBy(x => x.PersonId)
+            .ToDictionary(group => group.Key, group => group.First());
+        var attendanceRemarksByStaff = (await db.Database.SqlQuery<StaffDeductionRemarkRow>($"""
+            SELECT StaffId, Remarks
+            FROM dbo.staffDeduction
+            WHERE Ded_Month = {month} AND Ded_Year = {year} AND StaffId IS NOT NULL
+            """).ToListAsync(cancellationToken))
+            .GroupBy(x => x.StaffId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Last().Remarks, StringComparer.OrdinalIgnoreCase);
         var packageIds = profiles.Values
             .Where(x => x.SalaryPackageId.HasValue)
             .Select(x => x.SalaryPackageId!.Value)
@@ -358,6 +380,9 @@ public sealed class PayrollCalculationService(
         {
             profiles.TryGetValue(employee.PersonId, out var profile);
             periodAdjustmentsByPerson.TryGetValue(employee.PersonId, out var periodAdjustment);
+            monthlyAdjustmentsByPerson.TryGetValue(employee.PersonId, out var monthlyAdjustment);
+            hourlyPaysByPerson.TryGetValue(employee.PersonId, out var hourlyPay);
+            attendanceRemarksByStaff.TryGetValue(employee.EmployeeId, out var attendanceRemarks);
             SalaryPackage? package = null;
             if (profile?.SalaryPackageId is int pkgId)
                 packages.TryGetValue(pkgId, out package);
@@ -518,9 +543,11 @@ public sealed class PayrollCalculationService(
                 employerEobi = Money(Math.Max(0, eobiRow.CompanyShare));
             }
 
-            var remarks = new List<string>();
-            if (basicSalary <= 0) remarks.Add("Review: missing salary configuration (current/basic pay is zero).");
-            if (pendingDays > 0) remarks.Add($"Pending Review attendance: {pendingDays} day(s).");
+            var isHourlyContract = (contractName ?? string.Empty).Contains("HOUR", StringComparison.OrdinalIgnoreCase)
+                || (hourlyPay?.TotalPay ?? 0) > 0;
+            var remarks = isHourlyContract
+                ? $"{attendanceRemarks}, {monthlyAdjustment?.Remarks}, Unit =({hourlyPay?.WorkMinutes ?? 0}) X Value =({hourlyPay?.RatePerMinute ?? 0})"
+                : $"{attendanceRemarks}, {monthlyAdjustment?.Remarks}";
 
             var line = new PayrollLine
             {
@@ -548,8 +575,10 @@ public sealed class PayrollCalculationService(
                     Math.Max(0m, currentPay - scaleBasic),
                     0,
                     MidpointRounding.AwayFromZero)),
-                PeriodAdjustmentAmount = periodAdjustment?.Amount ?? profile?.PeriodAdjustmentAmount,
-                PeriodAdjustmentRemarks = periodAdjustment?.Remarks ?? profile?.PeriodAdjustmentRemarks,
+                PeriodAdjustmentAmount = periodAdjustment?.Amount,
+                PeriodAdjustmentRemarks = periodAdjustment?.Remarks,
+                MonthlyAdjustmentAmount = monthlyAdjustment?.AdjustmentAmount ?? 0,
+                LoanAmount = monthlyAdjustment?.LoanAmount ?? 0,
                 BasicSalary = basicSalary,
                 GeneralAllowanceAmount = generalAllowance,
                 ApptAllowanceAmount = apptAllowance,
@@ -578,7 +607,7 @@ public sealed class PayrollCalculationService(
                 EmployerEobiAmount = employerEobi,
                 IsPending = pendingDays > 0,
                 PendingReviewDays = pendingDays,
-                Remarks = remarks.Count == 0 ? null : string.Join(" ", remarks),
+                Remarks = remarks,
                 CreatedOnUtc = now
             };
             Recalculate(line, minTaxAmount);
@@ -808,5 +837,11 @@ public sealed class PayrollCalculationService(
     {
         if (year is < 2000 or > 2200 || month is < 1 or > 12)
             throw new ArgumentOutOfRangeException(nameof(month), "Enter a valid payroll month and year.");
+    }
+
+    private sealed class StaffDeductionRemarkRow
+    {
+        public string StaffId { get; set; } = string.Empty;
+        public string? Remarks { get; set; }
     }
 }

@@ -11,15 +11,30 @@ namespace Accounts.Services.Services;
 /// </summary>
 public sealed class PayrollStaffPayRollService(ApplicationDbContext db, ITenantService tenant)
 {
-    public async Task<IReadOnlyList<PayrollLine>> MapWorkspaceLinesAsync(PayrollRun run, CancellationToken ct = default)
+    public Task<IReadOnlyList<PayrollLine>> MapWorkspaceLinesAsync(PayrollRun run, CancellationToken ct = default)
+        => MapWorkspaceLinesAsync(run.Year, run.Month, run, ct);
+
+    public async Task<IReadOnlyList<PayrollLine>> MapWorkspaceLinesAsync(
+        int year,
+        int month,
+        PayrollRun? run,
+        CancellationToken ct = default)
     {
         var tenantId = tenant.RequiredTenantId;
         var rows = await db.StaffPayRolls.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.SalMonth == run.Month && x.Year == run.Year)
+            .Where(x => x.TenantId == tenantId && x.SalMonth == month && x.Year == year)
             .OrderBy(x => x.LTNO)
             .ToListAsync(ct);
         if (rows.Count == 0)
             return Array.Empty<PayrollLine>();
+
+        var displayRun = run ?? new PayrollRun
+        {
+            Year = year,
+            Month = month,
+            Status = "Draft",
+            RunNumber = $"PayRoll-{month}-{year}"
+        };
 
         var employeeNumbers = rows.Select(x => x.LTNO ?? string.Empty).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var staff = await db.StaffVacancies.AsNoTracking()
@@ -29,9 +44,11 @@ public sealed class PayrollStaffPayRollService(ApplicationDbContext db, ITenantS
         var directory = await db.StaffDirectoryRows.AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .ToListAsync(ct);
-        var lineMirror = await db.PayrollLines.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.PayrollRunId == run.Id)
-            .ToDictionaryAsync(x => x.EmployeeNumber, x => x, StringComparer.OrdinalIgnoreCase, ct);
+        var lineMirror = run == null
+            ? new Dictionary<string, PayrollLine>(StringComparer.OrdinalIgnoreCase)
+            : await db.PayrollLines.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.PayrollRunId == run.Id)
+                .ToDictionaryAsync(x => x.EmployeeNumber, x => x, StringComparer.OrdinalIgnoreCase, ct);
 
         var result = new List<PayrollLine>(rows.Count);
         foreach (var row in rows)
@@ -43,7 +60,7 @@ public sealed class PayrollStaffPayRollService(ApplicationDbContext db, ITenantS
                 : null;
             lineMirror.TryGetValue(login, out var mirror);
 
-            result.Add(MapRow(run, tenantId, row, vacancy, dir, mirror));
+            result.Add(MapRow(displayRun, tenantId, row, vacancy, dir, mirror));
         }
 
         return result;

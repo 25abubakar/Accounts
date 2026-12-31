@@ -366,15 +366,21 @@ public sealed class CopayService(
             .Where(x => x.TenantId == tenantId && accountIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.AccountName, ct);
         var statusIds = rows.Where(x => x.StatusId.HasValue).Select(x => x.StatusId!.Value).Distinct().ToList();
-        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(ct);
+        var manualSettleStatusId = await FindManualSettleStatusIdAsync(ct);
         if (manualSettleStatusId.HasValue)
             statusIds.Add(manualSettleStatusId.Value);
+        statusIds.Add(StatusTargetSettled);
+        statusIds.Add(StatusWithBilling);
+        statusIds.Add(StatusImsWithBank);
+        statusIds.Add(StatusWithCopayExcel);
         var statuses = await LoadCopayStatusStylesAsync(statusIds, ct);
+        var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(db, tenantId, ct);
 
         var items = rows.Select(r =>
         {
             statuses.TryGetValue(r.StatusId ?? 0, out var status);
-            status = ResolveManualSettleStyle(r.IsManual, r.IsSettled, r.StatusId, status, statuses);
+            status = ResolveManualSettleStyle(
+                r.IsManual, r.IsSettled, r.StatusId, status, statuses, manualSettleScope, StatusWithBilling, r.AcctId);
             return new MerchantStatementItemDto
             {
             Id = r.Id,
@@ -616,7 +622,7 @@ public sealed class CopayService(
         var now = DateTime.UtcNow;
         var description = dto.PatientDescription?.Trim();
         var remarks = dto.Remarks?.Trim();
-        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(ct);
+        var manualSettleStatusId = await FindManualSettleStatusIdAsync(ct);
 
         var entry = new RoznamchaEntry
         {
@@ -677,12 +683,12 @@ public sealed class CopayService(
                 && x.CategoryId == config.CategoryId
                 && !x.IsDeleted);
 
-        // Legacy Copay/Index listed every category 54 receipt. IMS Excel stays on visible rows only.
-        if (!merchantBatch)
-            query = query.Where(x => x.IsShow);
-
+        // Legacy /Copay/Index (Merchant To Bank) lists category 54 receipts where isShow IS NULL.
+        // IMS Excel / CopayView lists isShow = true patient collections.
         if (merchantBatch)
-            query = query.Where(x => x.RoznamchaTypeId == config.ReceiptTypeId);
+            query = query.Where(x => !x.IsShow && x.RoznamchaTypeId == config.ReceiptTypeId);
+        else
+            query = query.Where(x => x.IsShow);
 
         if (filter.DateFrom.HasValue)
             query = query.Where(x => x.TransDate >= filter.DateFrom.Value);
@@ -724,15 +730,18 @@ public sealed class CopayService(
             .ToListAsync(ct);
 
         var statusIds = rows.Where(x => x.EnterStatusId.HasValue).Select(x => x.EnterStatusId!.Value).Distinct().ToList();
-        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(ct);
+        var manualSettleStatusId = await FindManualSettleStatusIdAsync(ct);
         if (manualSettleStatusId.HasValue)
             statusIds.Add(manualSettleStatusId.Value);
+        statusIds.Add(StatusSettled);
+        statusIds.Add(StatusTargetSettled);
         if (merchantBatch)
         {
             statusIds.Add(StatusOpen);
             statusIds.Add(18);
             statusIds.Add(StatusSettled);
         }
+        var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(db, tenantId, ct);
         var statuses = merchantBatch
             ? await LoadRoznamchaStatusStylesAsync(statusIds, ct)
             : await LoadCopayStatusStylesAsync(statusIds, ct);
@@ -765,7 +774,7 @@ public sealed class CopayService(
 
         var items = rows.Select(r =>
         {
-            var statusStyle = ResolveRozGridStatus(r, merchantBatch, statuses, manualSettleStatusId);
+            var statusStyle = ResolveRozGridStatus(r, merchantBatch, statuses, manualSettleStatusId, manualSettleScope);
             accounts.TryGetValue(r.FromAccountId ?? 0, out var fromAcc);
             accounts.TryGetValue(r.ToAccountId ?? 0, out var toAcc);
 
@@ -1117,7 +1126,8 @@ public sealed class CopayService(
                 {
                     var bankLtRef = ResolveBankStatementLtRef(bankMatch);
                     var settledStatus = entry.IsManual
-                        ? await ResolveManualSettleStatusIdAsync(token) ?? StatusSettledManually
+                        ? await ResolveManualSettleStatusIdAsync(
+                            StatusSettledManually, token, entry.FromAccountId, entry.ToAccountId, bankMatch.ChartAccountId)
                         : StatusSettled;
                     bankMatch.IsSettled = true;
                     bankMatch.IsManual = true;
@@ -1292,7 +1302,8 @@ public sealed class CopayService(
                 maxReceiptSequence++;
                 var summary = NewBankSettlementSummary(
                     tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", entry, matchedBank, amount,
-                    await ResolveManualSettleStatusIdAsync(ct));
+                    await ResolveManualSettleStatusIdAsync(
+                        StatusSettled, ct, entry.FromAccountId, entry.ToAccountId, matchedBank.ChartAccountId));
                 db.RoznamchaEntries.Add(summary);
 
                 db.RoznamchaEntryProcessLogs.Add(new RoznamchaEntryProcessLog
@@ -1527,7 +1538,8 @@ public sealed class CopayService(
             var anchor = entries[0];
             bankSummary = NewBankSettlementSummary(
                 tenantId, $"{tenantPrefix}CR-{maxReceiptSequence}", anchor, bankTarget, calAmount,
-                await ResolveManualSettleStatusIdAsync(token));
+                await ResolveManualSettleStatusIdAsync(
+                    StatusSettled, token, anchor.FromAccountId, anchor.ToAccountId, bankTarget.ChartAccountId));
             bankSummary.UsdAmount = calAmount;
             bankSummary.Remarks = request.Remarks;
             bankSummary.IsManual = true;
@@ -1592,7 +1604,8 @@ public sealed class CopayService(
 
             statementTarget.IsSettled = true;
             statementTarget.IsManual = true;
-            statementTarget.StatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusTargetSettled;
+            statementTarget.StatusId = await ResolveManualSettleStatusIdAsync(
+                StatusTargetSettled, token, statementTarget.AcctId);
             statementTarget.UpdatedByUserId = current.UserId;
             statementTarget.UpdatedOnUtc = now;
         }
@@ -1632,7 +1645,8 @@ public sealed class CopayService(
                 billingTarget.IsSettled = true;
                 billingTarget.IsManual = true;
                 billingTarget.IsClosed = true;
-                billingTarget.EnterStatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusTargetSettled;
+                billingTarget.EnterStatusId = await ResolveManualSettleStatusIdAsync(
+                    StatusTargetSettled, token, billingTarget.FromAccountId, billingTarget.ToAccountId);
                 billingTarget.UpdatedByUserId = current.UserId;
                 billingTarget.UpdatedOnUtc = now;
             }
@@ -1720,14 +1734,12 @@ public sealed class CopayService(
             "COPAY_EXCEL" => StatusWithCopayExcel,
             _ => StatusWithBilling
         };
-        var manualSettleStatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusSettledManually;
-
         foreach (var entry in entries)
         {
                 entry.CopayRef = linkedTargetDisplayRef;
             entry.IsSettled = true;
             entry.IsManual = true;
-            entry.StatusId = manualSettleStatusId;
+            entry.StatusId = await ResolveManualSettleStatusIdAsync(sourceStatus, token, entry.AcctId);
             entry.UpdatedByUserId = current.UserId;
             entry.UpdatedOnUtc = now;
             db.CopaySettlementLinks.Add(NewSettlementLink(
@@ -1754,7 +1766,8 @@ public sealed class CopayService(
             statementTarget.CopayRef = AppendReferences(statementTarget.CopayRef, entries.Select(x => x.Ref));
             statementTarget.IsSettled = true;
             statementTarget.IsManual = true;
-            statementTarget.StatusId = await ResolveManualSettleStatusIdAsync(token) ?? StatusTargetSettled;
+            statementTarget.StatusId = await ResolveManualSettleStatusIdAsync(
+                StatusTargetSettled, token, statementTarget.AcctId);
             statementTarget.UpdatedByUserId = current.UserId;
             statementTarget.UpdatedOnUtc = now;
         }
@@ -2169,7 +2182,8 @@ public sealed class CopayService(
                     machine.IsSettled = true;
                     machine.CopayRef = entry.Ref;
                     machine.IsManual = true;
-                    machine.StatusId = await ResolveManualSettleStatusIdAsync(ct) ?? StatusTargetSettled;
+                    machine.StatusId = await ResolveManualSettleStatusIdAsync(
+                        StatusTargetSettled, ct, machine.AcctId, entry.FromAccountId, entry.ToAccountId);
                     machine.MatchedRoznamchaEntryId = entry.Id;
                     machine.UpdatedByUserId = current.UserId;
                     machine.UpdatedOnUtc = DateTime.UtcNow;
@@ -2726,52 +2740,76 @@ public sealed class CopayService(
         return map;
     }
 
-    private async Task<int?> ResolveManualSettleStatusIdAsync(CancellationToken ct) =>
+    private async Task<int?> FindManualSettleStatusIdAsync(CancellationToken ct) =>
         await RozManualSettleStatus.FindIdAsync(db, "Copay", ct)
         ?? await RozManualSettleStatus.FindIdAsync(db, "Receipt", ct)
         ?? await RozManualSettleStatus.FindIdAsync(db, "Payment", ct);
+
+    private async Task<int> ResolveManualSettleStatusIdAsync(
+        int legacyStatusId, CancellationToken ct, params int?[] accountIds) =>
+        await RozManualSettleStatus.ResolveWriteStatusIdAsync(
+            db, current.TenantId, "Copay", legacyStatusId, ct, accountIds);
 
     private static CopayStatusStyle ResolveManualSettleStyle(
         bool isManual,
         bool isSettled,
         int? statusId,
         CopayStatusStyle current,
-        IReadOnlyDictionary<int, CopayStatusStyle> statuses)
+        IReadOnlyDictionary<int, CopayStatusStyle> statuses,
+        ManualSettleScope scope,
+        int fallbackStatusId,
+        params int?[] accountIds)
     {
-        if (!RozManualSettleStatus.ShouldUseCopayManualSettle(isManual, isSettled, statusId))
-            return current;
-        var manual = statuses.Values.FirstOrDefault(x => RozManualSettleStatus.IsManualSettleName(x.Name));
-        return manual ?? current;
+        var allowed = RozManualSettleStatus.Allows(scope, accountIds);
+        if (allowed && RozManualSettleStatus.ShouldUseCopayManualSettle(isManual, isSettled, statusId))
+        {
+            var manual = statuses.Values.FirstOrDefault(x => RozManualSettleStatus.IsManualSettleName(x.Name));
+            return manual ?? current;
+        }
+
+        if (statusId == 1103 || RozManualSettleStatus.IsManualSettleName(current?.Name))
+            return statuses.TryGetValue(fallbackStatusId, out var fallback) ? fallback : current;
+
+        return current;
     }
 
     private static CopayStatusStyle ResolveRozGridStatus(
         RoznamchaEntry row,
         bool merchantBatch,
         IReadOnlyDictionary<int, CopayStatusStyle> statuses,
-        int? manualSettleStatusId)
+        int? manualSettleStatusId,
+        ManualSettleScope scope)
     {
+        var allowed = RozManualSettleStatus.Allows(scope, row.FromAccountId, row.ToAccountId);
         if (merchantBatch && !row.IsShow)
         {
-            if (row.IsSettled && row.IsManual && manualSettleStatusId is int manualId
+            if (allowed && row.IsSettled && row.IsManual && manualSettleStatusId is int manualId
                 && statuses.TryGetValue(manualId, out var manualSettle))
                 return manualSettle;
-            if (row.IsSettled && statuses.TryGetValue(StatusSettled, out var settled))
-                return settled;
+            if (row.IsSettled && statuses.TryGetValue(StatusSettled, out var settledHidden))
+                return settledHidden;
             if (row.IsApproved && statuses.TryGetValue(18, out var approved))
                 return approved;
         }
 
-        var useManualSettle = merchantBatch
+        var useManualSettle = allowed && (merchantBatch
             ? RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
-            : RozManualSettleStatus.ShouldUseCopayManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId);
+            : RozManualSettleStatus.ShouldUseCopayManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId));
         if (useManualSettle
             && manualSettleStatusId is int storedManualId
             && statuses.TryGetValue(storedManualId, out var storedManualSettle))
             return storedManualSettle;
 
         if (row.EnterStatusId is int statusId && statuses.TryGetValue(statusId, out var stored)
-            && !string.Equals(stored.Name, "Unspecified", StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(stored.Name, "Unspecified", StringComparison.OrdinalIgnoreCase)
+            && !(statusId == 1103 || RozManualSettleStatus.IsManualSettleName(stored.Name)))
             return stored;
+
+        if ((row.EnterStatusId == 1103 || (row.EnterStatusId is int storedId
+                && statuses.TryGetValue(storedId, out var storedStyle)
+                && RozManualSettleStatus.IsManualSettleName(storedStyle.Name)))
+            && statuses.TryGetValue(merchantBatch ? StatusSettled : StatusTargetSettled, out var fallbackSettled))
+            return fallbackSettled;
 
         if (merchantBatch && statuses.TryGetValue(StatusOpen, out var entered))
             return entered;

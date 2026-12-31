@@ -393,6 +393,7 @@ public sealed class RoznamchaService(
             .Select(x => (int?)x.Id)
             .FirstOrDefaultAsync(ct) ?? 20;
         var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(db, processName, ct);
+        var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(db, current.TenantId, ct);
         // Live old SettledAccountsEntryAsync: statement accounts with a bank account number,
         // ledger rows for that account, approved, not deleted.
         var statementAccountIds = await db.AccountsChartAccounts.AsNoTracking()
@@ -477,8 +478,12 @@ public sealed class RoznamchaService(
                     continue;
                 }
 
+                var entryManualSettleStatusId = RozManualSettleStatus.Allows(
+                    manualSettleScope, entry.FromAccountId, entry.ToAccountId, bankMatch.ChartAccountId)
+                    ? manualSettleStatusId
+                    : settledStatusId;
                 RozApprovalSettlement.Apply(db, entry, bankMatch, settledStatusId, current.UserId, billing,
-                    Clean(comments, 2000), automatic: processName == "Receipt", manualSettleStatusId);
+                    Clean(comments, 2000), automatic: processName == "Receipt", entryManualSettleStatusId);
                 consumedBankIds.Add(bankMatch.Id);
                 matched++;
             }
@@ -2232,7 +2237,9 @@ public sealed class RoznamchaService(
             throw new InvalidOperationException("A comment is required for manual settlement.");
 
         var now = DateTime.UtcNow;
-        var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(db, "Receipt", ct) ?? 1066;
+        var manualSettleStatusId = await RozManualSettleStatus.ResolveWriteStatusIdAsync(
+            db, current.TenantId, "Receipt", RozManualSettleStatus.SettledStatusId, ct,
+            entry.FromAccountId, entry.ToAccountId);
         if (cleanedBankRef.Contains("SA-CO-", StringComparison.OrdinalIgnoreCase))
         {
             var copay = await db.CopayStatements.FirstOrDefaultAsync(

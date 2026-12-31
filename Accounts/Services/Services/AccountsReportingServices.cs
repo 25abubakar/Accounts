@@ -249,6 +249,9 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
 
         // Bug Fix 2: Single Row per Transaction
         var rows = new List<ReportRowDto>(entries.Count);
+        var manualSettleScope = tenantId > 0
+            ? await RozManualSettleStatus.LoadScopeAsync(db, tenantId, ct)
+            : new ManualSettleScope(false, []);
 
         foreach (var entry in entries)
         {
@@ -311,11 +314,11 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                 Attachment = ResolveReportAttachmentRef(entry.Ref, entry.OldRef, hasAttachment),
                 Remarks = entry.Remarks,
                 Description = entry.Descriptions,
-                Status = ResolveReportStatusName(entry.IsManual, entry.IsSettled, entry.EnterStatusId, statuses),
-                StatusId = ResolveReportStatusId(entry.IsManual, entry.IsSettled, entry.EnterStatusId, statuses),
+                Status = ResolveReportStatusName(entry.IsManual, entry.IsSettled, entry.EnterStatusId, statuses, manualSettleScope, entry.FromAccountId, entry.ToAccountId),
+                StatusId = ResolveReportStatusId(entry.IsManual, entry.IsSettled, entry.EnterStatusId, statuses, manualSettleScope, entry.FromAccountId, entry.ToAccountId),
                 EnterStatusId = entry.EnterStatusId,
-                StatusColorCode = ResolveReportStatusColor(entry.IsManual, entry.IsSettled, entry.EnterStatusId, style?.ColorCode),
-                StatusFontColor = ResolveReportStatusFont(entry.IsManual, entry.IsSettled, entry.EnterStatusId, style?.FontColor),
+                StatusColorCode = ResolveReportStatusColor(entry.IsManual, entry.IsSettled, entry.EnterStatusId, style?.ColorCode, manualSettleScope, entry.FromAccountId, entry.ToAccountId, processName != null && statusStyles.TryGetValue((processName, RozManualSettleStatus.SettledStatusId), out var settledStyle) ? settledStyle.ColorCode : null),
+                StatusFontColor = ResolveReportStatusFont(entry.IsManual, entry.IsSettled, entry.EnterStatusId, style?.FontColor, manualSettleScope, entry.FromAccountId, entry.ToAccountId, processName != null && statusStyles.TryGetValue((processName, RozManualSettleStatus.SettledStatusId), out var settledFontStyle) ? settledFontStyle.FontColor : null),
                 IsManual = entry.IsManual,
                 IsSettled = entry.IsSettled,
 
@@ -443,14 +446,28 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
                     };
 
         var rows = await query.ToListAsync(ct);
+        var dailyManualSettleScope = tenantId > 0
+            ? await RozManualSettleStatus.LoadScopeAsync(db, tenantId, ct)
+            : new ManualSettleScope(false, []);
         foreach (var row in rows)
         {
-            if (!RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
-                && !RozManualSettleStatus.IsManualSettleName(row.Status))
+            var allowed = RozManualSettleStatus.Allows(dailyManualSettleScope, row.FromAccountId, row.ToAccountId);
+            if (allowed && (RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
+                || RozManualSettleStatus.IsManualSettleName(row.Status)))
+            {
+                row.Status = RozManualSettleStatus.Name;
+                row.StatusColorCode = RozManualSettleStatus.ColorCode;
+                row.StatusFontColor = RozManualSettleStatus.FontColor;
                 continue;
-            row.Status = RozManualSettleStatus.Name;
-            row.StatusColorCode = RozManualSettleStatus.ColorCode;
-            row.StatusFontColor = RozManualSettleStatus.FontColor;
+            }
+
+            if (RozManualSettleStatus.IsManualSettleName(row.Status) || row.EnterStatusId == 1103)
+            {
+                row.Status = "Settled";
+                row.EnterStatusId = RozManualSettleStatus.SettledStatusId;
+                row.StatusColorCode = null;
+                row.StatusFontColor = null;
+            }
         }
         return rows;
     }
@@ -1232,36 +1249,56 @@ public sealed class AccountsReportService(ApplicationDbContext db, ICurrentUserS
         public string? Description { get; set; }
     }
 
-    private static bool UseManualSettleDisplay(bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses) =>
-        RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId)
-        || (statusId is int id && statuses.TryGetValue(id, out var name) && RozManualSettleStatus.IsManualSettleName(name));
+    private static bool UseManualSettleDisplay(
+        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses,
+        ManualSettleScope scope, int? fromAccountId, int? toAccountId) =>
+        RozManualSettleStatus.Allows(scope, fromAccountId, toAccountId)
+        && (RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId)
+            || (statusId is int id && statuses.TryGetValue(id, out var name) && RozManualSettleStatus.IsManualSettleName(name)));
 
     private static string? ResolveReportStatusName(
-        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses)
+        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses,
+        ManualSettleScope scope, int? fromAccountId, int? toAccountId)
     {
-        if (UseManualSettleDisplay(isManual, isSettled, statusId, statuses))
+        if (UseManualSettleDisplay(isManual, isSettled, statusId, statuses, scope, fromAccountId, toAccountId))
             return RozManualSettleStatus.Name;
+        if (statusId == 1103 || (statusId is int storedId && statuses.TryGetValue(storedId, out var storedName)
+            && RozManualSettleStatus.IsManualSettleName(storedName)))
+            return "Settled";
         return statusId.HasValue ? statuses.GetValueOrDefault(statusId.Value) : null;
     }
 
     private static int? ResolveReportStatusId(
-        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses)
+        bool isManual, bool isSettled, int? statusId, IReadOnlyDictionary<int, string> statuses,
+        ManualSettleScope scope, int? fromAccountId, int? toAccountId)
     {
-        if (!UseManualSettleDisplay(isManual, isSettled, statusId, statuses))
-            return statusId;
-        var manual = statuses.FirstOrDefault(x => RozManualSettleStatus.IsManualSettleName(x.Value));
-        return manual.Key != 0 ? manual.Key : statusId;
+        if (UseManualSettleDisplay(isManual, isSettled, statusId, statuses, scope, fromAccountId, toAccountId))
+        {
+            var manual = statuses.FirstOrDefault(x => RozManualSettleStatus.IsManualSettleName(x.Value));
+            return manual.Key != 0 ? manual.Key : statusId;
+        }
+
+        if (statusId == 1103 || (statusId is int storedId && statuses.TryGetValue(storedId, out var storedName)
+            && RozManualSettleStatus.IsManualSettleName(storedName)))
+            return RozManualSettleStatus.SettledStatusId;
+        return statusId;
     }
 
-    private static string? ResolveReportStatusColor(bool isManual, bool isSettled, int? statusId, string? current) =>
-        RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId) || statusId == 1103
+    private static string? ResolveReportStatusColor(
+        bool isManual, bool isSettled, int? statusId, string? current,
+        ManualSettleScope scope, int? fromAccountId, int? toAccountId, string? settledColor) =>
+        RozManualSettleStatus.Allows(scope, fromAccountId, toAccountId)
+        && (RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId) || statusId == 1103)
             ? RozManualSettleStatus.ColorCode
-            : current;
+            : statusId == 1103 ? settledColor ?? current : current;
 
-    private static string? ResolveReportStatusFont(bool isManual, bool isSettled, int? statusId, string? current) =>
-        RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId) || statusId == 1103
+    private static string? ResolveReportStatusFont(
+        bool isManual, bool isSettled, int? statusId, string? current,
+        ManualSettleScope scope, int? fromAccountId, int? toAccountId, string? settledFont) =>
+        RozManualSettleStatus.Allows(scope, fromAccountId, toAccountId)
+        && (RozManualSettleStatus.ShouldUseManualSettle(isManual, isSettled, statusId) || statusId == 1103)
             ? RozManualSettleStatus.FontColor
-            : current;
+            : statusId == 1103 ? settledFont ?? current : current;
 }
 
 public sealed class ProjectCostService(ApplicationDbContext db, ICurrentUserService current, IReportService reports) : IProjectCostService

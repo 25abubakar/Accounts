@@ -51,7 +51,9 @@ internal static class RozApprovalSettlement
         var settledId = await RoznamchaStatusCatalog.Query(db, process)
             .Where(s => s.Code == "SETTLED").Select(s => (int?)s.Id).FirstOrDefaultAsync(ct);
         if (!settledId.HasValue) return false;
-        var manualSettleId = await RozManualSettleStatus.FindIdAsync(db, process, ct);
+        var manualSettleId = await RozManualSettleStatus.ResolveWriteStatusIdAsync(
+            db, entry.TenantId, process, settledId.Value, ct,
+            entry.FromAccountId, entry.ToAccountId, bank.ChartAccountId);
         Apply(db, entry, bank, settledId.Value, userId, billing, null, automatic: true, manualSettleId);
         return true;
     }

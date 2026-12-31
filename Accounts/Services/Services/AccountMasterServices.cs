@@ -425,6 +425,7 @@ public sealed class AccountService(
             .ToDictionary(x => (x.ProcessName.ToUpperInvariant(), x.StatusId));
         var paymentManualSettleId = await RozManualSettleStatus.FindIdAsync(db, "Payment", ct);
         var receiptManualSettleId = await RozManualSettleStatus.FindIdAsync(db, "Receipt", ct);
+        var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(db, account.TenantId, ct);
 
         return spRows
             .Where(x => !x.IsLedger)
@@ -439,12 +440,16 @@ public sealed class AccountService(
                         : typeNameMap.GetValueOrDefault(row.RoznamchaTypeId.Value)?.ToUpperInvariant();
                 }
 
-                var manualSettle = RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
-                    || RozManualSettleStatus.IsManualSettleName(row.StatusName);
+                var allowed = RozManualSettleStatus.Allows(manualSettleScope, row.FromAccountId, row.ToAccountId);
+                var manualSettle = allowed && (RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, row.EnterStatusId)
+                    || RozManualSettleStatus.IsManualSettleName(row.StatusName));
+                var displaySettled = !manualSettle && (RozManualSettleStatus.IsManualSettleName(row.StatusName) || row.EnterStatusId == 1103);
                 var manualStatusId = processName == "PAYMENT" ? paymentManualSettleId
                     : processName == "RECEIPT" ? receiptManualSettleId
                     : paymentManualSettleId ?? receiptManualSettleId;
-                var styleStatusId = manualSettle && manualStatusId.HasValue ? manualStatusId : row.EnterStatusId;
+                var styleStatusId = manualSettle && manualStatusId.HasValue
+                    ? manualStatusId
+                    : displaySettled ? RozManualSettleStatus.SettledStatusId : row.EnterStatusId;
                 var style = styleStatusId.HasValue && processName != null
                     ? statusStyles.GetValueOrDefault((processName, styleStatusId.Value))
                     : null;
@@ -477,7 +482,7 @@ public sealed class AccountService(
                     IsHidden = row.IsHidden,
                     Attachment = row.Attachment,
                     Remarks = row.Remarks,
-                    StatusName = manualSettle ? RozManualSettleStatus.Name : row.StatusName,
+                    StatusName = manualSettle ? RozManualSettleStatus.Name : displaySettled ? "Settled" : row.StatusName,
                     StatusColorCode = manualSettle ? style?.ColorCode ?? RozManualSettleStatus.ColorCode : style?.ColorCode,
                     StatusFontColor = manualSettle ? style?.FontColor ?? RozManualSettleStatus.FontColor : style?.FontColor,
                     IsManual = row.IsManual,

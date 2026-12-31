@@ -111,7 +111,8 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                 .FirstOrDefaultAsync(ct) ?? 2;
 
             const int settledStatusId = 20;
-            var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(_db, "Receipt", ct) ?? 1066;
+            var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(_db, tenantId, ct);
+            var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(_db, "Receipt", ct);
 
             IQueryable<RoznamchaEntry> entryQuery = _db.RoznamchaEntries.Where(x =>
                 x.TenantId == tenantId
@@ -153,7 +154,11 @@ public sealed class BillingRozExcelService : IBillingRozExcelService
                     bank, entry, userId, now, settledStatusId);
 
                 entry.BankLtRef = statementRef;
-                entry.EnterStatusId = entry.IsManual ? manualSettleStatusId : settledStatusId;
+                entry.EnterStatusId = entry.IsManual
+                    && manualSettleStatusId.HasValue
+                    && RozManualSettleStatus.Allows(manualSettleScope, entry.FromAccountId, entry.ToAccountId, bank.ChartAccountId)
+                    ? manualSettleStatusId.Value
+                    : settledStatusId;
                 entry.IsSettled = true;
                 entry.IsClosed = false;
                 if (bank.ChartAccountId.HasValue)

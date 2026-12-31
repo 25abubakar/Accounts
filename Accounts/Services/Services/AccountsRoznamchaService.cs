@@ -121,7 +121,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                 && entry.TransDate <= dateTo
                 && !entry.IsDeleted
                 && entry.IsSettled)
-            .Select(entry => new { entry.Id, entry.EnterStatusId, entry.IsManual })
+            .Select(entry => new { entry.Id, entry.EnterStatusId, entry.IsManual, entry.FromAccountId, entry.ToAccountId })
             .ToListAsync(ct);
         var settledEntryIds = settledRows.Select(entry => entry.Id).ToHashSet();
         var settledStatusById = settledRows.ToDictionary(entry => entry.Id, entry => entry);
@@ -129,6 +129,7 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
         if (manualSettle is not null)
             receiptSettleStatusIds.Add(manualSettle.Id);
         var receiptList = typeCode.Equals("RECEIPT", StringComparison.OrdinalIgnoreCase);
+        var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(db, tenantId, ct);
 
         var suspectIds = rows
             .Where(row => !row.IsDeleted
@@ -200,11 +201,16 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                 settledStatusById.TryGetValue(row.Id, out var storedSettle);
                 var storedStatusId = storedSettle?.EnterStatusId;
                 var manualSettledRow = manualSettle is not null
+                    && RozManualSettleStatus.Allows(manualSettleScope, storedSettle?.FromAccountId, storedSettle?.ToAccountId)
                     && (storedStatusId == manualSettle.Id
                         || (storedSettle?.IsManual == true && storedStatusId is 20 or 1066 or 1082 or null));
                 if (manualSettledRow && manualSettle is not null)
                 {
                     ApplyDisplayStatus(row, manualSettle);
+                }
+                else if (settled is not null && storedStatusId == manualSettle?.Id)
+                {
+                    ApplyDisplayStatus(row, settled);
                 }
                 else if (receiptList
                     && storedStatusId is int receiptStatusId
@@ -664,7 +670,9 @@ public sealed class AccountsRoznamchaService(ApplicationDbContext db) : IAccount
                         if (bankStmt.Credit.GetValueOrDefault() <= 0 || bankStmt.Debit.GetValueOrDefault() > 0)
                             throw new InvalidOperationException(
                                 $"{entry.Ref ?? $"Entry #{entry.Id}"} is a receipt and can settle only with a bank credit line.");
-                        var manualSettleStatusId = await RozManualSettleStatus.FindIdAsync(db, "Receipt", cancellationToken) ?? 1066;
+                        var manualSettleStatusId = await RozManualSettleStatus.ResolveWriteStatusIdAsync(
+                            db, tenantId, "Receipt", RozManualSettleStatus.SettledStatusId, cancellationToken,
+                            entry.FromAccountId, entry.ToAccountId);
                         bankStmt.IsManual = true;
                         BankStatementRozSettlement.ApplySettledReceiptLink(
                             bankStmt, entry, userId, DateTime.UtcNow, manualSettleStatusId);
