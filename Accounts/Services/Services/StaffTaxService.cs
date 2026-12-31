@@ -29,35 +29,30 @@ public sealed class StaffTaxService(
         if (employees.Count == 0)
             return Array.Empty<StaffTaxCandidateDto>();
 
-        var personIds = employees.Select(x => x.PersonId).Distinct().ToArray();
-        var profiles = await db.PersonHrProfiles.AsNoTracking()
-            .Where(x => personIds.Contains(x.PersonId))
-            .ToDictionaryAsync(x => x.PersonId, cancellationToken);
-        var scales = await db.SalaryScales.AsNoTracking().Where(x => x.IsActive).ToListAsync(cancellationToken);
-        var scaleByName = scales
-            .Where(x => !string.IsNullOrWhiteSpace(x.ScaleName))
-            .GroupBy(x => x.ScaleName.Trim(), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(x => x.Key, x => x.First(), StringComparer.OrdinalIgnoreCase);
+        var employeeNumbers = employees.Select(x => x.EmployeeId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToArray();
+        var latestPayroll = await db.StaffPayRolls.AsNoTracking()
+            .Where(x => x.LTNO != null && employeeNumbers.Contains(x.LTNO) && x.TaxAbleIncome != null)
+            .ToListAsync(cancellationToken);
+        var taxableByStaff = latestPayroll
+            .GroupBy(x => x.LTNO!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.OrderByDescending(x => x.Year).ThenByDescending(x => x.SalMonth).First().TaxAbleIncome ?? 0,
+                StringComparer.OrdinalIgnoreCase);
 
         return employees
             .GroupBy(x => x.PersonId)
             .Select(g => g.First())
-            .Select(employee =>
-            {
-                profiles.TryGetValue(employee.PersonId, out var profile);
-                SalaryScale? scale = null;
-                if (!string.IsNullOrWhiteSpace(profile?.Scale))
-                    scaleByName.TryGetValue(profile.Scale.Trim(), out scale);
-                return new StaffTaxCandidateDto(
-                    employee.PersonId,
-                    employee.StaffId,
-                    employee.EmployeeId,
-                    employee.FullName,
-                    employee.Department,
-                    employee.Designation,
-                    ResolveMonthlyPay(profile, scale));
-            })
-            // Tax Parameter Min Amount only: who appears on Staff Tax / Staff ID dropdown.
+            .Where(employee => taxableByStaff.ContainsKey(employee.EmployeeId))
+            .Select(employee => new StaffTaxCandidateDto(
+                employee.PersonId,
+                employee.StaffId,
+                employee.EmployeeId,
+                employee.FullName,
+                employee.Department,
+                employee.Designation,
+                PayrollTaxCalculator.Money(taxableByStaff[employee.EmployeeId])))
+            // Old tax list showed staff whose latest payroll taxable income met Min Amount.
             .Where(x => x.MonthlyPay >= minMonthly)
             .ToList();
     }

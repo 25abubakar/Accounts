@@ -157,7 +157,7 @@ public sealed class PayrollCalculationService(
             await entry.ReloadAsync(cancellationToken);
     }
 
-    public static void Recalculate(PayrollLine line)
+    public static void Recalculate(PayrollLine line, decimal minTaxAmount = 0)
     {
         line.UseSourceSnapshot = false;
         line.ScaleBasicSalary = Money(line.ScaleBasicSalary);
@@ -172,10 +172,10 @@ public sealed class PayrollCalculationService(
         line.NightAllowanceAmount = Money(Math.Max(0, line.NightAllowanceAmount));
         line.TelephoneAllowanceAmount = Money(Math.Max(0, line.TelephoneAllowanceAmount));
         line.TransportAllowanceAmount = Money(Math.Max(0, line.TransportAllowanceAmount));
-        var splitTotal = line.GeneralAllowanceAmount + line.ApptAllowanceAmount + line.ShiftAllowanceAmount
+        var splitTotal = line.ApptAllowanceAmount + line.ShiftAllowanceAmount
             + line.MedicalAllowanceAmount + line.NightAllowanceAmount
             + line.TelephoneAllowanceAmount + line.TransportAllowanceAmount;
-        line.AllowanceAmount = Money(splitTotal > 0 ? splitTotal : Math.Max(0, line.AllowanceAmount));
+        line.AllowanceAmount = Money(splitTotal);
         line.SalaryAdjustment = Money(Math.Max(0, line.SalaryAdjustment));
         line.EmployerBenefitAmount = Money(line.EmployerBenefitAmount);
         line.StaffBenefitDeduction = Money(line.StaffBenefitDeduction);
@@ -200,12 +200,31 @@ public sealed class PayrollCalculationService(
         var postedAttendanceDeduction = line.AttendanceDeduction;
         var approvedAdjustment = line.IsAttendanceAdjustmentApproved ? line.AttendanceAdjustment : 0;
         var deductionRelief = Math.Min(postedAttendanceDeduction, Math.Max(0, approvedAdjustment));
-        var effectiveAttendanceDeduction = postedAttendanceDeduction - deductionRelief;
-        var additionalAdjustmentDeduction = Math.Max(0, -approvedAdjustment);
-        line.TaxableIncome = Money(line.BasicSalary + line.AllowanceAmount + line.SalaryAdjustment + line.AssessmentAmount + line.BonusAmount + line.OvertimeAmount);
-        line.GrossPay = line.TaxableIncome;
-        line.TotalDeduction = Money(effectiveAttendanceDeduction + line.StaffBenefitDeduction + line.TaxAmount + line.EmployeeEobiAmount + line.OtherDeduction + additionalAdjustmentDeduction);
-        line.NetPay = Money(Math.Max(0, line.GrossPay - line.TotalDeduction + (line.PeriodAdjustmentAmount ?? 0m)));
+        var effectiveAttendanceDeduction = postedAttendanceDeduction - deductionRelief + Math.Max(0, -approvedAdjustment);
+        var isHourly = (line.ContractType ?? string.Empty).Contains("HOUR", StringComparison.OrdinalIgnoreCase);
+        var gross = Math.Round(
+            line.BasicSalary + line.AllowanceAmount + line.AssessmentAmount,
+            0,
+            MidpointRounding.AwayFromZero);
+        line.GrossPay = isHourly ? 0 : gross;
+        var taxable = gross + (line.PeriodAdjustmentAmount ?? 0m);
+        line.TaxableIncome = isHourly || taxable < minTaxAmount
+            ? 0
+            : Money(taxable);
+        line.TotalDeduction = Money(effectiveAttendanceDeduction + line.TaxAmount + line.EmployeeEobiAmount);
+        var net = isHourly
+            ? Money(line.BasicSalary + line.MonthlyAdjustmentAmount - line.EmployeeEobiAmount)
+            : Math.Round(
+                gross
+                - effectiveAttendanceDeduction
+                + (line.PeriodAdjustmentAmount ?? 0m)
+                + line.MonthlyAdjustmentAmount
+                + line.BonusAmount
+                - line.TaxAmount
+                - line.EmployeeEobiAmount,
+                0,
+                MidpointRounding.AwayFromZero);
+        line.NetPay = net > 0 ? net : 0;
     }
 
     private async Task<IReadOnlyList<PayrollLine>> BuildLinesAsync(
@@ -304,7 +323,7 @@ public sealed class PayrollCalculationService(
             .ToListAsync(cancellationToken);
         var organizationNodes = await db.OrganizationTree.AsNoTracking().ToDictionaryAsync(x => x.Id, cancellationToken);
         var bonusLines = await db.PayrollBonusLines.AsNoTracking().Include(x => x.BonusRun)
-            .Where(x => x.IsApproved && !x.IsInactive && !x.IsPaid
+            .Where(x => x.IsApproved && !x.IsInactive
                 && x.BonusRun != null && x.BonusRun.Status == "Approved")
             .ToListAsync(cancellationToken);
         var assessmentRows = await db.StaffAssessments.AsNoTracking()
@@ -317,37 +336,20 @@ public sealed class PayrollCalculationService(
             .ToDictionary(group => group.Key, group => group
                 .OrderByDescending(x => x.SubmittedDateUtc ?? x.ModifiedDateUtc ?? x.CreatedDateUtc)
                 .First().Amount ?? 0m);
-        var eobiSetting = await db.EobiSettings.AsNoTracking()
-            .Where(x => x.IsActive && x.EffectiveFrom <= periodEnd && (x.EffectiveTo == null || x.EffectiveTo >= periodStart))
-            .OrderByDescending(x => x.EffectiveFrom)
-            .FirstOrDefaultAsync(cancellationToken);
-        var eobiBenefitRules = await db.PayrollBenefitRules.AsNoTracking()
-            .Include(x => x.Parameters)
-            .Where(x => x.BenefitsType == "EOBI"
-                && x.IsIneligible != true
-                && (x.ValidFrom == null || x.ValidFrom <= periodEnd)
-                && (x.ValidTo == null || x.ValidTo >= periodStart)
-                && (x.Wef == null || x.Wef <= periodEnd))
-            .OrderByDescending(x => x.Wef ?? x.ValidFrom)
-            .ThenByDescending(x => x.Id)
-            .ToListAsync(cancellationToken);
-        // Eligible staff only (IsEligible=1). Do not charge closed/off rows that still overlap by date.
-        var eobiPeople = await db.EobiEligibilities.AsNoTracking()
-            .Where(x => personIds.Contains(x.PersonId)
-                && x.IsEligible
-                && x.EffectiveFrom <= periodEnd
-                && (x.EffectiveTo == null || x.EffectiveTo >= periodStart))
-            .Select(x => x.PersonId)
-            .ToHashSetAsync(cancellationToken);
-        var payrollTaxYear = ResolveTaxYear(year, month);
-        var taxSlabs = await db.PayrollTaxSlabs.AsNoTracking()
-            .Where(x => x.IsActive && x.TaxYear == payrollTaxYear)
-            .OrderBy(x => x.FromAmount)
-            .ToListAsync(cancellationToken);
+        var monthlyEobi = (await db.StaffMonthlyEobis.AsNoTracking()
+            .Where(x => personIds.Contains(x.PersonId) && x.Year == year && x.Month == month)
+            .ToListAsync(cancellationToken))
+            .GroupBy(x => x.PersonId)
+            .ToDictionary(x => x.Key, x => x.OrderByDescending(row => row.Id).First());
         var staffTaxes = (await db.PayrollStaffTaxes.AsNoTracking()
             .Where(x => x.IsActive && x.DateFrom <= periodEnd && x.DateTo >= periodStart)
             .OrderByDescending(x => x.DateFrom).ThenByDescending(x => x.Id)
             .ToListAsync(cancellationToken)).GroupBy(x => x.PersonId).ToDictionary(x => x.Key, x => x.First());
+        var minTaxAmount = await db.PayrollTaxParameters.AsNoTracking()
+            .Where(x => x.IsActive)
+            .OrderByDescending(x => x.Id)
+            .Select(x => x.MinTaxAmt)
+            .FirstOrDefaultAsync(cancellationToken);
         var attendanceByPerson = attendance.Rows.ToDictionary(x => x.PersonId);
         var now = DateTime.UtcNow;
         var result = new List<PayrollLine>(employees.Count);
@@ -492,7 +494,7 @@ public sealed class PayrollCalculationService(
             }
 
             // Bonus → payroll: approved run lines, due installment only (PaidInstallmentCount).
-            var bonusAmount = bonusLines.Where(x => x.PersonId == employee.PersonId && IsBonusInstallmentDue(x, year, month))
+            var bonusAmount = bonusLines.Where(x => x.PersonId == employee.PersonId && IsBonusInstallmentPaid(x, year, month))
                 .Sum(x => x.InstallmentAmount > 0 ? x.InstallmentAmount : x.TotalBonus);
             assessmentByPerson.TryGetValue(employee.PersonId, out var assessmentAmount);
             attendanceByPerson.TryGetValue(employee.PersonId, out var attendanceRow);
@@ -507,14 +509,13 @@ public sealed class PayrollCalculationService(
             var taxableMonthly = basicSalary + allowanceAmount + salaryAdjustment + assessmentAmount + bonusAmount + overtime;
             var tax = staffTaxes.TryGetValue(employee.PersonId, out var staffTax)
                 ? Money(Math.Max(0, staffTax.MonthlyNetTax))
-                : CalculateMonthlyTax(taxableMonthly, taxSlabs);
+                : 0m;
             decimal employeeEobi = 0;
             decimal employerEobi = 0;
-            if (eobiPeople.Contains(employee.PersonId))
+            if (monthlyEobi.TryGetValue(employee.PersonId, out var eobiRow))
             {
-                var eobiShares = ResolveEobiShares(eobiBenefitRules, eobiSetting, effectiveScaleName, basicSalary);
-                employeeEobi = eobiShares.Employee;
-                employerEobi = eobiShares.Employer;
+                employeeEobi = Money(Math.Max(0, eobiRow.StaffShare));
+                employerEobi = Money(Math.Max(0, eobiRow.CompanyShare));
             }
 
             var remarks = new List<string>();
@@ -580,7 +581,7 @@ public sealed class PayrollCalculationService(
                 Remarks = remarks.Count == 0 ? null : string.Join(" ", remarks),
                 CreatedOnUtc = now
             };
-            Recalculate(line);
+            Recalculate(line, minTaxAmount);
             result.Add(line);
         }
 
@@ -777,15 +778,13 @@ public sealed class PayrollCalculationService(
         return false;
     }
 
-    private static bool IsBonusInstallmentDue(PayrollBonusLine line, int year, int month)
+    private static bool IsBonusInstallmentPaid(PayrollBonusLine line, int year, int month)
     {
         var installments = Math.Max(1, line.Installment);
         var elapsed = (year - line.Year) * 12 + month - line.Month;
-        // Next unpaid installment only (PaidInstallmentCount advances on payroll Pay).
-        // elapsed >= paid allows catch-up if an intervening payroll month was skipped.
         return elapsed >= 0
             && elapsed < installments
-            && elapsed >= Math.Max(0, line.PaidInstallmentCount);
+            && elapsed < Math.Max(0, line.PaidInstallmentCount);
     }
 
     private static decimal ResolveShare(decimal value, string? amountType, decimal basis)

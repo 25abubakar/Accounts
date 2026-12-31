@@ -324,14 +324,20 @@ public sealed class AccountsRoznamchaController : ControllerBase
                 Remarks = entry.Remarks, IsHidden = !entry.IsShow, IsDeleted = entry.IsDeleted,
                 IsManual = entry.IsManual, IsSettled = entry.IsSettled
             }).ToListAsync(ct);
+        var manualSettleScope = await RozManualSettleStatus.LoadScopeAsync(_db, _tenant.RequiredTenantId, ct);
         foreach (var row in rows)
         {
-            if (RozManualSettleStatus.IsManualSettleName(row.Status)
+            var unaccounted = RozManualSettleStatus.IsUnaccountedAccountName(row.FromAccount)
+                || RozManualSettleStatus.IsUnaccountedAccountName(row.ToAccount);
+            var allowed = manualSettleScope.Enabled && unaccounted;
+            if (allowed && (RozManualSettleStatus.IsManualSettleName(row.Status)
                 || RozManualSettleStatus.ShouldUseManualSettle(row.IsManual, row.IsSettled, null) &&
                    (string.Equals(row.Status, "Settled", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(row.Status, "Manual", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(row.Status, "Settled (IMS)", StringComparison.OrdinalIgnoreCase)))
+                    || string.Equals(row.Status, "Settled (IMS)", StringComparison.OrdinalIgnoreCase))))
                 row.Status = RozManualSettleStatus.Name;
+            else if (RozManualSettleStatus.IsManualSettleName(row.Status))
+                row.Status = "Settled";
         }
         return Ok(rows);
     }

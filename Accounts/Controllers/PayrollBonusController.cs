@@ -359,15 +359,13 @@ public sealed class PayrollBonusController(
             RefreshTotals(run);
             await db.SaveChangesAsync(ct);
 
-            // First Pay after Process = approve + pay installment #1 (Inst_Amt → Draft Payroll).
-            // Sync while PaidInstallmentCount is still 0, then advance so IS PAID / PAID INST update.
-            await SyncCurrentDraftPayrollAsync(run.Year, run.Month, ct);
-
+            // Old bonus Pay marked the installment paid first; payroll then picked the paid row.
             var toPay = run.Lines.Where(x => x.IsApproved && !x.IsInactive && !x.IsPaid).ToList();
             AdvancePaidInstallmentOnce(toPay, DateTime.UtcNow);
             run.UpdatedOnUtc = DateTime.UtcNow;
             RefreshTotals(run);
             await db.SaveChangesAsync(ct);
+            await SyncCurrentDraftPayrollAsync(run.Year, run.Month, ct);
 
             return await RunResponse(run.BenefitRuleId, run.Year, run.Month, ct);
         }
@@ -397,11 +395,11 @@ public sealed class PayrollBonusController(
             var dueStart = new DateOnly(sample.Year, sample.Month, 1).AddMonths(paidCount);
             var installmentNo = paidCount + 1;
 
-            // Sync while this installment is still due, then mark it paid on the bonus chart.
-            await SyncCurrentDraftPayrollAsync(dueStart.Year, dueStart.Month, ct);
+            // Mark the installment paid first, then push that paid amount into Draft payroll.
             AdvancePaidInstallmentOnce(unpaid, DateTime.UtcNow);
             run.UpdatedOnUtc = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
+            await SyncCurrentDraftPayrollAsync(dueStart.Year, dueStart.Month, ct);
 
             var draftExists = await db.PayrollRuns.AsNoTracking().AnyAsync(x =>
                 x.Year == dueStart.Year && x.Month == dueStart.Month &&
@@ -477,23 +475,27 @@ public sealed class PayrollBonusController(
             var approvedBonusLines = await db.PayrollBonusLines.AsNoTracking()
                 .Include(line => line.BonusRun)
                 .Where(line => personIds.Contains(line.PersonId) && line.IsApproved &&
-                    !line.IsInactive && !line.IsPaid && line.BonusRun != null &&
+                    !line.IsInactive && line.BonusRun != null &&
                     line.BonusRun.Status == "Approved")
                 .ToListAsync(ct);
-            var taxYear = month >= 7 ? $"{year}-{year + 1}" : $"{year - 1}-{year}";
-            var taxSlabs = await db.PayrollTaxSlabs.AsNoTracking()
-                .Where(slab => slab.IsActive && slab.TaxYear == taxYear)
-                .OrderBy(slab => slab.FromAmount)
-                .ToListAsync(ct);
+            var periodStart = new DateOnly(year, month, 1);
+            var periodEnd = periodStart.AddMonths(1).AddDays(-1);
+            var staffTaxes = (await db.PayrollStaffTaxes.AsNoTracking()
+                .Where(x => x.IsActive && x.DateFrom <= periodEnd && x.DateTo >= periodStart)
+                .OrderByDescending(x => x.DateFrom).ThenByDescending(x => x.Id)
+                .ToListAsync(ct))
+                .GroupBy(x => x.PersonId)
+                .ToDictionary(x => x.Key, x => x.First());
             var now = DateTime.UtcNow;
 
             foreach (var payrollLine in payrollLines)
             {
                 payrollLine.BonusAmount = Money(approvedBonusLines
-                    .Where(line => line.PersonId == payrollLine.PersonId && BonusInstallmentIsDue(line, year, month))
+                    .Where(line => line.PersonId == payrollLine.PersonId && BonusInstallmentIsPaid(line, year, month))
                     .Sum(line => line.InstallmentAmount > 0 ? line.InstallmentAmount : line.TotalBonus));
-                PayrollCalculationService.Recalculate(payrollLine);
-                payrollLine.TaxAmount = PayrollTaxCalculator.CalculateMonthlyTax(payrollLine.TaxableIncome, taxSlabs);
+                payrollLine.TaxAmount = staffTaxes.TryGetValue(payrollLine.PersonId, out var staffTax)
+                    ? Money(Math.Max(0, staffTax.MonthlyNetTax))
+                    : 0;
                 PayrollCalculationService.Recalculate(payrollLine);
                 payrollLine.UpdatedOnUtc = now;
                 if (payrollLine.PayrollRun != null) payrollLine.PayrollRun.UpdatedOnUtc = now;
@@ -508,12 +510,12 @@ public sealed class PayrollBonusController(
         /// Next unpaid installment is due when payroll month is on/after that slot
         /// (catch-up if a month was skipped). Still one installment amount per payroll pay.
         /// </summary>
-        private static bool BonusInstallmentIsDue(PayrollBonusLine line, int year, int month)
+        private static bool BonusInstallmentIsPaid(PayrollBonusLine line, int year, int month)
         {
             var installments = Math.Max(1, line.Installment);
             var elapsed = (year - line.Year) * 12 + month - line.Month;
             var paid = Math.Max(0, line.PaidInstallmentCount);
-            return elapsed >= 0 && elapsed < installments && elapsed >= paid;
+            return elapsed >= 0 && elapsed < installments && elapsed < paid;
         }
 
     private async Task<IActionResult> RunResponse(int benefitRuleId, int year, int month, CancellationToken ct)

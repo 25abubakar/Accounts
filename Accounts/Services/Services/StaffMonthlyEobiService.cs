@@ -76,16 +76,7 @@ public sealed class StaffMonthlyEobiService(
         var currentMonthStart = new DateOnly(today.Year, today.Month, 1);
         var isHistoricalPeriod = periodEnd < currentMonthStart;
 
-        var eobiSetting = await db.EobiSettings.AsNoTracking()
-            .Where(x => x.IsActive
-                && x.EffectiveFrom <= periodEnd
-                && (x.EffectiveTo == null || x.EffectiveTo >= periodStart))
-            .OrderByDescending(x => x.EffectiveFrom)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        // The legacy Benefits workspace stores EOBI as fixed company/staff shares.
-        // Prefer that effective-dated configuration; retain EobiSettings as the
-        // percentage-based fallback for tenants which use the newer setup screen.
+        // Old EOBI create used fixed company/staff shares from the EOBI benefit parameter.
         var eobiBenefit = await db.PayrollBenefitRules.AsNoTracking()
             .Include(x => x.Parameters)
             .Where(x => x.BenefitsType == "EOBI"
@@ -101,9 +92,8 @@ public sealed class StaffMonthlyEobiService(
             .FirstOrDefault();
         var fixedCompanyShare = Money(eobiParameter?.CompanyShare ?? eobiBenefit?.CompanyShare ?? 0);
         var fixedStaffShare = Money(eobiParameter?.StaffShare ?? eobiBenefit?.StaffShare ?? 0);
-        var hasFixedBenefitShares = fixedCompanyShare > 0 || fixedStaffShare > 0;
-        if (!hasFixedBenefitShares && eobiSetting == null)
-            throw new InvalidOperationException("No EOBI contribution configuration covers this month. Configure an EOBI Benefit Rule/Parameter or EOBI Settings first.");
+        if (eobiBenefit == null)
+            throw new InvalidOperationException("No EOBI benefit rule covers this month. Configure the EOBI Benefit Rule and Parameter first.");
 
         var eligibilities = await db.EobiEligibilities.AsNoTracking()
             .Where(x => x.IsEligible
@@ -184,15 +174,6 @@ public sealed class StaffMonthlyEobiService(
 
             var staffShare = fixedStaffShare;
             var companyShare = fixedCompanyShare;
-            if (!hasFixedBenefitShares && eobiSetting != null)
-            {
-                var wageBase = basicSalary <= 0 ? 0 : Math.Max(basicSalary, eobiSetting.MinimumWage);
-                var contributionBase = eobiSetting.MaximumContributionBase > 0
-                    ? Math.Min(wageBase, eobiSetting.MaximumContributionBase)
-                    : wageBase;
-                staffShare = Money(contributionBase * eobiSetting.EmployeeRatePercentage / 100m);
-                companyShare = Money(contributionBase * eobiSetting.EmployerRatePercentage / 100m);
-            }
             var total = Money(staffShare + companyShare);
 
             eligibilityByPerson.TryGetValue(employee.PersonId, out var eligibility);

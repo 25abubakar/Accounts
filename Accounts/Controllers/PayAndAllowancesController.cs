@@ -435,12 +435,14 @@ public sealed class PayAndAllowancesController(
             return BadRequest(new { message = "Enter a valid payroll month and year." });
         var run = await db.PayrollRuns.AsNoTracking().Include(x => x.Lines)
             .SingleOrDefaultAsync(x => x.Year == year && x.Month == month, ct);
-        // Saved lines are authoritative. Live preview only when there is no run,
-        // or a Draft run still has no lines (userculate pending).
+        // Saved register rows stay visible after import even when the month was never created.
         if (run != null && run.Lines.Count > 0)
             return Ok(await PayrollResponseAsync(run, await WorkspaceLinesAsync(run, ct), ct));
         if (run != null && !run.Status.Equals("Draft", StringComparison.OrdinalIgnoreCase))
             return Ok(await PayrollResponseAsync(run, Array.Empty<PayrollLine>(), ct));
+        var imported = await payrollStaffPayRoll.MapWorkspaceLinesAsync(year, month, run, ct);
+        if (imported.Count > 0)
+            return Ok(await PayrollResponseAsync(run, imported, ct));
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (string.IsNullOrWhiteSpace(userId)) return Forbid();
         var preview = await payroll.PreviewAsync(userId, year, month, ct);
@@ -665,9 +667,10 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> ListPayrollPeriodAdjustments([FromQuery] Guid? personId, CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/payroll", "VIEW", ct); if (denied != null) return denied;
-        var query = db.PayrollPeriodAdjustments.AsNoTracking().Where(x => x.IsActive);
+        var query = db.PayrollPeriodAdjustments.AsNoTracking().AsQueryable();
         if (personId.HasValue) query = query.Where(x => x.PersonId == personId.Value);
-        var rows = await query.OrderByDescending(x => x.StartDate).Take(500).ToListAsync(ct);
+        else query = query.Where(x => x.IsActive);
+        var rows = await query.OrderByDescending(x => x.StartDate).ThenByDescending(x => x.Id).Take(500).ToListAsync(ct);
         return Ok(rows);
     }
 
@@ -696,6 +699,16 @@ public sealed class PayAndAllowancesController(
             CreatedByName = actorName,
             CreatedOnUtc = DateTime.UtcNow
         };
+        var previous = await db.PayrollPeriodAdjustments
+            .Where(x => x.PersonId == dto.PersonId && x.IsActive)
+            .ToListAsync(ct);
+        foreach (var item in previous)
+        {
+            item.IsActive = false;
+            item.UpdatedOnUtc = DateTime.UtcNow;
+            item.UpdatedByUserId = actorUserId;
+            item.UpdatedByName = actorName;
+        }
         db.PayrollPeriodAdjustments.Add(row);
         await db.SaveChangesAsync(ct);
         await SyncPeriodAdjustmentsToDraftLinesAsync(dto.PersonId, ct);
@@ -923,11 +936,6 @@ public sealed class PayAndAllowancesController(
         }
 
         var now = DateTime.UtcNow;
-        var paidPeople = workspaceBeforePay.Select(x => x.PersonId).Where(x => x != Guid.Empty).ToArray();
-        var approvedBonuses = await db.PayrollBonusLines.Include(x => x.BonusRun)
-            .Where(x => paidPeople.Contains(x.PersonId) && x.IsApproved && !x.IsInactive && !x.IsPaid
-                && x.BonusRun != null && x.BonusRun.Status == "Approved")
-            .ToListAsync(ct);
 
         PayrollRoznamchaPostResult rozResult;
         try
@@ -950,26 +958,6 @@ public sealed class PayAndAllowancesController(
             line.IsPaid = true;
             line.PaidOnUtc = now;
             line.UpdatedOnUtc = now;
-        }
-
-        foreach (var bonus in approvedBonuses)
-        {
-            var installments = Math.Max(1, bonus.Installment);
-            var elapsed = (run.Year - bonus.Year) * 12 + run.Month - bonus.Month;
-            var paid = Math.Max(0, bonus.PaidInstallmentCount);
-            if (elapsed < 0 || elapsed >= installments || elapsed < paid)
-                continue;
-
-            bonus.PaidInstallmentCount = Math.Min(installments, paid + 1);
-            bonus.CurrentInstallmentNo = bonus.PaidInstallmentCount >= installments
-                ? installments
-                : bonus.PaidInstallmentCount + 1;
-            bonus.UpdatedOnUtc = now;
-            if (bonus.PaidInstallmentCount >= installments)
-            {
-                bonus.IsPaid = true;
-                bonus.PaidOnUtc = now;
-            }
         }
 
         await AddRunAuditAsync(run, "PayrollPaid", "Approved", "Finalized", "Approved payroll dispatched to Roznamcha.", ct);
@@ -1770,20 +1758,78 @@ public sealed class PayAndAllowancesController(
     public async Task<IActionResult> ReloadEligibility(CancellationToken ct)
     {
         var denied = await Guard("/pay-allowances/eobi-eligibility", "ADD", ct); if (denied != null) return denied;
-        var staff = await db.StaffDirectoryRows.AsNoTracking()
+        var eobiRule = await db.PayrollBenefitRules.AsNoTracking()
+            .Include(x => x.Parameters)
+            .Where(x => x.BenefitsType == "EOBI" && x.IsIneligible != true)
+            .OrderByDescending(x => x.Wef ?? x.ValidFrom)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+        var eobiParameter = eobiRule?.Parameters.OrderByDescending(x => x.Id).FirstOrDefault();
+        var minService = eobiParameter?.MinimumService ?? eobiRule?.MinimumService ?? 0;
+        var serviceStatus = eobiRule?.ServiceStatus?.Trim();
+        var ruleOrgId = eobiRule?.OrganizationId;
+
+        var directory = await db.StaffDirectoryRows.AsNoTracking()
             .Where(x => x.IsPersonActive)
-            .GroupBy(x => x.PersonId)
-            .Select(x => new { PersonId = x.Key })
             .ToListAsync(ct);
-        var personIds = staff.Select(x => x.PersonId).ToArray();
+        var personIds = directory.Select(x => x.PersonId).Distinct().ToArray();
+        var joiningDates = await db.PersonHrProfiles.AsNoTracking()
+            .Where(x => personIds.Contains(x.PersonId))
+            .ToDictionaryAsync(x => x.PersonId, x => x.JoiningDate, ct);
+        var employment = await db.Persons.AsNoTracking()
+            .Where(x => personIds.Contains(x.PersonId))
+            .ToDictionaryAsync(x => x.PersonId, x => x.EmploymentStatus, ct);
+        var orgScope = new HashSet<int>();
+        if (ruleOrgId is int entitledOrgId)
+        {
+            var nodes = await db.OrganizationTree.AsNoTracking()
+                .Select(x => new { x.Id, x.ParentId })
+                .ToListAsync(ct);
+            orgScope.Add(entitledOrgId);
+            var grew = true;
+            while (grew)
+            {
+                grew = false;
+                foreach (var node in nodes)
+                {
+                    if (node.ParentId is int parentId && orgScope.Contains(parentId) && orgScope.Add(node.Id))
+                        grew = true;
+                }
+            }
+        }
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var staff = directory
+            .GroupBy(x => x.PersonId)
+            .Select(g => g.First())
+            .Where(employee =>
+            {
+                joiningDates.TryGetValue(employee.PersonId, out var joiningDate);
+                if (minService > 0)
+                {
+                    if (joiningDate is not DateTime joined) return false;
+                    var months = ((today.Year - joined.Year) * 12) + today.Month - joined.Month;
+                    if (today.Day < joined.Day) months--;
+                    if (months < minService) return false;
+                }
+                if (!string.IsNullOrWhiteSpace(serviceStatus)
+                    && !serviceStatus.Equals("All", StringComparison.OrdinalIgnoreCase)
+                    && !serviceStatus.Equals("Active", StringComparison.OrdinalIgnoreCase))
+                {
+                    employment.TryGetValue(employee.PersonId, out var status);
+                    if (!string.Equals(status, serviceStatus, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+                if (ruleOrgId is int && (employee.OrganizationId is not int employeeOrgId || !orgScope.Contains(employeeOrgId)))
+                    return false;
+                return true;
+            })
+            .Select(x => new { x.PersonId })
+            .ToList();
+        personIds = staff.Select(x => x.PersonId).ToArray();
         var existing = await db.EobiEligibilities
             .Where(x => personIds.Contains(x.PersonId))
             .Select(x => x.PersonId)
             .ToHashSetAsync(ct);
-        var joiningDates = await db.PersonHrProfiles.AsNoTracking()
-            .Where(x => personIds.Contains(x.PersonId))
-            .ToDictionaryAsync(x => x.PersonId, x => x.JoiningDate, ct);
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
         var added = 0;
         foreach (var employee in staff.Where(x => !existing.Contains(x.PersonId)))
         {
@@ -1800,7 +1846,7 @@ public sealed class PayAndAllowancesController(
         }
         if (added > 0)
             await db.SaveChangesAsync(ct);
-        return Ok(new { message = $"Staff reloaded successfully. {staff.Count} active staff available; {added} new eligibility record(s) added as Off.", total = staff.Count, added });
+        return Ok(new { message = $"Staff reloaded successfully. {staff.Count} staff matched the EOBI rule; {added} new eligibility record(s) added as Off.", total = staff.Count, added });
     }
 
     [HttpPost("eobi-eligibility")]
@@ -2016,24 +2062,20 @@ public sealed class PayAndAllowancesController(
 
     private async Task SyncPeriodAdjustmentsToDraftLinesAsync(Guid personId, CancellationToken ct)
     {
-        var adjustments = await db.PayrollPeriodAdjustments.AsNoTracking()
-            .Where(x => x.PersonId == personId && x.IsActive)
-            .OrderBy(x => x.StartDate)
-            .ThenBy(x => x.Id)
-            .ToListAsync(ct);
+        var today = DateOnly.FromDateTime(DateTime.UtcNow.AddHours(5));
+        var current = await db.PayrollPeriodAdjustments.AsNoTracking()
+            .Where(x => x.PersonId == personId && x.IsActive
+                && x.StartDate <= today && (x.EndDate == null || x.EndDate >= today))
+            .OrderByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
         var lines = await db.PayrollLines.Include(x => x.PayrollRun)
             .Where(x => x.PersonId == personId && x.PayrollRun != null && x.PayrollRun.Status == "Draft")
             .ToListAsync(ct);
 
         foreach (var line in lines)
         {
-            var periodStart = new DateOnly(line.Year, line.Month, 1);
-            var periodEnd = periodStart.AddMonths(1).AddDays(-1);
-            var effective = adjustments.Where(x =>
-                x.StartDate <= periodEnd && (!x.EndDate.HasValue || x.EndDate.Value >= periodStart)).ToList();
-            line.PeriodAdjustmentAmount = effective.Count == 0 ? null : effective.Sum(x => x.Amount);
-            var remarks = string.Join("; ", effective.Select(x => x.Remarks?.Trim()).Where(x => !string.IsNullOrWhiteSpace(x)));
-            line.PeriodAdjustmentRemarks = string.IsNullOrWhiteSpace(remarks) ? null : remarks;
+            line.PeriodAdjustmentAmount = current?.Amount;
+            line.PeriodAdjustmentRemarks = string.IsNullOrWhiteSpace(current?.Remarks) ? null : current!.Remarks.Trim();
             line.UpdatedOnUtc = DateTime.UtcNow;
         }
 
